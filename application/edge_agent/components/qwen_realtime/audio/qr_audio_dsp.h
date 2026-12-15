@@ -60,7 +60,7 @@ enum {
     QR_CLOUD_BLOCK = QR_CLOUD_RATE * QR_BLOCK_MS / 1000,
     QR_UPLINK_FRAMES = 40, // 1280 ms, drop the oldest frame on longer stalls.
     QR_PLAYBACK_SECONDS = 16,
-    // Keep startup and the first restart unchanged. Finished replies bypass both gates.
+    // Base startup and first restart. Finished replies bypass both gates.
     QR_PREBUFFER_SAMPLES = QR_CLOUD_RATE * 1280 / 1000,
     QR_REBUFFER_SAMPLES = QR_CLOUD_RATE * 2160 / 1000,
 };
@@ -77,6 +77,9 @@ typedef struct {
     size_t block;
     size_t rebuffer;
     size_t drain; // Already completed audio preceding a new response.
+    int64_t startup_us; // First packet, then the previous playback tick during a hold.
+    int64_t hold_us;
+    size_t first_samples;
     uint8_t stalls;
     bool draining;
     bool playing;
@@ -89,8 +92,9 @@ typedef struct {
 
 // Configure a fresh session, preserving storage. Reject unsupported sample rates.
 bool qr_jitter_configure(qr_jitter_t *jitter, unsigned output_hz);
-bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n);
-size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end);
+// Pass monotonic microseconds for the initial rate estimate. Nonpositive means unavailable.
+bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n, int64_t now_us);
+size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end, int64_t now_us);
 void qr_jitter_reset(qr_jitter_t *jitter);
 // Consume once at a turn boundary. Resetting playback alone preserves the totals.
 qr_jitter_stats_t qr_jitter_take_stats(qr_jitter_t *jitter);

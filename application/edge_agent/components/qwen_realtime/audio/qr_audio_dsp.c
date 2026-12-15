@@ -214,10 +214,15 @@ bool qr_jitter_configure(qr_jitter_t *jitter, unsigned output_hz)
     return true;
 }
 
-bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n)
+bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n, int64_t now_us)
 {
     if (!qr_pcm_write(&jitter->ring, pcm, n)) {
         return false;
+    }
+    if (jitter->finished || (!jitter->playing && !jitter->stalls && jitter->ring.count == n)) {
+        jitter->startup_us = now_us;
+        jitter->first_samples = n;
+        jitter->hold_us = 0;
     }
     if (jitter->finished) {
         // A tool follow-up can arrive before the previous tail has reached the DAC.
@@ -235,6 +240,9 @@ bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n)
 void qr_jitter_reset(qr_jitter_t *jitter)
 {
     qr_pcm_clear(&jitter->ring);
+    jitter->startup_us = 0;
+    jitter->first_samples = 0;
+    jitter->hold_us = 0;
     jitter->drain = 0;
     jitter->draining = false;
     jitter->stalls = 0;
@@ -259,7 +267,34 @@ static void wait_for_audio(qr_jitter_t *jitter)
     }
 }
 
-size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end)
+// Called only at the initial gate. Ignore the first packet, which arrived
+// before the measurement interval. A completed reply never waits here.
+static bool hold_slow_start(qr_jitter_t *jitter, int64_t now_us)
+{
+    enum {
+        TARGET = QR_CLOUD_RATE * 1600 / 1000,
+        MIN_RATE = QR_CLOUD_RATE * 82 / 100,
+        LIMIT_US = 480000,
+    };
+    if (jitter->block != QR_CLOUD_BLOCK || jitter->ring.capacity < TARGET ||
+        jitter->ring.count >= TARGET || jitter->first_samples >= jitter->prebuffer ||
+        jitter->startup_us <= 0 || now_us <= jitter->startup_us) {
+        return false;
+    }
+    if (!jitter->hold_us) {
+        // Dividing the bounded sample count avoids multiplying a long elapsed time.
+        int64_t samples = jitter->ring.count - jitter->first_samples;
+        if (now_us - jitter->startup_us <= samples * 1000000 / MIN_RATE) {
+            return false;
+        }
+        jitter->hold_us = now_us;
+    }
+    // A stopped or reversed clock releases the hold on the next tick.
+    jitter->startup_us = now_us;
+    return now_us - jitter->hold_us < LIMIT_US;
+}
+
+size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end, int64_t now_us)
 {
     enum {
         BURST_WINDOW = 512 / QR_BLOCK_MS,
@@ -289,6 +324,9 @@ size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end)
         if (jitter->stalls) {
             wait_for_audio(jitter);
         }
+        return 0;
+    }
+    if (!jitter->playing && !jitter->finished && !jitter->stalls && hold_slow_start(jitter, now_us)) {
         return 0;
     }
     if (!jitter->finished && jitter->ring.count < n) {

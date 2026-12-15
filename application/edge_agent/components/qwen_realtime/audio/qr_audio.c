@@ -294,7 +294,7 @@ bool qr_audio_write(qr_audio_handle_t a, const int16_t *pcm, size_t samples)
         return false;
     }
     xSemaphoreTake(a->lock, portMAX_DELAY);
-    bool accepted = a->ready && qr_jitter_push(&a->jitter, pcm, samples);
+    bool accepted = a->ready && qr_jitter_push(&a->jitter, pcm, samples, esp_timer_get_time());
     if (accepted) {
         ++a->stats.deltas;
         size_t queued_ms = a->jitter.ring.count * QR_BLOCK_MS / a->jitter.block;
@@ -476,7 +476,7 @@ static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
             a->cue_remaining -= QR_DMA_FRAMES;
             a->cue_hold_until = esp_timer_get_time() + (CONFIG_QR_AEC_DELAY_MS + 48) * 1000;
         } else {
-            count = qr_jitter_pull(&a->jitter, a->cloud, block, &end);
+            count = qr_jitter_pull(&a->jitter, a->cloud, block, &end, esp_timer_get_time());
         }
     }
     // Drain the EQ on starvation too, before resuming from a new prebuffer.

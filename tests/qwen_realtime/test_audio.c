@@ -156,27 +156,27 @@ static void check_jitter(void)
     const int16_t data[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
     qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}, .prebuffer = 8};
     bool end;
-    CHECK(qr_jitter_push(&j, data, 7));
-    CHECK(!qr_jitter_pull(&j, out, 4, &end) && !end && !j.underflows);
-    CHECK(qr_jitter_push(&j, data + 7, 2));
-    CHECK(!qr_jitter_push(&j, data, 4) && j.ring.count == 9);
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end && !memcmp(out, data, sizeof(out)));
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !memcmp(out, data + 4, sizeof(out)));
-    CHECK(!qr_jitter_pull(&j, out, 4, &end) && j.underflows == 1 && j.ring.count == 1);
-    CHECK(!qr_jitter_pull(&j, out, 4, &end) && j.underflows == 1);
-    CHECK(qr_jitter_push(&j, data, 8));
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && out[0] == 8 && out[3] == 2);
+    CHECK(qr_jitter_push(&j, data, 7, 0));
+    CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && !end && !j.underflows);
+    CHECK(qr_jitter_push(&j, data + 7, 2, 0));
+    CHECK(!qr_jitter_push(&j, data, 4, 0) && j.ring.count == 9);
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !end && !memcmp(out, data, sizeof(out)));
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !memcmp(out, data + 4, sizeof(out)));
+    CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && j.underflows == 1 && j.ring.count == 1);
+    CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && j.underflows == 1);
+    CHECK(qr_jitter_push(&j, data, 8, 0));
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && out[0] == 8 && out[3] == 2);
     j.finished = true;
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end && !memcmp(out, data + 3, sizeof(out)));
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 1 && end && out[0] == 7 && !j.playing);
-    CHECK(qr_jitter_push(&j, data, 2));
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !end && !memcmp(out, data + 3, sizeof(out)));
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 1 && end && out[0] == 7 && !j.playing);
+    CHECK(qr_jitter_push(&j, data, 2, 0));
     j.finished = true;
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 2 && end && out[1] == 1);
-    CHECK(qr_jitter_push(&j, data, 12));
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 2 && end && out[1] == 1);
+    CHECK(qr_jitter_push(&j, data, 12, 0));
     qr_jitter_reset(&j);
     CHECK(!j.ring.count && !j.playing && !j.finished && j.underflows == 1);
-    CHECK(!qr_jitter_pull(&j, out, 4, &end) && !end);
-    CHECK(!qr_jitter_push(&j, data, SIZE_MAX) && !qr_jitter_push(&j, NULL, 1));
+    CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && !end);
+    CHECK(!qr_jitter_push(&j, data, SIZE_MAX, 0) && !qr_jitter_push(&j, NULL, 1, 0));
 }
 
 static void check_full_size_buffer(void)
@@ -184,11 +184,11 @@ static void check_full_size_buffer(void)
     static int16_t storage[24000 * 12], data[QR_PREBUFFER_SAMPLES], out[384];
     qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}, .prebuffer = QR_PREBUFFER_SAMPLES};
     bool end;
-    CHECK(qr_jitter_push(&j, data, QR_PREBUFFER_SAMPLES - 1));
-    CHECK(!qr_jitter_pull(&j, out, COUNT(out), &end));
-    CHECK(qr_jitter_push(&j, data, 1));
-    CHECK(qr_jitter_pull(&j, out, COUNT(out), &end) == COUNT(out));
-    CHECK(qr_jitter_push(&j, data, COUNT(data)));
+    CHECK(qr_jitter_push(&j, data, QR_PREBUFFER_SAMPLES - 1, 0));
+    CHECK(!qr_jitter_pull(&j, out, COUNT(out), &end, 0));
+    CHECK(qr_jitter_push(&j, data, 1, 0));
+    CHECK(qr_jitter_pull(&j, out, COUNT(out), &end, 0) == COUNT(out));
+    CHECK(qr_jitter_push(&j, data, COUNT(data), 0));
     CHECK(j.ring.count == QR_PREBUFFER_SAMPLES - COUNT(out) + COUNT(data));
 }
 
@@ -206,13 +206,13 @@ static void check_bursty_reply(const unsigned arrivals[4], size_t prebuffer, uns
     bool end = false;
     for (unsigned ms = 0; ms < 2500 && !end; ms += 16) {
         if (packet < PACKETS && ms == arrivals[packet]) {
-            CHECK(qr_jitter_push(&j, data + packet * DELTA, DELTA));
+            CHECK(qr_jitter_push(&j, data + packet * DELTA, DELTA, 0));
             ++packet;
         } else if (ms == arrivals[PACKETS - 1] + 16) {
             // Send done one tick later so the final delta must open the production gate itself.
             j.finished = true;
         }
-        size_t got = qr_jitter_pull(&j, out, BLOCK, &end);
+        size_t got = qr_jitter_pull(&j, out, BLOCK, &end, 0);
         if (prebuffer == QR_PREBUFFER_SAMPLES && ms == arrivals[PACKETS - 1]) {
             CHECK(got == BLOCK && played == 0);
         }
@@ -238,27 +238,27 @@ static void check_playback_boundaries(void)
     CHECK(QR_PREBUFFER_SAMPLES == 80 * BLOCK);
     // A stalled stream retains its partial block and waits for a full prebuffer again.
     data[QR_PREBUFFER_SAMPLES] = 1234;
-    CHECK(qr_jitter_push(&j, data, COUNT(data)));
+    CHECK(qr_jitter_push(&j, data, COUNT(data), 0));
     for (size_t i = 0; i < QR_PREBUFFER_SAMPLES; i += BLOCK) {
-        CHECK(qr_jitter_pull(&j, out, BLOCK, &end) == BLOCK && !end);
+        CHECK(qr_jitter_pull(&j, out, BLOCK, &end, 0) == BLOCK && !end);
     }
-    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end) && !end && j.underflows == 1 && j.ring.count == 1);
-    CHECK(qr_jitter_push(&j, data, QR_PREBUFFER_SAMPLES - 2));
-    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end) && !end && j.underflows == 1);
-    CHECK(qr_jitter_push(&j, data, 1));
-    CHECK(qr_jitter_pull(&j, out, BLOCK, &end) == BLOCK && !end && out[0] == 1234);
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, 0) && !end && j.underflows == 1 && j.ring.count == 1);
+    CHECK(qr_jitter_push(&j, data, QR_PREBUFFER_SAMPLES - 2, 0));
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, 0) && !end && j.underflows == 1);
+    CHECK(qr_jitter_push(&j, data, 1, 0));
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, 0) == BLOCK && !end && out[0] == 1234);
 
     // Interrupt during playback, then deliver a short reply with a one-sample tail.
     qr_jitter_reset(&j);
     CHECK(!j.playing && !j.finished && !j.ring.count);
     data[0] = 55;
     data[BLOCK] = -8;
-    CHECK(qr_jitter_push(&j, data, BLOCK + 1));
-    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end) && !end);
+    CHECK(qr_jitter_push(&j, data, BLOCK + 1, 0));
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, 0) && !end);
     j.finished = true;
-    CHECK(qr_jitter_pull(&j, out, BLOCK, &end) == BLOCK && !end && out[0] == 55);
-    CHECK(qr_jitter_pull(&j, out, BLOCK, &end) == 1 && end && out[0] == -8);
-    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end) && !end && j.underflows == 1);
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, 0) == BLOCK && !end && out[0] == 55);
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, 0) == 1 && end && out[0] == -8);
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, 0) && !end && j.underflows == 1);
 }
 
 static void check_uplink(void)
@@ -409,7 +409,8 @@ static const unsigned gaps_ms[] = {418, 648, 658, 1072};
 enum trace { RECOVER, SLOW, FAST };
 
 // A zero rate uses the former fixed gates at 24 kHz for a side-by-side baseline.
-static unsigned replay_down(enum trace trace, unsigned seconds, size_t rebuffer, unsigned phase, unsigned rate)
+static unsigned replay_down(enum trace trace, unsigned seconds, size_t rebuffer, unsigned phase, unsigned rate,
+                            bool timed)
 {
     static const unsigned duration[] = {32, 64, 160, 320, 96, 192, 128, 224};
     static int16_t storage[QR_CLOUD_RATE * QR_PLAYBACK_SECONDS], delta[320 * 24], block[384];
@@ -426,13 +427,14 @@ static unsigned replay_down(enum trace trace, unsigned seconds, size_t rebuffer,
     size_t sent = 0, played = 0, peak = 0;
     bool end = false;
     for (unsigned ms = 0; ms < 90000 && !end; ms += 16) {
+        const int64_t now_us = timed ? ms * 1000 + 1 : 0;
         while (packet < 240 && due <= ms) {
             unsigned length = duration[packet % COUNT(duration)];
             size_t samples = packet == 239 ? 113 : length * per_ms;
             for (size_t i = 0; i < samples; ++i) {
                 delta[i] = (int16_t)((sent + i) % 30001);
             }
-            if (!qr_jitter_push(&j, delta, samples)) {
+            if (!qr_jitter_push(&j, delta, samples, now_us)) {
                 CHECK(trace == FAST && j.ring.count + samples > j.ring.capacity);
                 printf("down fast %us overflow at %ums\n", seconds, ms);
                 return UINT_MAX;
@@ -455,7 +457,7 @@ static unsigned replay_down(enum trace trace, unsigned seconds, size_t rebuffer,
             }
             j.finished = packet == 240;
         }
-        size_t got = qr_jitter_pull(&j, block, tick, &end);
+        size_t got = qr_jitter_pull(&j, block, tick, &end, now_us);
         if (got) {
             if (!played) {
                 first = ms;
@@ -482,10 +484,20 @@ static unsigned replay_down(enum trace trace, unsigned seconds, size_t rebuffer,
         CHECK(first == 1424 && !silent);
     } else if (trace == SLOW) {
         static const unsigned first_ms[] = {1456, 1680, 1696, 2096};
-        CHECK(first == first_ms[phase] && longest <= (rate ? 2416u : 3000u) && silent <= 13400);
+        if (timed && rate == QR_CLOUD_RATE) {
+            // The same six stalls can shift in time. Phase 1 has more total
+            // silence and phase 2 a longer individual gap than the fixed gate.
+            static const unsigned extra_ms[] = {0, 224, 224, 224};
+            static const unsigned silence_ms[] = {13104, 13472, 12816, 13088};
+            static const unsigned worst_ms[] = {2256, 2400, 2512, 2256};
+            CHECK(first == first_ms[phase] + extra_ms[phase] && first <= first_ms[phase] + 480);
+            CHECK(silent == silence_ms[phase] && longest == worst_ms[phase]);
+        } else {
+            CHECK(first == first_ms[phase] && longest <= (rate ? 2416u : 3000u) && silent <= 13400);
+        }
     }
-    printf("down trace=%d phase=%u hz=%u resume=%zums first=%ums peak=%zums stalls=%u silence=%ums worst=%ums\n",
-           trace, phase, rate, (j.rebuffer ? j.rebuffer : j.prebuffer) / per_ms, first, peak / per_ms,
+    printf("down trace=%d phase=%u hz=%u timed=%d resume=%zums first=%ums peak=%zums stalls=%u silence=%ums worst=%ums\n",
+           trace, phase, rate, timed, (j.rebuffer ? j.rebuffer : j.prebuffer) / per_ms, first, peak / per_ms,
            (unsigned)j.underflows, silent, longest);
     return j.underflows;
 }
@@ -527,57 +539,144 @@ static unsigned replay_up(unsigned frames, bool severe)
     return dropped;
 }
 
+static void check_slow_start(void)
+{
+    enum {
+        BASE = QR_PREBUFFER_SAMPLES,
+        TARGET = QR_CLOUD_RATE * 1600 / 1000,
+        SECOND = QR_CLOUD_RATE * 82 / 100, // Exactly 0.82x over one second.
+        FIRST = BASE - SECOND,
+        BLOCK = QR_CLOUD_BLOCK,
+    };
+    static int16_t storage[BASE + FIRST], data[TARGET];
+    int16_t out[BLOCK];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}};
+    bool end;
+    const int64_t gate = 1000002;
+    CHECK(qr_jitter_configure(&j, QR_CLOUD_RATE));
+    CHECK(qr_jitter_push(&j, data, FIRST, 1));
+    CHECK(qr_jitter_push(&j, data, SECOND, gate - 1));
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate - 1) == BLOCK && !end);
+
+    // One microsecond slower triggers the hold. Every initial tick is silent
+    // without counting a stall. No more data arrives before the 480 ms cap.
+    qr_jitter_reset(&j);
+    CHECK(qr_jitter_push(&j, data, FIRST, 1));
+    CHECK(qr_jitter_push(&j, data, SECOND, gate));
+    for (int tick = 0; tick < 30; ++tick) {
+        CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate + 16000 * tick) && !end);
+        CHECK(j.ring.count == BASE && !j.wait_blocks && !j.underflows && !j.stall_ms);
+    }
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate + 479999));
+    for (int i = 0; i < BASE / BLOCK; ++i) {
+        CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate + 480000 + i * 16000) == BLOCK);
+    }
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate + 1760000) && j.underflows == 1);
+    CHECK(qr_jitter_push(&j, data, BASE, gate + 4000000));
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate + 4000000) == BLOCK); // Ordinary restart.
+
+    CHECK(qr_jitter_configure(&j, QR_CLOUD_RATE));
+    CHECK(qr_jitter_push(&j, data, FIRST, 1));
+    CHECK(qr_jitter_push(&j, data, SECOND, gate));
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate));
+    CHECK(qr_jitter_push(&j, data, TARGET - BASE - 1, gate + 1000));
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate + 1000));
+    CHECK(qr_jitter_push(&j, data, 1, gate + 2000));
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate + 2000) == BLOCK);
+
+    // A completed stream must bypass the hold. A follow-up queued behind
+    // its tail gets a fresh estimate, excluding the old prefix.
+    qr_jitter_reset(&j);
+    CHECK(qr_jitter_push(&j, data, FIRST, 1));
+    CHECK(qr_jitter_push(&j, data, SECOND, gate));
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate));
+    j.finished = true;
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate + 1) == BLOCK && !end);
+    CHECK(qr_jitter_push(&j, data, FIRST, gate + 2) && j.draining);
+    for (int i = 1; i < BASE / BLOCK; ++i) {
+        CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate + 16000 * i) == BLOCK);
+    }
+    CHECK(end && !j.draining && j.ring.count == FIRST);
+    CHECK(qr_jitter_push(&j, data, SECOND, gate + 1280000));
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate + 1280000) && !end);
+    CHECK(!j.underflows && !j.stall_ms);
+    qr_jitter_reset(&j);
+    CHECK(!j.startup_us && !j.first_samples && !j.hold_us);
+    CHECK(qr_jitter_push(&j, data, BASE, 1));
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate) == BLOCK);
+
+    const int64_t invalid[] = {0, INT64_MIN, gate - 1, gate, gate + 5000};
+    for (size_t i = 0; i < COUNT(invalid); ++i) {
+        qr_jitter_reset(&j);
+        CHECK(qr_jitter_push(&j, data, FIRST, 1));
+        CHECK(qr_jitter_push(&j, data, SECOND, gate));
+        CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate));
+        CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate + 5000));
+        CHECK(qr_jitter_pull(&j, out, BLOCK, &end, invalid[i]) == BLOCK);
+    }
+    qr_jitter_reset(&j);
+    CHECK(qr_jitter_push(&j, data, FIRST, 1));
+    CHECK(qr_jitter_push(&j, data, SECOND, INT64_MAX - 480000));
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, INT64_MAX - 480000));
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, INT64_MAX) == BLOCK);
+    qr_jitter_reset(&j);
+    j.ring.capacity = TARGET - 1;
+    CHECK(qr_jitter_push(&j, data, FIRST, 1));
+    CHECK(qr_jitter_push(&j, data, SECOND, gate));
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate) == BLOCK);
+}
+
 static void check_turn_boundaries(void)
 {
     int16_t storage[24], in[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9}, out[4];
     qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}, .prebuffer = 8, .rebuffer = 12};
     bool end;
     for (unsigned i = 1; i <= 2; ++i) {
-        CHECK(qr_jitter_push(&j, in, 8));
-        CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
-        CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
-        CHECK(!qr_jitter_pull(&j, out, 4, &end) && j.underflows == i && !end);
+        CHECK(qr_jitter_push(&j, in, 8, 0));
+        CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !end);
+        CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !end);
+        CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && j.underflows == i && !end);
     }
-    CHECK(qr_jitter_push(&j, in, 9));
-    CHECK(!qr_jitter_pull(&j, out, 4, &end) && !end);
-    CHECK(qr_jitter_push(&j, in, 3));
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
-    CHECK(!qr_jitter_pull(&j, out, 4, &end) && j.underflows == 3 && !end);
-    CHECK(qr_jitter_push(&j, in, 9));
+    CHECK(qr_jitter_push(&j, in, 9, 0));
+    CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && !end);
+    CHECK(qr_jitter_push(&j, in, 3, 0));
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !end);
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !end);
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !end);
+    CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && j.underflows == 3 && !end);
+    CHECK(qr_jitter_push(&j, in, 9, 0));
     // A tool finishes the first stream and adds a follow-up before playback runs.
     j.finished = true;
     qr_jitter_stats_t stats = qr_jitter_take_stats(&j);
     CHECK(stats.underflows == 3 && stats.stall_ms == 64 && stats.worst_stall_ms == 32);
-    CHECK(!qr_jitter_push(&j, in, 16) && j.finished);
-    CHECK(qr_jitter_push(&j, in + 1, 2));
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end && out[0] == 1);
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end && out[3] == 8);
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 1 && end && out[0] == 9);
-    CHECK(!qr_jitter_pull(&j, out, 4, &end) && !end && !j.underflows);
-    CHECK(qr_jitter_push(&j, in + 3, 6));
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && out[0] == 2 && !end);
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && out[3] == 9 && !end);
+    CHECK(!qr_jitter_push(&j, in, 16, 0) && j.finished);
+    CHECK(qr_jitter_push(&j, in + 1, 2, 0));
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !end && out[0] == 1);
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && !end && out[3] == 8);
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 1 && end && out[0] == 9);
+    CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && !end && !j.underflows);
+    CHECK(qr_jitter_push(&j, in + 3, 6, 0));
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && out[0] == 2 && !end);
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 4 && out[3] == 9 && !end);
     // Exactly aligned finish must still signal a filter flush before new PCM.
     j.finished = true;
-    CHECK(qr_jitter_push(&j, in, 1));
-    CHECK(!qr_jitter_pull(&j, out, 4, &end) && end && !j.underflows);
+    CHECK(qr_jitter_push(&j, in, 1, 0));
+    CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && end && !j.underflows);
     j.finished = true;
-    CHECK(qr_jitter_push(&j, in, 8));
+    CHECK(qr_jitter_push(&j, in, 8, 0));
     qr_jitter_reset(&j); // VAD cancellation discards both the tail and its successor.
     CHECK(!j.draining && !j.stalls && !j.ring.count && !j.finished);
-    CHECK(qr_jitter_push(&j, in + 7, 2));
+    CHECK(qr_jitter_push(&j, in + 7, 2, 0));
     j.finished = true;
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 2 && end && out[0] == 8 && out[1] == 9);
-    CHECK(!qr_jitter_pull(&j, out, 4, &end) && !end && !j.underflows);
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 2 && end && out[0] == 8 && out[1] == 9);
+    CHECK(!qr_jitter_pull(&j, out, 4, &end, 0) && !end && !j.underflows);
     // Two complete short turns queued before the next tick must both bypass startup.
-    CHECK(qr_jitter_push(&j, in, 1));
+    CHECK(qr_jitter_push(&j, in, 1, 0));
     j.finished = true;
-    CHECK(qr_jitter_push(&j, in + 1, 1));
+    CHECK(qr_jitter_push(&j, in + 1, 1, 0));
     j.finished = true;
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 1 && end && out[0] == 1);
-    CHECK(qr_jitter_pull(&j, out, 4, &end) == 1 && end && out[0] == 2);
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 1 && end && out[0] == 1);
+    CHECK(qr_jitter_pull(&j, out, 4, &end, 0) == 1 && end && out[0] == 2);
     CHECK(!j.ring.count && !j.underflows && !j.finished);
     CHECK(!j.stall_ms && !j.worst_stall_ms);
 }
@@ -592,45 +691,45 @@ static void check_stall_stats(unsigned rate)
     const unsigned waits[] = {0, 1, 203};
     for (size_t i = 0; i < COUNT(waits); ++i) {
         // Idle time and initial buffering are never charged, even after a previous stall.
-        CHECK(!qr_jitter_pull(&j, out, block, &end) && !end);
-        CHECK(qr_jitter_push(&j, pcm, j.prebuffer - 1));
-        CHECK(!qr_jitter_pull(&j, out, block, &end) && !end);
-        CHECK(qr_jitter_push(&j, pcm, 1));
+        CHECK(!qr_jitter_pull(&j, out, block, &end, 0) && !end);
+        CHECK(qr_jitter_push(&j, pcm, j.prebuffer - 1, 0));
+        CHECK(!qr_jitter_pull(&j, out, block, &end, 0) && !end);
+        CHECK(qr_jitter_push(&j, pcm, 1, 0));
         while (j.ring.count) {
-            CHECK(qr_jitter_pull(&j, out, block, &end) == block && !end);
+            CHECK(qr_jitter_pull(&j, out, block, &end, 0) == block && !end);
         }
         for (unsigned k = 0; k < waits[i]; ++k) {
-            CHECK(!qr_jitter_pull(&j, out, block, &end) && !end);
+            CHECK(!qr_jitter_pull(&j, out, block, &end, 0) && !end);
         }
         j.finished = true;
         qr_jitter_stats_t stats = qr_jitter_take_stats(&j);
         CHECK(stats.underflows == (waits[i] != 0) && stats.stall_ms == waits[i] * 16 &&
               stats.worst_stall_ms == stats.stall_ms);
-        CHECK(!qr_jitter_pull(&j, out, block, &end) && end);
+        CHECK(!qr_jitter_pull(&j, out, block, &end, 0) && end);
         stats = qr_jitter_take_stats(&j);
         CHECK(!stats.underflows && !stats.stall_ms && !stats.worst_stall_ms);
     }
 
     // Interrupt during starvation, then reconfigure before the next DMA tick.
-    CHECK(qr_jitter_push(&j, pcm, j.prebuffer));
+    CHECK(qr_jitter_push(&j, pcm, j.prebuffer, 0));
     while (j.ring.count) {
-        CHECK(qr_jitter_pull(&j, out, block, &end) == block);
+        CHECK(qr_jitter_pull(&j, out, block, &end, 0) == block);
     }
-    CHECK(!qr_jitter_pull(&j, out, block, &end));
-    CHECK(!qr_jitter_pull(&j, out, block, &end));
+    CHECK(!qr_jitter_pull(&j, out, block, &end, 0));
+    CHECK(!qr_jitter_pull(&j, out, block, &end, 0));
     qr_jitter_reset(&j);
-    CHECK(!qr_jitter_pull(&j, out, block, &end) && !j.wait_blocks);
+    CHECK(!qr_jitter_pull(&j, out, block, &end, 0) && !j.wait_blocks);
     qr_jitter_stats_t stats = qr_jitter_take_stats(&j);
     CHECK(stats.underflows == 1 && stats.stall_ms == 32 && stats.worst_stall_ms == 32);
     CHECK(qr_jitter_configure(&j, rate == QR_NATIVE_RATE ? QR_CLOUD_RATE : QR_NATIVE_RATE));
-    CHECK(!qr_jitter_pull(&j, out, j.block, &end) && !j.stall_ms && !j.worst_stall_ms);
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 0) && !j.stall_ms && !j.worst_stall_ms);
 
     // Counters must not wrap if the producer never returns.
     j.stalls = 1;
     j.wait_blocks = UINT32_MAX / 16 - 1;
     j.stall_ms = j.wait_blocks * 16;
-    CHECK(!qr_jitter_pull(&j, out, j.block, &end));
-    CHECK(!qr_jitter_pull(&j, out, j.block, &end));
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 0));
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 0));
     CHECK(j.stall_ms == UINT32_MAX / 16 * 16 && j.worst_stall_ms == j.stall_ms);
 }
 
@@ -644,39 +743,39 @@ static void check_rate_gates(unsigned rate)
     CHECK(j.block == block && j.prebuffer == 80 * block && j.rebuffer == 135 * block);
     bool end;
     for (unsigned pass = 0; pass < 2; ++pass) {
-        CHECK(qr_jitter_push(&j, pcm, 80 * block - 1));
-        CHECK(!qr_jitter_pull(&j, out, block, &end) && !end);
-        CHECK(qr_jitter_push(&j, pcm, 1));
+        CHECK(qr_jitter_push(&j, pcm, 80 * block - 1, 0));
+        CHECK(!qr_jitter_pull(&j, out, block, &end, 0) && !end);
+        CHECK(qr_jitter_push(&j, pcm, 1, 0));
         for (unsigned k = 0; k < 80; ++k) {
-            CHECK(qr_jitter_pull(&j, out, block, &end) == block && !end);
+            CHECK(qr_jitter_pull(&j, out, block, &end, 0) == block && !end);
         }
-        CHECK(!qr_jitter_pull(&j, out, block, &end) && j.wait_blocks == 1);
+        CHECK(!qr_jitter_pull(&j, out, block, &end, 0) && j.wait_blocks == 1);
     }
-    CHECK(qr_jitter_push(&j, pcm, 100 * block - 1));
+    CHECK(qr_jitter_push(&j, pcm, 100 * block - 1, 0));
     for (unsigned k = 1; k < 32; ++k) {
-        CHECK(!qr_jitter_pull(&j, out, block, &end));
+        CHECK(!qr_jitter_pull(&j, out, block, &end, 0));
     }
-    CHECK(qr_jitter_push(&j, pcm, 1) && j.wait_blocks == 32);
+    CHECK(qr_jitter_push(&j, pcm, 1, 0) && j.wait_blocks == 32);
     for (unsigned k = 0; k < 100; ++k) {
-        CHECK(qr_jitter_pull(&j, out, block, &end) == block && !end);
+        CHECK(qr_jitter_pull(&j, out, block, &end, 0) == block && !end);
     }
     for (unsigned k = 0; k < 33; ++k) {
-        CHECK(!qr_jitter_pull(&j, out, block, &end));
+        CHECK(!qr_jitter_pull(&j, out, block, &end, 0));
     }
-    CHECK(qr_jitter_push(&j, pcm, 100 * block));
+    CHECK(qr_jitter_push(&j, pcm, 100 * block, 0));
     for (unsigned k = 33; k < 140; ++k) {
-        CHECK(!qr_jitter_pull(&j, out, block, &end));
+        CHECK(!qr_jitter_pull(&j, out, block, &end, 0));
     }
-    CHECK(j.wait_blocks == 140 && qr_jitter_pull(&j, out, block, &end) == block);
+    CHECK(j.wait_blocks == 140 && qr_jitter_pull(&j, out, block, &end, 0) == block);
     CHECK(!j.wait_blocks && j.underflows == 3);
     j.finished = true;
-    CHECK(qr_jitter_push(&j, pcm, 1) && j.draining);
+    CHECK(qr_jitter_push(&j, pcm, 1, 0) && j.draining);
     CHECK(qr_jitter_configure(&j, rate == QR_NATIVE_RATE ? QR_CLOUD_RATE : QR_NATIVE_RATE));
     CHECK(!j.draining && !j.finished && !j.playing && !j.stalls && !j.wait_blocks &&
           !j.ring.count && !j.underflows && j.block != block);
-    CHECK(qr_jitter_push(&j, pcm, 1));
+    CHECK(qr_jitter_push(&j, pcm, 1, 0));
     j.finished = true;
-    CHECK(qr_jitter_pull(&j, out, j.block, &end) == 1 && end);
+    CHECK(qr_jitter_pull(&j, out, j.block, &end, 0) == 1 && end);
 }
 
 static void check_render(unsigned rate, const qr_voice_profile_t *profile)
@@ -732,15 +831,16 @@ static void check_render(unsigned rate, const qr_voice_profile_t *profile)
 
 int main(void)
 {
+    check_slow_start();
     check_turn_boundaries();
     CHECK(replay_up(8, false) == 118);
     CHECK(replay_up(QR_UPLINK_FRAMES, false) == 0);
     CHECK(replay_up(QR_UPLINK_FRAMES, true) == 208);
-    CHECK(replay_down(RECOVER, 12, 0, 0, 0) == 0);
-    CHECK(replay_down(FAST, 12, 0, 0, 0) == UINT_MAX);
+    CHECK(replay_down(RECOVER, 12, 0, 0, 0, false) == 0);
+    CHECK(replay_down(FAST, 12, 0, 0, 0, false) == UINT_MAX);
     for (unsigned phase = 0; phase < COUNT(gaps_ms); ++phase) {
-        CHECK(replay_down(SLOW, 12, 0, phase, 0) == 7);
-        CHECK(replay_down(SLOW, QR_PLAYBACK_SECONDS, QR_REBUFFER_SAMPLES, phase, 0) == 5);
+        CHECK(replay_down(SLOW, 12, 0, phase, 0, false) == 7);
+        CHECK(replay_down(SLOW, QR_PLAYBACK_SECONDS, QR_REBUFFER_SAMPLES, phase, 0, false) == 5);
     }
     const unsigned rates[] = {QR_NATIVE_RATE, QR_CLOUD_RATE};
     for (size_t i = 0; i < COUNT(rates); ++i) {
@@ -749,10 +849,11 @@ int main(void)
         check_render(rates[i], NULL);
         check_render(rates[i], qr_voice_select("Serena"));
         check_render(rates[i], qr_voice_select("xuxiaoqiao_v3.1"));
-        CHECK(replay_down(RECOVER, QR_PLAYBACK_SECONDS, 0, 0, rates[i]) == 0);
-        CHECK(replay_down(FAST, QR_PLAYBACK_SECONDS, 0, 0, rates[i]) == 0);
+        CHECK(replay_down(RECOVER, QR_PLAYBACK_SECONDS, 0, 0, rates[i], true) == 0);
+        CHECK(replay_down(FAST, QR_PLAYBACK_SECONDS, 0, 0, rates[i], true) == 0);
         for (unsigned phase = 0; phase < COUNT(gaps_ms); ++phase) {
-            CHECK(replay_down(SLOW, QR_PLAYBACK_SECONDS, 0, phase, rates[i]) <= 6);
+            CHECK(replay_down(SLOW, QR_PLAYBACK_SECONDS, 0, phase, rates[i], false) <= 6);
+            CHECK(replay_down(SLOW, QR_PLAYBACK_SECONDS, 0, phase, rates[i], true) <= 6);
         }
     }
     check_voice_filter();

@@ -78,4 +78,6 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 
 “最近一次对话”通过既有 HTTPS `GET /api/qwen-realtime` 的可选 `diagnostics` 获取，手动刷新，仅数值，不写 NVS、不含内容。字段为 `output_hz`、`connections`、`vad_interrupts`、`max_gap_ms`、`dropped_frames`、`stalls`、`stall_ms`、`worst_stall_ms`、`overflows`。各轮结算，物理唤醒清零、重连累积、休眠保留；首次成功就绪前 `output_hz=0`。`stall_ms` 和 `worst_stall_ms` 按开始播放后缺块等待的 16 ms 帧计，不含首播、正常结束和打断本身，不可直接视为扬声器物理静音时长。实现依据 `qr_diag.h` 的 `qr_diag_t` 和 `qwen_realtime.c` 的 `qr_diag_wake`、`qr_diag_connected`、`qr_diag_turn`、`qr_diag_audio`。
 
-脱敏前端检查见 `.ci/qa-browser-diag/run.log`。页面仍轮询 `/api/status`，诊断通过手动刷新获取；最终干净 full 和现场验证待完成。
+脱敏前端检查见 `.ci/qa-browser-diag/run.log`。页面仍轮询 `/api/status`，诊断通过手动刷新获取；`26e73c74` 干净 full 32/32 已通过，后续交付以对应 HEAD 的 `.ci/last-report.json` 中 `git_dirty=false`、PASS full 为准，现场验证待完成。
+
+后续包比对 `.ci/qa-upgrade-26e/compare.log` 通过，`9d187e4a` 对 `26e73c74` 的 ZIP 12/12、清单 11/11、镜像 6/6；system 132 项和 storage 7 项路径及内容一致，分区、引导和初始 OTA 一致，差异为 FAT 卷 ID 和 WL 元数据。实际操作仍须授权、完整备份校验并核验活动槽。

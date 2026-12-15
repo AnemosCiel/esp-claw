@@ -59,4 +59,8 @@ COM3 确认 ESP32-S31、16 MiB；旧数据完整备份经 ROM `verify-flash` 验
 基础功能提交 `e44aeeb6` 未上板，后续诊断增量也未上板。
 
 - [ ] 已配置旧设备升级前复验最终包、真实活动槽与布局，完成完整备份及校验；评估仅更新应用，避免直接运行全包 `@flash_args`，覆盖在用槽有断电风险。历史包比较见 `.ci/qa-upgrade/compare.log`，出厂 FAT 132+7 个文件路径、长度、内容哈希及 bootloader、分区表、ota_data_initial 一致。
-- 诊断 fast `.ci/qa-diag-fast.json` 为 24/24、主机断言 101311；脱敏浏览器证据 `.ci/qa-browser-diag/run.log`，页面仍轮询 `/api/status`，诊断手动刷新。最终干净 full 和实板验证待完成。
+- 诊断 fast `.ci/qa-diag-fast.json` 为 24/24、主机断言 101311；脱敏浏览器证据 `.ci/qa-browser-diag/run.log`，页面仍轮询 `/api/status`，诊断手动刷新。`26e73c74` 干净 full 32/32 已通过，后续交付以对应 HEAD 的 `.ci/last-report.json` 中 `git_dirty=false`、PASS full 为准；实板验证待完成。
+
+基线 `.ci/qa-26e73c74-full.json` 记录 Host 101311、UI 280，应用 5,131,728 B，SHA-256 `efa3283505f705e551a3912e828a53812669d85203c0546b390f011f0d7884bc`；该版本未上板。
+
+`9d187e4a` 对 `26e73c74` 包比较 `.ci/qa-upgrade-26e/compare.log`，ZIP 12/12、清单 11/11、镜像 6/6 通过；system 132、storage 7 项路径和内容一致，分区、引导、初始 OTA 一致，FAT 卷 ID 和 WL 元数据存在差异。实板活动槽、授权和完整备份仍须核验。

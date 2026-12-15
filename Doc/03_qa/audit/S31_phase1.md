@@ -15,3 +15,7 @@
 | 配置 UI 与身份 | `application/edge_agent/components/http_server/frontend_source/test/qwen.cjs:160`、`application/edge_agent/components/http_server/http_server_qwen_tls.c:111` | 页面模拟与源码检查不证明真实浏览器、物理串口和证书链路可用 |
 
 现场待验项目见 [现场验收清单](../S31_field_checklist.md)。本记录不包含真实 Key、音频或用户转写。
+
+## 后续基线
+
+`26e73c74` 干净 full 32/32 PASS，Host 101311、UI 280，报告 `.ci/qa-26e73c74-full.json`。该报告不扩大上述历史审查范围，且不能代替实板验收。
