@@ -1,5 +1,7 @@
 # 项目状态
 
+2026-12-15 资源重整实现已完成，双模式预验收与复审通过，尚未烧录及实板验收。S31 默认实时语音专用构建，保留原双 OTA 分区和旧数据。启动路径为 `realtime_main` → Wi-Fi 与授时 → HTTP 只读状态和 HTTPS 配置 → Qwen 离线唤醒与会话。通用 Agent、Lua、WebIM 不进入专用镜像，关闭专用开关可恢复完整架构。代码提交 `4dbde295`，提交前 fast `.ci/qa-rt-9-fast.json` 30/30 PASS、Host 127761，兼容构建 `.ci/qa-rt-8-compat.json` 18/18 PASS；交付须核对 `.ci/last-report.json` 为匹配 HEAD 的干净 full PASS。资源方案见[资源记录](../02_specs/S31_resource_budget.md)。
+
 2026-12-15 · `feat/s31-qwen-realtime` · 当前候选未烧录、未发布，未合入主干或推送。
 
 - 一阶段目标为配置 Wi-Fi 和有效北京百炼 Key，保存启用并自动重启；说“达妮娅”，听到提示音后提问，须听到对应且可辨认的回答。当前候选待实板验收。

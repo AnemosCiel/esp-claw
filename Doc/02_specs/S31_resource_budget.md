@@ -1,5 +1,30 @@
 # S31 阶段 1 资源记录
 
+## 2026-12-15 实时语音专用方案
+
+板卡配置为外部 16 MiB Flash 和 16 MiB PSRAM。Flash 保留原分区表与两个 5 MiB OTA 槽，专用构建不生成旧 SYSTEM、storage 文件系统镜像，旧分区和数据仍保留。首次安装镜像包含 bootloader、分区表、otadata 和应用。已有设备升级须根据活动槽制定写入方案，不能直接使用首装的 otadata 覆盖现有启动状态。
+
+默认 `CONFIG_QWEN_REALTIME_ONLY=y`。通用 Agent、Lua、WebIM 不编入专用固件。关闭该选项可构建原通用配置，CI `-Mode compat` 对该配置独立构建。设备配置仍使用 NVS，原 Wi-Fi 驱动重复持久化关闭。旧配置无法安全读取时启用独立只读诊断热点，不写入配置或启动语音。
+
+专用启动路径为 `realtime_main` → Wi-Fi 与授时 → HTTP 只读状态和 HTTPS 配置 → Qwen 离线唤醒与会话。配网、Key 配置、唤醒与对话等核心功能保留。配置命名空间在启动时选定，`app_config_t` 启动和保存时的临时数据由 1,296 B 减至 213 B。Wi-Fi 字段缓冲分别为 33、65、34、65 B，其中多出的一字节用于识别非法超长输入。
+
+当前源码的兼容构建 `.ci/qa-rt-8-compat.json` 18/18 PASS，OTA 槽使用 97.95%，静态 DIRAM 使用 36.28%，生成六个镜像。下表基线为之前提交 `9a4a5151`，与当前兼容构建属于不同构建结果。
+
+音频暂存、音频与上行任务栈、可外置的静态 BSS 优先使用 PSRAM。接收池在唤醒后按需分配，回到待机时释放。TLS 写入路径和 I2S DMA 所需内存留在内部。HTTPS 状态提供内部 RAM 与 PSRAM 的总量、当前空闲、最低空闲和最大连续块，运行峰值与静态链接数必须分别记录。
+
+代码提交 `4dbde295` 的提交前 dirty fast `.ci/qa-rt-9-fast.json` 30/30 PASS，Host 127761。下表对比 `9a4a5151` 基线，最终数值以匹配 HEAD 的干净 full 报告为准。
+
+| 项目 | 基线 | 候选 |
+| --- | --- | --- |
+| 应用 / 5 MiB OTA 槽 | 5,133,984 B（97.92%） | 3,691,104 B（70.40%） |
+| 静态 DIRAM / 503,744 B | 182,760 B（36.28%） | 111,024 B（22.04%） |
+| 外置静态 PSRAM BSS | 0 B | 23,712 B |
+| 生成的 Flash 镜像文件合计 | 10,974,304 B | 3,723,296 B（16 MiB 的 22.19%） |
+
+镜像文件大小减少不代表旧 Flash 分区已擦除或释放。按 AEC 帧长 N=256、唤醒帧长 W=512、播放环 16 秒估算，语音显式 PSRAM 常驻请求 3,547,987 B，对话新增接收池 835,596 B，合计 4,383,583 B。这些数值不含静态段和分配器、网络、DSP 内部开销，也不是运行峰值。HTTP 栈 5,120 B 优先 PSRAM，必要时落内部。HTTPS 栈 12,288 B 和 I2S DMA 数据 12,288 B 使用内部 RAM，均另算。
+
+离线 Edge 模拟在 375 与 1440 宽度下覆盖三个状态，6/6 通过，页面数值为模拟值，证据 `.ci/qa-rt-portal/check.log`。
+
 [乐鑫官方板卡说明的 Part Number 表](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp32-s31-function-coreboard-1/user_guide.html#hardware-reference)列出 ESP32-S31-Function-CoreBoard-1 使用 ESP32-S31-WROOM-3，标称 Flash 16 MB、PSRAM 16 MB。标称容量不能用作本固件运行时的空闲水位或连续可分配空间。
 
 ## 历史版资源与验证
