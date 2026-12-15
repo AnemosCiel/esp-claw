@@ -4,7 +4,9 @@
 
 ## 链路与硬件映射
 
-ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 和 PA。ES8311 为 I2S 从机，音频工作时保持时钟运行，使用 16 kHz、16 位立体声。MCU 将左槽麦克风与软件维护、写入右槽的播放参考组成 `MR` 输入；右槽不是板载第二麦克风。服务使用 ESP-SR 2.6.2 独立 MR FD LOW_COST AEC，默认参考延迟 80 ms，效果待实测。远端 24 kHz 单声道先应用增益，再跨块 3:2 转为 16 kHz，供 DAC 和软件参考使用。实现见 `application/edge_agent/components/qwen_realtime/audio/qr_audio.c:356` 和 `application/edge_agent/components/qwen_realtime/audio/qr_audio_board.c:81`；资源预算见 [资源记录](S31_resource_budget.md)。
+ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 和 PA。ES8311 为 I2S 从机，音频工作时保持时钟运行，使用 16 kHz、16 位立体声。MCU 保留左槽麦克风采样，在内存中用延迟对齐后的播放参考填充右槽，组成 `MR` 输入。服务使用 ESP-SR 2.6.2 独立 MR FD LOW_COST AEC，默认参考延迟 80 ms，效果待实测。远端 24 kHz 单声道先应用增益，再跨块 3:2 转为 16 kHz。DAC 和软件参考使用同一份样本。
+
+源码位于 `application/edge_agent/components/qwen_realtime/audio/`。在 `qr_audio.c` 中，第 301 行调用重采样，第 320 行写入 DAC，第 338 行写入参考环，第 229 行读取对齐参考，第 356 行创建 AEC。I2S 初始化见 `qr_audio_board.c:81`。内存估算见[资源记录](S31_resource_budget.md)。
 
 | 信号 | GPIO / 地址 |
 | --- | --- |
