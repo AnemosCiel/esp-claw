@@ -1,0 +1,5 @@
+board: esp32_s31_coreboard1
+chip: esp32s31
+version: 1.0.0
+description: "ESP32-S31-Function-CoreBoard-1 with ES8311"
+manufacturer: "ESPRESSIF"

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if ! head -n 1 "$1" | grep -Eq '^(Merge |Revert |(feat|fix|refactor|docs|test|chore|ci|perf|build|revert)(\([^)]+\))?!?: .+)'; then
+    echo "Expected a Conventional Commit, e.g. feat(audio): add AEC" >&2
+    exit 1
+fi

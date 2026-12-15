@@ -1,0 +1,29 @@
+menu "Qwen Realtime"
+
+config QWEN_REALTIME
+    bool "Enable ESP32-S31-Function-CoreBoard-1 realtime voice support"
+    depends on IDF_TARGET_ESP32S31 && ESP_BOARD_ESP32_S31_COREBOARD1
+    default n
+    help
+        Only select on Function-CoreBoard-1. The service owns I2S0, I2C0,
+        ES8311 and the PA. Capture remains off until configured via the web UI.
+
+if QWEN_REALTIME
+
+config QR_AEC_DELAY_MS
+    int "Playback reference delay in milliseconds"
+    range 0 160
+    default 80
+
+config QR_AEC_RESIDUAL_THRESHOLD
+    int "Far-end residual gate (mean absolute PCM16 amplitude)"
+    range 0 32767
+    default 120
+
+config QR_PLAYBACK_GAIN_PERCENT
+    int "Playback gain in percent before resampling"
+    range 1 100
+    default 35
+
+endif
+endmenu

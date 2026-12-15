@@ -30,6 +30,9 @@ dependencies:
   http_server:
     path: ../components/http_server
 
+  qwen_realtime:
+    path: ../components/qwen_realtime
+
   settings:
     path: ../../../components/common/settings
 

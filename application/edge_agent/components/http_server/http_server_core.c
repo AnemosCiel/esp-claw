@@ -80,7 +80,8 @@ esp_err_t http_server_start(void)
     config.lru_purge_enable = true;
 
     uint32_t task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    // On the Qwen board both portals can trigger flash writes via NVS.
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && !CONFIG_QWEN_REALTIME
     if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= config.stack_size) {
         task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     }
@@ -105,12 +106,23 @@ esp_err_t http_server_start(void)
     ESP_RETURN_ON_ERROR(http_server_register_webim_session_routes(s_ctx.server), TAG, "Failed to register session routes");
     ESP_RETURN_ON_ERROR(httpd_register_err_handler(s_ctx.server, HTTPD_404_NOT_FOUND, http_server_captive_404_handler),
                         TAG, "Failed to register captive 404 handler");
+#if CONFIG_QWEN_REALTIME
+    // Start only after the original provisioning server is fully operational.
+    if (http_server_qwen_tls_start() != ESP_OK) {
+        ESP_LOGE(TAG, "HTTPS unavailable. Qwen settings disabled. HTTP provisioning remains available");
+    }
+#endif
 
     return ESP_OK;
 }
 
 esp_err_t http_server_stop(void)
 {
+#if CONFIG_QWEN_REALTIME
+    // Both servers use s_ctx.services. Join TLS first and retain its handle
+    // on failure so a subsequent stop can safely retry.
+    ESP_RETURN_ON_ERROR(http_server_qwen_tls_stop(), TAG, "Failed to stop Qwen HTTPS");
+#endif
     if (!s_ctx.server) {
         return ESP_OK;
     }

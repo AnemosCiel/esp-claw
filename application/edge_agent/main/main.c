@@ -30,6 +30,9 @@
 #include "cap_im_wechat.h"
 #endif
 #include "app_config.h"
+#if CONFIG_QWEN_REALTIME
+#include "qwen_realtime.h"
+#endif
 
 #define APP_ENABLE_MEM_LOG        (0)
 
@@ -487,6 +490,14 @@ void app_main(void)
 #endif
 
     register_wifi_command();
+
+#if CONFIG_QWEN_REALTIME
+    /* An audio or cloud failure must never take down the setup portal. */
+    esp_err_t voice_err = qwen_realtime_start();
+    if (voice_err != ESP_OK) {
+        ESP_LOGW(TAG, "Qwen Realtime unavailable: %s", esp_err_to_name(voice_err));
+    }
+#endif
 
 #if APP_ENABLE_MEM_LOG
     xTaskCreate(memory_monitor_task, "mem_mon", 4096, NULL, 1, NULL);

@@ -1,5 +1,6 @@
 import {
   Activity,
+  AudioLines,
   Blocks,
   Bot,
   DatabaseZap,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-solid';
 import { createMemo, createSignal, For, Show, type Component } from 'solid-js';
 import { t } from '../../i18n';
+import { appStatus } from '../../state/config';
 import { isDirty, type TabId } from '../../state/dirty';
 import { StatusSummary } from './StatusBar';
 
@@ -22,6 +24,7 @@ const IconStatus: Component = () => <Activity class={iconClass} />;
 const IconGear: Component = () => <Settings class={iconClass} />;
 const IconWifi: Component = () => <WifiPen class={iconClass} />;
 const IconLlm: Component = () => <Bot class={iconClass} />;
+const IconQwen: Component = () => <AudioLines class={iconClass} />;
 const IconIm: Component = () => <MessageSquareCode class={iconClass} />;
 const IconSearch: Component = () => <Search class={iconClass} />;
 const IconMemory: Component = () => <DatabaseZap class={iconClass} />;
@@ -37,6 +40,7 @@ export type LeafNode = {
     | 'navStatus'
     | 'navBasic'
     | 'navLlm'
+    | 'navQwen'
     | 'navIm'
     | 'navWebReq'
     | 'navMemory'
@@ -65,6 +69,7 @@ export const NAV_TREE: NavNode[] = [
     children: [
       { kind: 'leaf', id: 'basic', labelKey: 'navBasic', icon: IconWifi },
       { kind: 'leaf', id: 'llm', labelKey: 'navLlm', icon: IconLlm },
+      { kind: 'leaf', id: 'qwen', labelKey: 'navQwen', icon: IconQwen },
       { kind: 'leaf', id: 'im', labelKey: 'navIm', icon: IconIm },
       { kind: 'leaf', id: 'webreq', labelKey: 'navWebReq', icon: IconSearch },
     ],
@@ -257,7 +262,7 @@ export const Sidebar: Component<SidebarProps> = (props) => {
         </button>
         <Show when={!isCollapsed() && isOpen()}>
           <ul class="flex flex-col gap-0.5 mt-0.5">
-            <For each={group.children}>
+            <For each={group.children.filter((leaf) => leaf.id !== 'qwen' || appStatus()?.qwen_state)}>
               {(leaf) => <li>{renderLeaf(leaf, { indent: true })}</li>}
             </For>
           </ul>

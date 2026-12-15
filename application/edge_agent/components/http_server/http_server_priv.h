@@ -67,6 +67,12 @@ esp_err_t http_server_register_capabilities_routes(httpd_handle_t server);
 esp_err_t http_server_register_lua_modules_routes(httpd_handle_t server);
 esp_err_t http_server_register_config_routes(httpd_handle_t server);
 esp_err_t http_server_register_status_routes(httpd_handle_t server);
+#if CONFIG_QWEN_REALTIME
+esp_err_t http_server_register_qwen_routes(httpd_handle_t server);
+esp_err_t http_server_qwen_tls_start(void);
+esp_err_t http_server_qwen_tls_stop(void);
+bool http_server_qwen_tls_ready(void);
+#endif
 esp_err_t http_server_register_files_routes(httpd_handle_t server);
 #if CONFIG_APP_CLAW_LUA_MODULE_HTTP_SERVER
 esp_err_t http_server_register_lua_app_routes(httpd_handle_t server);

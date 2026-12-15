@@ -10,6 +10,7 @@
     "dev": "vite",
     "build": "vite build",
     "serve": "vite preview",
+    "test:qwen": "node --experimental-vm-modules test/qwen.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -22,6 +23,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
+    "jsdom": "27.2.0",
     "oxfmt": "^0.60.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^6.0.3",

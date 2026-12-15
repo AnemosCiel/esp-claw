@@ -34,6 +34,14 @@ set(http_server_requires
     heap
 )
 
+set(http_server_private_requires qwen_realtime)
+if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME)
+    list(APPEND http_server_private_requires esp_https_server mbedtls nvs_flash)
+endif()
+if(CONFIG_QWEN_REALTIME)
+    list(APPEND http_server_srcs "http_server_qwen_api.c" "http_server_qwen_tls.c")
+endif()
+
 if(CONFIG_APP_CLAW_LUA_MODULE_HTTP_SERVER)
     list(APPEND http_server_srcs "http_server_lua_app_api.c")
     list(APPEND http_server_requires lua_module_http_server)
@@ -49,6 +57,8 @@ idf_component_register(
         "${FRONTEND_PUBLIC_FAVICON_ICO}"
     REQUIRES
         ${http_server_requires}
+    PRIV_REQUIRES
+        ${http_server_private_requires}
 )
 
 # Rebuild the component whenever the bundled UI asset changes on disk.

@@ -1,0 +1,162 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "qr_config.h"
+
+#include <stddef.h>
+#include <string.h>
+
+#define QR_PATH "/api-ws/v1/realtime"
+#define QR_QUERY "?model="
+
+void qr_config_defaults(qr_config_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    strcpy(out->ws_url, QR_DEFAULT_WS_URL);
+    strcpy(out->model, QR_DEFAULT_MODEL);
+    strcpy(out->voice, "Tina");
+    strcpy(out->vad_mode, "semantic_vad");
+}
+
+const char *qr_config_masked_key(const qr_config_t *cfg)
+{
+    return cfg && cfg->api_key[0] ? "sk-****" : "";
+}
+
+static bool alphanumeric(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+static bool valid_token(const char *s, size_t capacity)
+{
+    if (!memchr(s, '\0', capacity) || !alphanumeric(*s)) {
+        return false;
+    }
+    for (; *s; ++s) {
+        if (!alphanumeric(*s) && *s != '-' && *s != '_' && *s != '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool equal_part(const char *start, const char *end, const char *target)
+{
+    size_t len = (size_t)(end - start);
+    return strlen(target) == len && memcmp(start, target, len) == 0;
+}
+
+bool qr_config_needs_workspace(const qr_config_t *cfg)
+{
+    if (!cfg || strncmp(cfg->model, "qwen3.8-", sizeof("qwen3.8-") - 1)) {
+        return false;
+    }
+    const char local[] = "wss://dashscope.aliyuncs.com/";
+    const char intl[] = "wss://dashscope-intl.aliyuncs.com/";
+    return !strncmp(cfg->ws_url, local, sizeof(local) - 1) ||
+           !strncmp(cfg->ws_url, intl, sizeof(intl) - 1);
+}
+
+static bool valid_host(const char *host, const char *end)
+{
+    if (equal_part(host, end, "dashscope.aliyuncs.com") ||
+        equal_part(host, end, "dashscope-intl.aliyuncs.com")) {
+        return true;
+    }
+    const char *dot = memchr(host, '.', (size_t)(end - host));
+    if (!dot || dot == host || dot - host > 63 || *host == '-' || dot[-1] == '-') {
+        return false;
+    }
+    for (const char *p = host; p < dot; ++p) {
+        if (!alphanumeric(*p) && *p != '-') {
+            return false;
+        }
+    }
+    return equal_part(dot, end, ".cn-beijing.maas.aliyuncs.com") ||
+           equal_part(dot, end, ".ap-southeast-1.maas.aliyuncs.com");
+}
+
+/* Narrow endpoint grammar prevents userinfo, ports, redirects via paths,
+ * embedded credentials, control bytes and ambiguous/duplicate model params. */
+static const char *endpoint_end(const qr_config_t *cfg)
+{
+    const char *url = cfg->ws_url;
+    const char scheme[] = "wss://";
+    if (!memchr(url, '\0', sizeof(cfg->ws_url)) || strncmp(url, scheme, sizeof(scheme) - 1)) {
+        return NULL;
+    }
+    const char *host = url + sizeof(scheme) - 1;
+    const char *path = strchr(host, '/');
+    if (!path || !valid_host(host, path) || strncmp(path, QR_PATH, sizeof(QR_PATH) - 1)) {
+        return NULL;
+    }
+    const char *end = path + sizeof(QR_PATH) - 1;
+    if (*end && (strncmp(end, QR_QUERY, sizeof(QR_QUERY) - 1) ||
+                 !valid_token(end + sizeof(QR_QUERY) - 1, sizeof(cfg->model)))) {
+        return NULL;
+    }
+    return end;
+}
+
+static const char *validate_fields(const qr_config_t *cfg)
+{
+    /* Check raw NVS representation before evaluating a potentially invalid bool. */
+    if (!cfg || *(const unsigned char *)&cfg->enabled > 1) {
+        return "Invalid enable switch";
+    }
+    if (cfg->api_key[0] && !valid_token(cfg->api_key, sizeof(cfg->api_key))) {
+        return "Invalid API key";
+    }
+    if (!valid_token(cfg->model, sizeof(cfg->model)) || !valid_token(cfg->voice, sizeof(cfg->voice))) {
+        return "Invalid model or voice";
+    }
+    if (!memchr(cfg->vad_mode, '\0', sizeof(cfg->vad_mode)) ||
+        (strcmp(cfg->vad_mode, "semantic_vad") && strcmp(cfg->vad_mode, "server_vad"))) {
+        return "Invalid VAD mode";
+    }
+    return NULL;
+}
+
+bool qr_config_valid(const qr_config_t *cfg)
+{
+    if (validate_fields(cfg)) {
+        return false;
+    }
+    const char *end = endpoint_end(cfg);
+    return end && *end && !strcmp(end + sizeof(QR_QUERY) - 1, cfg->model);
+}
+
+const char *qr_config_prepare(qr_config_t *next, const qr_config_t *saved, bool clear_key)
+{
+    const char *err = validate_fields(next);
+    if (err) {
+        return err;
+    }
+    if (!qr_config_valid(saved) || saved == next) {
+        return "Invalid previous configuration";
+    }
+    const char *end = endpoint_end(next);
+    if (!end) {
+        return "Use the DashScope or workspace WSS endpoint with /api-ws/v1/realtime";
+    }
+    size_t base_len = (size_t)(end - next->ws_url);
+    size_t len = base_len + sizeof(QR_QUERY) - 1 + strlen(next->model);
+    if (len >= sizeof(next->ws_url)) {
+        return "Endpoint too long";
+    }
+    if (clear_key && next->api_key[0]) {
+        return "Cannot set and clear the key together";
+    }
+    if (!next->api_key[0] && !clear_key && saved->api_key[0]) {
+        if (strncmp(saved->ws_url, next->ws_url, base_len) || saved->ws_url[base_len] != '?') {
+            return "Re-enter or clear the API key when changing endpoints";
+        }
+        strcpy(next->api_key, saved->api_key);
+    }
+    /* Zero unused bytes as well, including remnants of a previously longer value. */
+    memset(next->ws_url + base_len, 0, sizeof(next->ws_url) - base_len);
+    strcpy(next->ws_url + base_len, QR_QUERY);
+    strcpy(next->ws_url + base_len + sizeof(QR_QUERY) - 1, next->model);
+    size_t key_len = strlen(next->api_key);
+    memset(next->api_key + key_len, 0, sizeof(next->api_key) - key_len);
+    return NULL;
+}

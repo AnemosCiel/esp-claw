@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+mode=fast
+while read -r local_ref local_sha remote_ref remote_sha; do
+    case "$remote_ref" in refs/heads/main|refs/heads/master) mode=full ;; esac
+done
+exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode "$mode"

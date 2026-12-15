@@ -1,4 +1,7 @@
 # Build output
+.ci/
+application/edge_agent/components/gen_bmgr_codes/
+application/edge_agent/board_manager.defaults
 build/
 tmp/
 releases/

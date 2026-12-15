@@ -128,7 +128,21 @@ export function blankConfig(): Partial<AppConfig> {
   return {};
 }
 
+export type QwenSettings = {
+  enabled: boolean;
+  api_key: string; // A mask on read; empty on write retains the stored key.
+  ws_url: string;
+  model: string;
+  voice: string;
+  vad_mode: 'semantic_vad' | 'server_vad';
+};
+
+export type QwenResponse = QwenSettings & { recovery_required: boolean };
+
 export type StatusInfo = {
+  qwen_state?: 'disabled' | 'unconfigured' | 'connecting' | 'ready' | 'error' | 'standby';
+  qwen_reason?: string;
+  qwen_https?: boolean;
   boot_id: string;
   wifi_connected: boolean;
   ip: string;
@@ -216,6 +230,34 @@ async function request<T>(
 
 export function fetchStatus(signal?: AbortSignal) {
   return request<StatusInfo>('/api/status', { signal }, 'Failed to load status');
+}
+
+function qwenEndpoint() {
+  if (window.location.protocol !== 'https:') throw new Error('Qwen settings require HTTPS');
+  // Resolve against the device origin, independent of the page's base URL.
+  return window.location.origin + '/api/qwen-realtime';
+}
+
+export function fetchQwenSettings() {
+  return request<QwenResponse>(
+    qwenEndpoint(),
+    { signal: AbortSignal.timeout(10000), redirect: 'error' },
+    'Failed to load Qwen settings',
+  );
+}
+
+export function saveQwenSettings(settings: QwenSettings, clearKey: boolean) {
+  return request<QwenResponse>(
+    qwenEndpoint(),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...settings, clear_api_key: clearKey }),
+      signal: AbortSignal.timeout(10000),
+      redirect: 'error',
+    },
+    'Failed to save Qwen settings',
+  );
 }
 
 /** Fetch a subset of the configuration, filtered by group names. */

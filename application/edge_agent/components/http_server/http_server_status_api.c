@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "http_server_priv.h"
+#if CONFIG_QWEN_REALTIME
+#include "qwen_realtime.h"
+#endif
 
 static esp_err_t status_handler(httpd_req_t *req)
 {
@@ -28,6 +31,13 @@ static esp_err_t status_handler(httpd_req_t *req)
     http_server_json_add_string(root, "ap_ssid", status.ap_ssid);
     http_server_json_add_string(root, "ap_ip", status.ap_ip);
     http_server_json_add_string(root, "wifi_mode", status.wifi_mode);
+#if CONFIG_QWEN_REALTIME
+    cJSON_AddBoolToObject(root, "qwen_https", http_server_qwen_tls_ready());
+    char state[24], reason[128];
+    qr_status_get(state, sizeof(state), reason, sizeof(reason));
+    http_server_json_add_string(root, "qwen_state", state);
+    http_server_json_add_string(root, "qwen_reason", reason);
+#endif
     return http_server_send_json_response(req, root);
 }
 

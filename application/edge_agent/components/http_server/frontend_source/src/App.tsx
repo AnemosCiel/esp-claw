@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, lazy, on, onCleanup, onMount, Show, Suspense } from 'solid-js';
+import { createEffect, createMemo, createSignal, lazy, Match, on, onCleanup, onMount, Show, Suspense, Switch } from 'solid-js';
 import type { Component } from 'solid-js';
 
 import { fetchStatus, restartDevice } from './api/client';
@@ -36,6 +36,7 @@ const MemoryPage = lazy(() =>
   import('./pages/MemoryPage').then((mod) => ({ default: mod.MemoryPage })),
 );
 const LlmPage = lazy(() => import('./pages/LlmPage').then((mod) => ({ default: mod.LlmPage })));
+const QwenPage = lazy(() => import('./pages/QwenPage').then((mod) => ({ default: mod.QwenPage })));
 const ImPage = lazy(() => import('./pages/ImPage').then((mod) => ({ default: mod.ImPage })));
 const CapabilitiesPage = lazy(() =>
   import('./pages/CapabilitiesPage').then((mod) => ({ default: mod.CapabilitiesPage })),
@@ -67,6 +68,7 @@ function readTabFromHash(): RouteId {
 }
 
 const App: Component = () => {
+  const dedicatedQwen = () => window.location.protocol === 'https:' && !!appStatus()?.qwen_state;
   const statusReady = createMemo(() => appStatus() !== null);
   const [currentTab, setCurrentTab] = createSignal<RouteId>(readTabFromHash());
   const [restartOverlay, setRestartOverlay] = createSignal<RestartOverlayState>({
@@ -98,6 +100,10 @@ const App: Component = () => {
   };
 
   const onHashChange = () => {
+    if (dedicatedQwen()) {
+      window.location.hash = '#qwen';
+      return;
+    }
     const next = readTabFromHash();
     if (next === currentTab()) return;
     if (anyDirty()) {
@@ -133,12 +139,18 @@ const App: Component = () => {
     window.location.hash = '#' + currentTab();
   });
 
+  createEffect(() => {
+    const status = appStatus();
+    if (dedicatedQwen()) setCurrentTab('qwen');
+    else if (status && currentTab() === 'qwen' && !status.qwen_state) setCurrentTab('status');
+  });
+
   const handleSelectTab = (next: TabId) => {
     setCurrentTab(next);
   };
 
   createEffect(on([configGeneration, statusReady], () => {
-    if (statusReady()) void bootstrap();
+    if (statusReady() && !dedicatedQwen()) void bootstrap();
   }));
 
   const bootstrap = async () => {
@@ -264,8 +276,7 @@ const App: Component = () => {
               class="min-w-0 border-0 m-0 p-0"
               disabled={!deviceConnected() || configSyncError()}
             >
-              <Show
-                when={currentTab() === 'start'}
+              <Switch
                 fallback={
                   <Layout currentTab={currentTab() as TabId} onSelectTab={handleSelectTab}>
                     <Suspense
@@ -285,6 +296,13 @@ const App: Component = () => {
                       </Show>
                       <Show when={currentTab() === 'llm'}>
                         <LlmPage />
+                      </Show>
+                      <Show when={currentTab() === 'qwen' && appStatus()?.qwen_state}>
+                        <QwenPage
+                          onRestartRequest={() =>
+                            void handleRestartRequest({ reloadOnSuccess: true })
+                          }
+                        />
                       </Show>
                       <Show when={currentTab() === 'im'}>
                         <ImPage
@@ -327,16 +345,29 @@ const App: Component = () => {
                   </Layout>
                 }
               >
-                <Suspense
-                  fallback={
-                    <div class="p-6 text-[var(--color-text-muted)]">{t('statusLoading')}</div>
-                  }
-                >
-                  <SetupWizardPage
-                    onRestartRequest={(targetTab) => void handleRestartRequest({ targetTab })}
-                  />
-                </Suspense>
-              </Show>
+                <Match when={dedicatedQwen()}>
+                  <main class="h-screen overflow-auto">
+                    <div class="max-w-5xl mx-auto w-full p-4 sm:p-6">
+                      <Suspense fallback={<div class="p-6">{t('statusLoading')}</div>}>
+                        <QwenPage
+                          onRestartRequest={() => void handleRestartRequest({ reloadOnSuccess: true })}
+                        />
+                      </Suspense>
+                    </div>
+                  </main>
+                </Match>
+                <Match when={currentTab() === 'start'}>
+                  <Suspense
+                    fallback={
+                      <div class="p-6 text-[var(--color-text-muted)]">{t('statusLoading')}</div>
+                    }
+                  >
+                    <SetupWizardPage
+                      onRestartRequest={(targetTab) => void handleRestartRequest({ targetTab })}
+                    />
+                  </Suspense>
+                </Match>
+              </Switch>
             </fieldset>
           )}
         </Show>

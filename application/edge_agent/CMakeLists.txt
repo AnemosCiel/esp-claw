@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 
+# On Windows the main and generated ELF compilation commands can exceed the
+# CreateProcess limit when ESP-SR and its transitive include paths are present.
+if(CMAKE_HOST_WIN32 AND CMAKE_GENERATOR MATCHES "Ninja")
+    set(CMAKE_NINJA_FORCE_RESPONSE_FILE ON)
+endif()
+
 include("${CMAKE_SOURCE_DIR}/tools/cmake/esp_idf_patch.cmake")
 include("${CMAKE_SOURCE_DIR}/tools/cmake/flash_partition_defaults.cmake")
 
