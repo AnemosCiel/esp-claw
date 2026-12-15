@@ -14,6 +14,7 @@ export type RestartOverlayState = {
 type RestartOverlayProps = {
   state: RestartOverlayState;
   onClose: () => void;
+  hint?: string;
 };
 
 export const RestartOverlay: Component<RestartOverlayProps> = (props) => {
@@ -43,7 +44,7 @@ export const RestartOverlay: Component<RestartOverlayProps> = (props) => {
                         {t('restartOverlayPolling')}
                       </Match>
                       <Match when={props.state.phase === 'error'}>
-                        {t('restartOverlayErrorTitle')}
+                        {props.hint ? t('restartOverlayTitle') : t('restartOverlayErrorTitle')}
                       </Match>
                     </Switch>
                   </p>
@@ -51,12 +52,12 @@ export const RestartOverlay: Component<RestartOverlayProps> = (props) => {
               </div>
 
               <Show when={props.state.phase !== 'error'}>
-                <Banner kind="info" message={t('restartOverlayHint') as string} />
+                <Banner kind="info" message={props.hint ?? t('restartOverlayHint') as string} />
               </Show>
 
               <Show when={props.state.phase === 'error'}>
                 <Banner
-                  kind="error"
+                  kind={props.hint ? 'info' : 'error'}
                   message={props.state.error ?? (t('restartOverlayTimeout') as string)}
                 />
               </Show>

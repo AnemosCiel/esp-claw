@@ -1,6 +1,6 @@
 # S31 Qwen Realtime 现场指南
 
-> 阶段 1 软件实现及离线验收完成：干净代码独立只读审查和 full 全量 QA 通过；未发布、未合入、未推送、待实板联调。文档提交后重跑 full，交付以 `.ci/last-report.json` 中 `git_dirty=false` 且匹配当前 HEAD 的 PASS full 包为准。禁止将真实 Key、Wi-Fi 密码或敏感对话写入文档、日志或命令历史。
+> 一页配置和自动重启已实现，实板对话待验收；既往 QA 不代表当前版本通过。交付以匹配当前 HEAD 且 `git_dirty=false` 的 `.ci/last-report.json` PASS full 报告为准。禁止记录真实 Key、Wi-Fi 密码或敏感对话。
 
 ## 链路与硬件映射
 
@@ -18,16 +18,14 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 
 映射依据：`application/edge_agent/boards/espressif/esp32_s31_coreboard1/qr_board.h:4`。参考时序与声学延迟要按实板及环境验证。
 
-## 配置
+## 一阶段配置与验收
 
-1. 首次配网可用手机连接设备热点，默认名称形如 `esp-claw-XXXXXX`；实际 SSID、认证方式和页面 URL 以 115200 波特串口的 `Provisioning portal` 行为准。打开该 URL，在“Wi-Fi 设置”填写可信网络并保存、按页面提示重启；再接入同一可信网络访问设备。不要改变开发电脑的 Wi-Fi。首次向导的通用 LLM 步骤可点“跳过”，无需为 Qwen Realtime 填写通用 LLM Key；跳过不保存该步骤修改。依据：`application/edge_agent/main/main.c:478`、`application/edge_agent/components/http_server/frontend_source/src/pages/SetupWizardPage.tsx:1244`。
-2. 配好网络后，在设备网页进入**系统设置 → Qwen Realtime**，打开该设备的 `https://<设备IP>/#qwen`。HTTP 的 80 端口保留配网和状态，拒绝 Qwen 配置接口；HTTPS 不可用时停止配置，不会降级到 HTTP。先在浏览器证书详情逐位比对 SHA-256 与开发板串口 `HTTPS certificate SHA-256` 输出；**不一致或无法确认即停止，不输入 Key**。开发板串口使用 UART0 或 USB Serial/JTAG，波特率 115200。自签证书会触发浏览器警告；证书 SAN 包含 `192.168.4.1`，用 STA 地址还可能出现主机名警告，必须独立比对指纹。
-3. 每台设备首次生成自签证书，正常重启后继续使用同一身份；重新烧写或擦除 NVS 可能改变它，证书变化时须重新核对。没有额外管理口令，NVS 默认不加密；仅在可信隔离网络使用。默认关闭且无 Key。确认指纹后，Qwen 3.8 需对应业务空间的 Workspace ID 和 API Key：填入 ID 可自动生成北京地址，也可粘贴北京或新加坡的完整专属 WSS 地址。
-4. 默认模型为 `qwen3.8-omni-flash-realtime`，默认字符串为 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime`，但该模型必须使用业务空间专属域名。以 [阿里云官方文档](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access) 和实际控制台为准；北京地址格式：`wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime`。占位符不是凭据。
-5. 开启并保存，**重启后生效**。读取时 Key 脱敏；空 Key 保留原值，显式勾选清除才删除；切换服务地址时需重新输入或清除 Key。损坏配置按页面提示重新填写。上行开始后持续采集并上传麦克风音频，串口转写可能含隐私。停用时关闭开关并保存、重启；需要删除密钥时勾选清除并保存、重启。
-6. 状态可在页面或 `GET /api/status` 的 `qwen_state`、`qwen_reason` 查询；设置接口为 HTTPS `GET/POST /api/qwen-realtime`。无 Key 为 `unconfigured`；已启用、有 Key 但 Qwen 3.8 仍使用通用域名时为 `error`，提示专属地址且不发起连接。其余连接错误以状态及现场日志判断。音频路径连续 3 次失败报告故障，8 次连续成功恢复；现场表现待验。
+1. 首次使用手机连接设备热点，默认名称形如 `esp-claw-XXXXXX`，实际热点信息以串口为准；在可信隔离网络内使用串口 115200 查看热点信息与 `HTTPS certificate SHA-256`，打开 `https://192.168.4.1/#qwen`。在浏览器证书详情逐位核对 SHA-256 与串口指纹，不一致或无法确认即停止，勿输入 Key。自签证书会触发警告；证书变化须重新核对。无需经过通用向导，也不要切换开发电脑 Wi-Fi。
+2. 在“配置 Wi-Fi 和语音对话”中填写 Wi-Fi 和有效的北京百炼 API Key，选择“保存、启用语音并重启”。若设备已联网，只需填写 Key；如仅需配网可选择“仅保存 Wi-Fi 并重启”。“高级设置 · 语音开关、模型与密钥”保留高级配置。
+3. 默认使用 `qwen3.5-omni-flash-realtime`、北京通用地址、Tina、`server_vad`。Qwen 3.8 仍需配置对应业务空间专属地址；已有设置不静默覆盖。参考[阿里云接入文档](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access)和[客户端事件](https://help.aliyun.com/zh/model-studio/client-events)。
+4. 重启并联网后，对实板说一句话，听到与问题对应且可辨认的语音回答才算一阶段达标；允许等待较长、音质一般。当前尚未实板验证。失败时记录脱敏状态及现象，不记录凭据或对话内容。
 
-接口实现见 `application/edge_agent/components/http_server/http_server_qwen_api.c:161` 和 `application/edge_agent/components/http_server/http_server_status_api.c:37`。
+未联网时页面先向 HTTPS `POST /api/qwen-wifi` 提交 `wifi_ssid`（1–31 字节）和 `wifi_password`（空或 8–63 字节），再提交 `/api/qwen-realtime` 并请求 `/api/restart`。这些请求不是事务，中途失败可能部分保存；按提示检查当前配置再重试。HTTP 不接受 Qwen 配置，HTTPS 不可用时停止。未增加管理口令且 NVS 默认未加密；仅可信隔离网络使用。启用后麦克风音频持续上传，日志可能含敏感信息。
 
 ## 交付及回家自行烧板
 

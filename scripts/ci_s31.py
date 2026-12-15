@@ -284,10 +284,12 @@ def package(names):
         "First install only. This overwrites application and filesystem data. Back up first.\n"
         "Extract all files. From this directory in the IDF shell, replace COMx with your port:\n"
         'python -m esptool --chip esp32s31 --port COMx --no-stub write-flash "@flash_args"\n'
-        "After Wi-Fi setup, open HTTPS on the same device hostname or IP address.\n"
-        "Compare the browser certificate fingerprint with the SHA-256 fingerprint on the serial console.\n"
-        "Only continue if they match. Open Qwen Realtime. Qwen 3.8 requires your Bailian Workspace ID\n"
-        "and the DashScope API key for that workspace.\n",
+        "Connect to the device hotspot (default esp-claw-XXXXXX) and open https://192.168.4.1/#qwen\n"
+        "Compare the browser certificate SHA-256 fingerprint with the serial console (115200 baud).\n"
+        "Only if they match, enter your Wi-Fi settings and Beijing Bailian API key.\n"
+        "Save and enable voice. The device restarts automatically and sends microphone audio to Qwen.\n"
+        "The default Qwen 3.5 Omni Flash Realtime needs no workspace ID. Advanced Qwen 3.8 setup\n"
+        "requires a workspace-specific WSS endpoint and a matching API key.\n",
         encoding="ascii")
     names += ["RELEASE.json", "README.txt"]
     hashes = {name: artifact(folder / name)["sha256"] for name in names}

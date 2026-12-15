@@ -381,10 +381,13 @@ static void fragments(void)
 
 static void update(void)
 {
-    CHECK(!qr_session_update(message, 10, "Tina", "semantic_vad"));
-    CHECK(!qr_session_update(message, sizeof(message), "Tina\"", "semantic_vad"));
-    CHECK(!qr_session_update(message, sizeof(message), "Tina", "manual"));
-    CHECK(qr_session_update(message, sizeof(message), "Tina", "semantic_vad"));
+    const char *advanced = "qwen3.8-omni-flash-realtime";
+    const char *standard = "qwen3.5-omni-flash-realtime";
+    CHECK(!qr_session_update(message, 10, advanced, "Tina", "semantic_vad"));
+    CHECK(!qr_session_update(message, sizeof(message), advanced, "Tina\"", "semantic_vad"));
+    CHECK(!qr_session_update(message, sizeof(message), advanced, "Tina", "manual"));
+    CHECK(!qr_session_update(message, sizeof(message), NULL, "Tina", "server_vad"));
+    CHECK(qr_session_update(message, sizeof(message), advanced, "Tina", "semantic_vad"));
     cJSON *root = cJSON_Parse(message);
     ASSERT_STR(root, "type", "session.update");
     cJSON *session = ITEM(root, "session");
@@ -407,10 +410,23 @@ static void update(void)
     ASSERT_STR(out, "type", "pcm");
     CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == 24000);
     cJSON_Delete(root);
-    CHECK(qr_session_update(message, sizeof(message), "test_voice-1", "server_vad"));
+    CHECK(qr_session_update(message, sizeof(message), standard, "Tina", "server_vad"));
     root = cJSON_Parse(message);
-    ASSERT_STR(ITEM(ITEM(root, "session"), "turn_detection"), "type", "server_vad");
+    session = ITEM(root, "session");
+    ASSERT_STR(session, "voice", "Tina");
+    ASSERT_STR(ITEM(session, "turn_detection"), "type", "server_vad");
+    modes = ITEM(session, "modalities");
+    CHECK(cJSON_GetArraySize(modes) == 2 && !strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(modes, 1)), "audio"));
+    audio = ITEM(session, "audio");
+    in = ITEM(ITEM(audio, "input"), "format");
+    out = ITEM(ITEM(audio, "output"), "format");
+    CHECK(cJSON_GetArraySize(in) == 2 && !ITEM(ITEM(audio, "output"), "voice"));
+    ASSERT_STR(in, "type", "pcm");
+    CHECK(cJSON_GetNumberValue(ITEM(in, "sample_rate")) == 16000);
+    ASSERT_STR(out, "type", "pcm");
+    CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == 24000);
     cJSON_Delete(root);
+    CHECK(qr_session_update(message, sizeof(message), standard, "test_voice-1", "server_vad"));
 }
 
 static void receive(qr_session_t *s, const char *json, qr_action_t action, const char *value)

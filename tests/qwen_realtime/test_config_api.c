@@ -15,13 +15,51 @@
 #error "This test requires active assertions"
 #endif
 
-static httpd_uri_t routes[2];
+enum { WIFI_POST = 2 };
+static httpd_uri_t routes[3];
 static int plain_server, tls_server;
 static httpd_req_t req;
 static qr_config_t pending, stored;
 static bool opened, has_record;
 static unsigned commits, checks;
 static enum { NO_FAULT, SHORT_BLOB, LONG_BLOB, READ_ERROR, WRITE_ERROR, COMMIT_ERROR } fault;
+static app_config_t app = {.llm_api_key = "dummy-for-test"};
+static unsigned wifi_saves;
+
+static esp_err_t load_config(app_config_t *out)
+{
+    assert(!http_server_config_try_lock());
+    *out = app;
+    return fault == READ_ERROR ? ESP_ERR_INVALID_ARG : ESP_OK;
+}
+
+esp_err_t app_config_validate_wifi(const app_config_t *config, const char **message)
+{
+    (void)message;
+    size_t len = strlen(config->wifi_password);
+    return strlen(config->wifi_ssid) < 32 && (!len || (len >= 8 && len <= 63))
+           ? ESP_OK : ESP_ERR_INVALID_ARG;
+}
+
+static esp_err_t save_config(const app_config_t *config)
+{
+    assert(!http_server_config_try_lock());
+    assert(!strcmp(config->llm_api_key, "dummy-for-test"));
+    if (fault == WRITE_ERROR) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    app = *config;
+    ++wifi_saves;
+    return ESP_OK;
+}
+
+http_server_ctx_t *http_server_ctx(void)
+{
+    static http_server_ctx_t ctx = {
+        .services = {.load_config = load_config, .save_config = save_config},
+    };
+    return &ctx;
+}
 
 esp_err_t httpd_resp_send_500(httpd_req_t *request)
 {
@@ -83,8 +121,13 @@ esp_err_t httpd_register_uri_handler(httpd_handle_t server, httpd_uri_t *route)
 {
     assert(server == &tls_server);
     assert(route->method == HTTP_GET || route->method == HTTP_POST);
-    assert(!strcmp(route->uri, "/api/qwen-realtime"));
-    routes[route->method] = *route;
+    if (!strcmp(route->uri, "/api/qwen-wifi")) {
+        assert(route->method == HTTP_POST && !routes[WIFI_POST].handler);
+        routes[WIFI_POST] = *route;
+    } else {
+        assert(!strcmp(route->uri, "/api/qwen-realtime"));
+        routes[route->method] = *route;
+    }
     return ESP_OK;
 }
 
@@ -145,7 +188,7 @@ void nvs_close(nvs_handle_t handle)
 
 static void request(int method, const char *body, const char *type, int expected)
 {
-    req = (httpd_req_t){.method = method, .content_len = strlen(body), .body = body, .type = type};
+    req = (httpd_req_t){.method = routes[method].method, .content_len = strlen(body), .body = body, .type = type};
     assert(routes[method].handler(&req) == ESP_OK);
     assert(!opened);
     if (req.status != expected) {
@@ -156,25 +199,68 @@ static void request(int method, const char *body, const char *type, int expected
     ++checks;
 }
 
-#define FIELDS "\"enabled\":true,\"voice\":\"Tina\",\"model\":\"qwen3.8-omni-flash-realtime\",\"vad_mode\":\"semantic_vad\","
-#define ENDPOINT "\"ws_url\":\"wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime\","
+#define FIELDS "\"enabled\":true,\"voice\":\"Tina\",\"model\":\"qwen3.5-omni-flash-realtime\",\"vad_mode\":\"server_vad\","
+#define ENDPOINT "\"ws_url\":\"wss://dashscope.aliyuncs.com/api-ws/v1/realtime\","
 #define FORM(KEY, CLEAR) "{" FIELDS ENDPOINT "\"api_key\":\"" KEY "\",\"clear_api_key\":" CLEAR "}"
 #define POST(body, wanted) request(HTTP_POST, body, "application/json", wanted)
 #define GET(wanted) request(HTTP_GET, "", NULL, wanted)
+#define WIFI(SSID, PWD) "{\"wifi_ssid\":\"" SSID "\",\"wifi_password\":\"" PWD "\"}"
+#define SAVE_WIFI(body, wanted) request(WIFI_POST, body, "application/json; charset=utf-8", wanted)
+
+static void test_wifi(void)
+{
+    assert(routes[WIFI_POST].handler);
+    SAVE_WIFI(WIFI(" guest ", " [x]{y}\\\"\\\\u0000 "), 200);
+    assert(!strcmp(req.reply, "{\"ok\":true}") && !strcmp(app.wifi_ssid, " guest "));
+    assert(!strcmp(app.wifi_password, " [x]{y}\"\\u0000 "));
+    SAVE_WIFI(WIFI("Cafe", ""), 200);
+    assert(!app.wifi_password[0]);
+    SAVE_WIFI(WIFI("1234567890123456789012345678\\u4e2d",
+                   "123456789012345678901234567890123456789012345678901234567890123"), 200);
+    assert(strlen(app.wifi_ssid) == 31 && strlen(app.wifi_password) == 63);
+    SAVE_WIFI(WIFI("12345678901234567890123456789\\u4e2d", ""), 400);
+    SAVE_WIFI(WIFI("Cafe", "1234567890123456789012345678901234567890123456789012345678901234"), 400);
+    SAVE_WIFI(WIFI("", "dummy-for-test"), 400);
+    SAVE_WIFI(WIFI("Cafe", "1234567"), 400);
+    SAVE_WIFI(WIFI("Cafe\\u0000tail", "dummy-for-test"), 400);
+    SAVE_WIFI(WIFI("Cafe\\uZZZZtail", "dummy-for-test"), 400);
+    SAVE_WIFI(WIFI("Cafe", "dummy-for-test\\u0000tail"), 400);
+    SAVE_WIFI("{\"wifi_ssid\":\"Cafe\"}", 400);
+    SAVE_WIFI("{\"wifi_ssid\":\"Cafe\",\"wifi_password\":false}", 400);
+    SAVE_WIFI("{\"wifi_ssid\":\"Cafe\",\"wifi_password\":[]}", 400);
+    SAVE_WIFI("{\"wifi_ssid\":\"Cafe\",\"wifi_password\":\"\",\"wifi_password\":\"\"}", 400);
+    SAVE_WIFI("{\"wifi_ssid\":\"Cafe\",\"wifi_password\":\"\",\"llm_api_key\":\"\"}", 400);
+    request(WIFI_POST, WIFI("Cafe", "dummy-for-test"), "text/plain", 400);
+    assert(http_server_config_try_lock());
+    SAVE_WIFI(WIFI("Cafe", "dummy-for-test"), 500);
+    http_server_config_unlock();
+    fault = READ_ERROR;
+    SAVE_WIFI(WIFI("Cafe", "dummy-for-test"), 500);
+    fault = WRITE_ERROR;
+    SAVE_WIFI(WIFI("Cafe", "dummy-for-test"), 500);
+    fault = NO_FAULT;
+    assert(wifi_saves == 3 && strlen(app.wifi_ssid) == 31 && strlen(app.wifi_password) == 63);
+    SAVE_WIFI(WIFI("Cafe", "dummy-for-test"), 200);
+    assert(wifi_saves == 4 && !strcmp(app.wifi_password, "dummy-for-test") && !has_record);
+}
 
 int main(void)
 {
     assert(http_server_register_qwen_routes(NULL) == ESP_ERR_INVALID_ARG);
     ++checks;
     assert(http_server_register_qwen_routes(&plain_server) == ESP_ERR_INVALID_ARG);
-    assert(!routes[HTTP_GET].handler && !routes[HTTP_POST].handler);
+    assert(!routes[HTTP_GET].handler && !routes[HTTP_POST].handler && !routes[WIFI_POST].handler);
     ++checks;
     assert(http_server_register_qwen_routes(&tls_server) == ESP_OK);
     ++checks;
     GET(200);
     assert(strstr(req.reply, "\"enabled\":false") && !strstr(req.reply, "****"));
+    assert(strstr(req.reply, QR_DEFAULT_WS_URL) && strstr(req.reply, "\"voice\":\"Tina\"") &&
+           strstr(req.reply, "\"vad_mode\":\"server_vad\""));
+    test_wifi();
     POST(FORM("dummy-for-test", "false"), 200);
     assert(strstr(req.reply, "sk-****"));
+    assert(stored.enabled && !strcmp(stored.ws_url, QR_DEFAULT_WS_URL) && !qr_config_needs_workspace(&stored));
     assert(commits == 1 && !strcmp(stored.api_key, "dummy-for-test"));
     GET(200);
     assert(strstr(req.reply, "sk-****") && strstr(req.reply, "?model=" QR_DEFAULT_MODEL));

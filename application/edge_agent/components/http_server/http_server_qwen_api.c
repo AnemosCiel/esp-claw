@@ -2,12 +2,23 @@
 #include "http_server_priv.h"
 #include "qr_config.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-/* Keep secrets out of the general app config, status and JSON responses.
- * HTTP handlers run sequentially on the same server task. */
+static atomic_flag config_busy = ATOMIC_FLAG_INIT;
+
+bool http_server_config_try_lock(void)
+{
+    return !atomic_flag_test_and_set(&config_busy);
+}
+
+void http_server_config_unlock(void)
+{
+    atomic_flag_clear(&config_busy);
+}
+
 static void wipe(void *data, size_t size)
 {
     volatile unsigned char *p = data;
@@ -85,6 +96,44 @@ static bool is_json_type(char *type)
     return strcasecmp(type, "charset=utf-8") == 0 || strcasecmp(type, "charset=\"utf-8\"") == 0;
 }
 
+/* Bound nesting before cJSON parses the object. Brackets in quoted Wi-Fi
+ * credentials are ordinary data, as is a literal escaped backslash. */
+static bool flat_object(const char *buf)
+{
+    bool quoted = false, opened = false;
+    for (const char *p = buf; *p; ++p) {
+        if (*p == '"') {
+            quoted = !quoted;
+        } else if (quoted && *p == '\\') {
+            ++p;
+            /* cJSON can also decode malformed hex escapes to NUL. */
+            if (!*p || (*p == 'u' && (strspn(p + 1, "0123456789abcdefABCDEF") < 4 ||
+                                      !strncmp(p + 1, "0000", 4)))) {
+                return false;
+            }
+        } else if (quoted && (unsigned char)*p < 0x20) {
+            return false;
+        } else if (!quoted && (*p == '[' || *p == '{')) {
+            if (*p == '[' || opened) {
+                return false;
+            }
+            opened = true;
+        }
+    }
+    return opened && !quoted;
+}
+
+static void free_settings(cJSON *root)
+{
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, root) {
+        if (item->valuestring) {
+            wipe(item->valuestring, strlen(item->valuestring));
+        }
+    }
+    cJSON_Delete(root);
+}
+
 static cJSON *receive_settings(httpd_req_t *req)
 {
     char type[40];
@@ -108,9 +157,7 @@ static cJSON *receive_settings(httpd_req_t *req)
     /* Only flat string/bool fields are legal. Bound cJSON nesting and reject
      * NULs (raw or escaped) that would silently truncate a secret/endpoint. */
     cJSON *root = NULL;
-    char *start = strchr(buf, '{');
-    if (offset == req->content_len && strlen(buf) == offset && start &&
-        !strchr(start + 1, '{') && !strchr(buf, '[') && !strstr(buf, "\\u0000")) {
+    if (offset == req->content_len && strlen(buf) == offset && flat_object(buf)) {
         root = cJSON_ParseWithOpts(buf, NULL, true);
     }
     wipe(buf, req->content_len);
@@ -138,13 +185,7 @@ static esp_err_t settings_handler(httpd_req_t *req)
         cJSON *root = receive_settings(req);
         qr_config_t *next = &configs[1];
         const char *error = root ? parse_settings(root, next, configs) : "Expected a flat JSON object";
-        cJSON *item = NULL;
-        cJSON_ArrayForEach(item, root) {
-            if (item->valuestring) {
-                wipe(item->valuestring, strlen(item->valuestring));
-            }
-        }
-        cJSON_Delete(root);
+        free_settings(root);
         if (error) {
             result = httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, error);
         } else if (qr_config_save(next) != ESP_OK) {
@@ -156,6 +197,54 @@ static esp_err_t settings_handler(httpd_req_t *req)
     wipe(configs, (writing ? 2 : 1) * sizeof(*configs));
     free(configs);
     return result;
+}
+
+static esp_err_t wifi_handler(httpd_req_t *req)
+{
+    cJSON *root = receive_settings(req);
+    const char *ssid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "wifi_ssid"));
+    const char *password = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "wifi_password"));
+    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 2 || !ssid || !*ssid || !password ||
+        strlen(ssid) >= sizeof(((app_config_t *)0)->wifi_ssid) ||
+        strlen(password) >= sizeof(((app_config_t *)0)->wifi_password)) {
+        free_settings(root);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Expected Wi-Fi name and password");
+    }
+
+    // Never expose the full app configuration or place it on the TLS task stack.
+    app_config_t *config = calloc(1, sizeof(*config));
+    if (!config || !http_server_config_try_lock()) {
+        free(config);
+        free_settings(root);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Configuration busy, retry");
+    }
+    http_server_services_t *services = &http_server_ctx()->services;
+    esp_err_t err = services->load_config(config);
+    bool invalid = false;
+    if (err == ESP_OK) {
+        strcpy(config->wifi_ssid, ssid);
+        strcpy(config->wifi_password, password);
+        invalid = app_config_validate_wifi(config, NULL) != ESP_OK;
+        if (!invalid) {
+            err = services->save_config(config);
+        }
+    }
+    http_server_config_unlock();
+    wipe(config, sizeof(*config));
+    free(config);
+    free_settings(root);
+    if (invalid) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid Wi-Fi settings");
+    }
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot save Wi-Fi settings");
+    }
+    cJSON *reply = cJSON_CreateObject();
+    if (!reply || !cJSON_AddBoolToObject(reply, "ok", true)) {
+        cJSON_Delete(reply);
+        return httpd_resp_send_500(req);
+    }
+    return http_server_send_json_response(req, reply);
 }
 
 esp_err_t http_server_register_qwen_routes(httpd_handle_t server)
@@ -175,5 +264,11 @@ esp_err_t http_server_register_qwen_routes(httpd_handle_t server)
         return err;
     }
     route.method = HTTP_POST;
+    err = httpd_register_uri_handler(server, &route);
+    if (err != ESP_OK) {
+        return err;
+    }
+    route.uri = "/api/qwen-wifi";
+    route.handler = wifi_handler;
     return httpd_register_uri_handler(server, &route);
 }

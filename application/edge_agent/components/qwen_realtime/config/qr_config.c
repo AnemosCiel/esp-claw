@@ -13,7 +13,7 @@ void qr_config_defaults(qr_config_t *out)
     strcpy(out->ws_url, QR_DEFAULT_WS_URL);
     strcpy(out->model, QR_DEFAULT_MODEL);
     strcpy(out->voice, "Tina");
-    strcpy(out->vad_mode, "semantic_vad");
+    strcpy(out->vad_mode, "server_vad");
 }
 
 const char *qr_config_masked_key(const qr_config_t *cfg)

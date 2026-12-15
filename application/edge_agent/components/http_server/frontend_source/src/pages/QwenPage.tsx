@@ -3,6 +3,7 @@ import { createStore } from 'solid-js/store';
 import {
   fetchQwenSettings,
   saveQwenSettings,
+  saveQwenWifi,
   type QwenResponse,
   type QwenSettings,
 } from '../api/client';
@@ -28,7 +29,7 @@ const stateLabels = {
   standby: 'qwenStandby',
 } as const;
 
-type QwenProps = { onRestartRequest: () => void };
+type QwenProps = { onRestartRequest: (wifiChange?: boolean) => void };
 
 export const QwenPage: Component<QwenProps> = (props) => {
   const state = () => appStatus()?.qwen_state ?? 'standby';
@@ -82,6 +83,15 @@ const QwenForm: Component<QwenProps> = (props) => {
     voice: '',
     vad_mode: 'semantic_vad',
   });
+  const [ssid, setSsid] = createSignal('');
+  const [password, setPassword] = createSignal('');
+  const [changeWifi, setChangeWifi] = createSignal(false);
+  const wifiEdited = () => !!(ssid() || password());
+  const showWifi = () => changeWifi() || wifiEdited() || !appStatus()?.wifi_connected;
+  const bytes = (value: string) => new TextEncoder().encode(value).length;
+  const wifiValid = () =>
+    !!ssid() && bytes(ssid()) <= 31 &&
+    (!password() || (bytes(password()) >= 8 && bytes(password()) <= 63));
   const [clearKey, setClearKey] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
@@ -99,7 +109,7 @@ const QwenForm: Component<QwenProps> = (props) => {
       form.vad_mode !== base.vad_mode
     );
   });
-  useDirtyTracker('qwen', dirty);
+  useDirtyTracker('qwen', () => dirty() || wifiEdited());
 
   const workspace = () =>
     form.ws_url.match(
@@ -118,9 +128,23 @@ const QwenForm: Component<QwenProps> = (props) => {
     !form.api_key &&
     form.ws_url.split('?')[0] !== saved()?.ws_url.split('?')[0];
 
+  const missingWorkspace = () => form.model.startsWith('qwen3.8-') && !workspace();
+  const useBeijing = () => {
+    const model = 'qwen3.5-omni-flash-realtime';
+    setForm({
+      model,
+      ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=' + model,
+      voice: 'Tina',
+      vad_mode: 'server_vad',
+      api_key: '',
+    });
+  };
+
   const apply = (settings: QwenResponse) =>
     batch(() => {
       setSaved(settings);
+      setSsid('');
+      setPassword('');
       // The read mask is a placeholder only. Never post it as a replacement.
       const { enabled, ws_url, model, voice, vad_mode } = settings;
       setForm({ enabled, ws_url, model, voice, vad_mode, api_key: '' });
@@ -142,20 +166,53 @@ const QwenForm: Component<QwenProps> = (props) => {
   };
   onMount(() => void load());
 
-  const save = async () => {
-    if (busy() || !dirty() || needsKey()) return;
+  const canStart = () =>
+    !clearKey() && !needsKey() && !missingWorkspace() &&
+    !!(form.api_key || saved()?.api_key) && (!showWifi() || wifiValid());
+
+  const save = async (mode: 'start' | 'wifi' | 'advanced') => {
+    if (busy() || !saved()) return;
+    if (mode === 'start' && !canStart()) return;
+    if (mode === 'wifi' && (!wifiValid() || dirty())) return;
+    if (mode === 'advanced' && (!dirty() || needsKey() || wifiEdited())) return;
     setBusy(true);
     setError('');
+    let wifiSaved = false;
     try {
       const status = await reloadStatus();
       if (generation !== configGeneration() || !status.qwen_state || status.qwen_https !== true)
         return;
-      const result = await saveQwenSettings(form, clearKey());
+      if (mode === 'start' && !canStart()) return;
+      if (mode !== 'advanced' && showWifi()) {
+        const reply = await saveQwenWifi(ssid(), password());
+        if (reply.ok !== true) throw new Error(t('qwenWifiError'));
+        wifiSaved = true;
+        if (generation !== configGeneration()) return;
+        if (mode === 'wifi') {
+          setSsid('');
+          setPassword('');
+          props.onRestartRequest(true);
+          return;
+        }
+        // Do not send a key if the device has restarted during provisioning.
+        const current = await reloadStatus();
+        if (generation !== configGeneration() || !current.qwen_state || current.qwen_https !== true)
+          return;
+      }
+      const result = await saveQwenSettings(
+        mode === 'start' ? { ...form, enabled: true } : form,
+        clearKey(),
+      );
       if (generation !== configGeneration()) return;
+      if (mode === 'start' && (result.enabled !== true || !result.api_key || result.recovery_required))
+        throw new Error(t('qwenSaveError'));
       apply(result);
-      setConfirmOpen(true);
+      if (mode === 'advanced') setConfirmOpen(true);
+      else props.onRestartRequest(wifiSaved);
     } catch (err) {
-      setError((err as Error).message);
+      if (wifiSaved) setError(t('qwenPartial'));
+      else if (mode !== 'advanced' && showWifi()) setError(t('qwenWifiError'));
+      else setError(mode === 'start' ? t('qwenSaveError') : (err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -181,6 +238,73 @@ const QwenForm: Component<QwenProps> = (props) => {
         <fieldset disabled={busy()} class="min-w-0 m-0 border-0 p-0">
           <StaticConfigBlock title="DashScope">
             <div class="grid gap-4 sm:grid-cols-2 pt-3">
+              <Show when={appStatus()?.wifi_connected}>
+                <Button class="sm:col-span-2" onClick={() => {
+                  setChangeWifi(!showWifi());
+                  setSsid('');
+                  setPassword('');
+                }}>
+                  {showWifi() ? t('qwenKeepWifi') : t('qwenChangeWifi')}
+                </Button>
+              </Show>
+              <Show when={showWifi()}>
+                <TextInput
+                  label={t('wifiSsid')}
+                  value={ssid()}
+                  spellcheck={false}
+                  autocapitalize="none"
+                  onInput={(event) => setSsid(event.currentTarget.value)}
+                  error={bytes(ssid()) > 31 && t('qwenSsidLength')}
+                />
+                <TextInput
+                  label={t('wifiPassword')}
+                  type="password"
+                  autocomplete="new-password"
+                  value={password()}
+                  hint={t('qwenPasswordHint')}
+                  onInput={(event) => setPassword(event.currentTarget.value)}
+                />
+              </Show>
+              <Show when={missingWorkspace()}>
+                <Banner class="sm:col-span-2">
+                  {t('qwenWorkspaceRequired')}
+                  <Button class="mt-2 block" onClick={useBeijing}>{t('qwenUseBeijing')}</Button>
+                </Banner>
+              </Show>
+              <TextInput
+                full
+                type="password"
+                label="DashScope API Key"
+                autocomplete="new-password"
+                hint={saved()?.api_key ? t('qwenKeyHint') : t('qwenFirstKey')}
+                error={needsKey() && t('qwenKeyChangedHost')}
+                disabled={clearKey()}
+                placeholder={clearKey() ? '' : saved()?.api_key}
+                maxLength={255}
+                value={form.api_key}
+                onInput={(event) => setForm('api_key', event.currentTarget.value.trim())}
+              />
+              <p class="sm:col-span-2 text-sm break-all">
+                {form.model} · {form.ws_url.split('/')[2]}
+              </p>
+              <Button
+                variant="primary"
+                class="sm:col-span-2"
+                disabled={busy() || !canStart()}
+                onClick={() => void save('start')}
+              >
+                {t('qwenQuickStart')}
+              </Button>
+              <Show when={showWifi() && !dirty()}>
+                <Button class="sm:col-span-2" disabled={!wifiValid()} onClick={() => void save('wifi')}>
+                  {t('qwenWifiOnly')}
+                </Button>
+              </Show>
+            </div>
+          </StaticConfigBlock>
+          <details>
+            <summary class="cursor-pointer px-5 py-4 font-semibold">{t('qwenAdvanced')}</summary>
+            <div class="grid gap-4 sm:grid-cols-2 px-5 pb-4">
               <Switch
                 class="sm:col-span-2"
                 checked={form.enabled}
@@ -204,22 +328,6 @@ const QwenForm: Component<QwenProps> = (props) => {
                 maxLength={511}
                 spellcheck={false}
                 onInput={(event) => setForm('ws_url', event.currentTarget.value.trim())}
-              />
-              <Show when={form.model.startsWith('qwen3.8-') && !workspace()}>
-                <Banner class="sm:col-span-2" message={t('qwenWorkspaceRequired')} />
-              </Show>
-              <TextInput
-                full
-                type="password"
-                label="DashScope API Key"
-                autocomplete="new-password"
-                hint={t('qwenKeyHint')}
-                error={needsKey() && t('qwenKeyChangedHost')}
-                disabled={clearKey()}
-                placeholder={clearKey() ? '' : saved()?.api_key}
-                maxLength={255}
-                value={form.api_key}
-                onInput={(event) => setForm('api_key', event.currentTarget.value.trim())}
               />
               <Show when={saved()?.api_key}>
                 <Switch
@@ -259,15 +367,18 @@ const QwenForm: Component<QwenProps> = (props) => {
                 <option value="server_vad">{t('qwenServer')}</option>
               </SelectInput>
             </div>
-          </StaticConfigBlock>
+            <Show when={wifiEdited()}>
+              <Banner message={t('qwenAdvancedWifi')} />
+            </Show>
+            <SavePanel
+              dirty={dirty() && !wifiEdited()}
+              saving={busy()}
+              onSave={() => void save('advanced')}
+              onDiscard={() => apply(saved()!)}
+              note={t('qwenRestart')}
+            />
+          </details>
         </fieldset>
-        <SavePanel
-          dirty={dirty()}
-          saving={busy()}
-          onSave={() => void save()}
-          onDiscard={() => apply(saved()!)}
-          note={t('qwenRestart')}
-        />
       </Show>
       <RestartConfirmModal
         open={confirmOpen()}

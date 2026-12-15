@@ -44,17 +44,19 @@ async function testApiGuard() {
       () => mod.namespace.saveQwenSettings({ api_key: 'test-only' }, false),
       /HTTPS/,
     );
-    check(calls === 0, 'API guard prevents both requests over HTTP');
+    assert.throws(() => mod.namespace.saveQwenWifi('example', 'test-only'), /HTTPS/);
+    check(calls === 0, 'API guard prevents all requests over HTTP');
   } finally {
     dom.window.close();
   }
 }
 
-async function test(supported, secure = false, available = true) {
+async function test(supported, secure = false, available = true, scenario = 'advanced') {
+  const provision = ['new', 'retry', 'wifi'].includes(scenario);
   const dom = new JSDOM(html, {
     url: secure
       ? 'https://esp-claw.local/?lang=zh-cn#start'
-      : 'http://esp-claw.local:8080/?lang=zh-cn#qwen',
+      : 'http://esp-claw.local:8080/?lang=zh-cn#' + (['status', 'start'].includes(scenario) ? scenario : 'qwen'),
     runScripts: 'outside-only',
     pretendToBeVisual: true,
   });
@@ -79,9 +81,9 @@ async function test(supported, secure = false, available = true) {
   });
   const status = {
     boot_id: 'first',
-    wifi_connected: true,
+    wifi_connected: !provision,
     ip: '192.168.0.1',
-    ap_active: false,
+    ap_active: provision,
     ap_ssid: '',
     ap_ip: '',
     wifi_mode: 'sta',
@@ -102,6 +104,15 @@ async function test(supported, secure = false, available = true) {
     voice: 'Tina',
     vad_mode: 'semantic_vad',
   };
+  if (scenario !== 'advanced' && scenario !== 'legacy') {
+    settings.recovery_required = false;
+    settings.model = 'qwen3.5-omni-flash-realtime';
+    settings.ws_url = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=' + settings.model;
+    settings.vad_mode = 'server_vad';
+  }
+  let failWifi = scenario === 'retry';
+  let failVoice = scenario === 'retry';
+  const wifiPosts = [];
   const calls = [];
   const posts = [];
   const requests = [];
@@ -112,10 +123,16 @@ async function test(supported, secure = false, available = true) {
     calls.push(url);
     if (url === '/api/restart') return Response.json({ ok: true });
     if (url === '/api/status') return Response.json(status);
+    if (url === '/api/qwen-wifi') {
+      wifiPosts.push({ obj: JSON.parse(init.body), init });
+      if (failWifi) return Response.json({ ok: false });
+      return Response.json({ ok: true });
+    }
     if (url === endpoint) {
       if (init.method === 'POST') {
         const obj = JSON.parse(init.body);
         posts.push({ obj, init });
+        if (failVoice) return new Response('Invalid key', { status: 400 });
         const { clear_api_key, ...fields } = obj;
         settings = {
           ...fields,
@@ -147,6 +164,14 @@ async function test(supported, secure = false, available = true) {
         'Unsupported board should hide Qwen settings',
       );
       check(!calls.includes(endpoint), 'Unsupported board should not fetch Qwen settings');
+      return;
+    }
+    if (scenario === 'status' || scenario === 'start') {
+      await until(() => d.body.textContent.includes('配置 Wi-Fi 和语音对话'), 'No setup link');
+      check([...d.querySelectorAll('a')].some((a) =>
+        a.href === 'https://esp-claw.local/?lang=zh-cn#qwen' && a.textContent.includes('配置 Wi-Fi')),
+        'First page links to HTTPS on the same device');
+      check(!calls.includes(endpoint), 'No voice settings on the HTTP first page');
       return;
     }
     await until(
@@ -205,6 +230,65 @@ async function test(supported, secure = false, available = true) {
     const button = (label) =>
       [...d.querySelectorAll('button')].find((el) => el.textContent.includes(label));
     const key = () => field('DashScope API Key');
+    if (scenario !== 'advanced') {
+      const start = () => button('保存、启用语音并重启');
+      check(start().disabled && !main.querySelector('details').open, 'Key required, advanced collapsed');
+      check(main.textContent.includes('麦克风') && main.textContent.includes('费用'), 'Consent notice');
+      if (scenario === 'legacy') {
+        button('改用北京通用地址').click();
+        check(field('WSS 地址').value.endsWith('?model=qwen3.5-omni-flash-realtime'), 'Switch old default');
+      }
+      if (provision) {
+        const ssid = field('Wi-Fi 名称');
+        const password = field('Wi-Fi 密码');
+        input(ssid, '测'.repeat(11));
+        check(button('仅保存 Wi-Fi').disabled, 'Oversized UTF-8 SSID');
+        input(ssid, ' 工位 ');
+        check(!button('仅保存 Wi-Fi').disabled, 'Open network allowed');
+        input(password, 'short');
+        check(button('仅保存 Wi-Fi').disabled, 'Short password blocked');
+        input(password, ' test!{} ');
+        if (scenario === 'wifi') {
+          button('仅保存 Wi-Fi').click();
+          await until(() => calls.includes('/api/restart'), 'Wi-Fi-only restart');
+          check(wifiPosts.length === 1 && !posts.length, 'Network-only leaves voice untouched');
+          return;
+        }
+      }
+      input(key(), 'only-test-placeholder');
+      check(!start().disabled, 'Quick setup available');
+      if (scenario === 'retry') {
+        start().click();
+        await until(() => main.textContent.includes('未能确认 Wi-Fi'), 'Wi-Fi failure not shown');
+        check(!posts.length && !calls.includes('/api/restart'), 'Wi-Fi failure stops flow');
+        failWifi = false;
+        start().click();
+        await until(() => main.textContent.includes('Wi-Fi 已保存'), 'Partial save not shown');
+        check(posts.length === 1 && !calls.includes('/api/restart'), 'Voice failure blocks restart');
+        failVoice = false;
+      }
+      start().click();
+      start().click();
+      await until(() => calls.includes('/api/restart'), 'Missing automatic restart');
+      const writes = requests.filter((r) => r.method === 'POST').map((r) => r.target.pathname);
+      check(writes.filter((path) => path === '/api/restart').length === 1, 'One restart');
+      check(requests.every((r) => r.target.origin === w.location.origin), 'Same HTTPS origin');
+      if (provision) {
+        assert.deepEqual(writes.slice(-3), ['/api/qwen-wifi', endpoint, '/api/restart']);
+        assert.deepEqual(wifiPosts[0].obj, { wifi_ssid: ' 工位 ', wifi_password: ' test!{} ' });
+        check(wifiPosts[0].init.redirect === 'error', 'Wi-Fi redirect blocked');
+        check(field('Wi-Fi 密码').value === '', 'Password cleared');
+        check(d.body.textContent.includes('热点可能暂时断开'), 'Reconnect guidance');
+      } else check(!wifiPosts.length, 'Existing Wi-Fi stays unchanged');
+      assert.deepEqual(posts.at(-1).obj, {
+        enabled: true, api_key: 'only-test-placeholder', clear_api_key: false,
+        ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-flash-realtime',
+        model: 'qwen3.5-omni-flash-realtime', voice: 'Tina', vad_mode: 'server_vad',
+      });
+      check(key().value === '' && !main.textContent.includes('已就绪'), 'No secret or false ready');
+      return;
+    }
+    main.querySelector('details').open = true;
     const save = async () => {
       button('保存本页').click();
       await until(() => d.querySelector('[role=dialog]'), 'Restart prompt missing');
@@ -319,6 +403,13 @@ testApiGuard()
   .then(() => test(true, true, null))
   .then(() => test(true, true, false))
   .then(() => test(true, true))
+  .then(() => test(true, false, true, 'status'))
+  .then(() => test(true, false, true, 'start'))
+  .then(() => test(true, true, true, 'new'))
+  .then(() => test(true, true, true, 'retry'))
+  .then(() => test(true, true, true, 'wifi'))
+  .then(() => test(true, true, true, 'connected'))
+  .then(() => test(true, true, true, 'legacy'))
   .then(() => {
     console.log('Qwen UI: %d/%d checks PASS', checks, checks);
   })

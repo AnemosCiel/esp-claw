@@ -58,6 +58,7 @@ type RouteId = TabId | 'start';
 type RestartRequestOptions = {
   targetTab?: TabId;
   reloadOnSuccess?: boolean;
+  wifiChange?: boolean;
 };
 
 function readTabFromHash(): RouteId {
@@ -82,9 +83,11 @@ const App: Component = () => {
   let restartTarget: TabId | null = null;
   let restartReloadOnSuccess = false;
   let restartActive = false;
+  let wifiRestartBoot: string | undefined;
 
   const clearRestartFlow = () => {
     restartActive = false;
+    wifiRestartBoot = undefined;
     if (restartTimer) {
       clearTimeout(restartTimer);
       restartTimer = null;
@@ -175,7 +178,7 @@ const App: Component = () => {
       setRestartOverlay({
         open: true,
         phase: 'error',
-        error: t('restartOverlayTimeout') as string,
+        error: t(wifiRestartBoot ? 'qwenReconnect' : 'restartOverlayTimeout') as string,
         deadlineAt,
       });
       return;
@@ -186,7 +189,14 @@ const App: Component = () => {
       pollController?.abort();
       pollController = new AbortController();
       try {
-        await fetchStatus(pollController.signal);
+        const status = await fetchStatus(
+          wifiRestartBoot ? AbortSignal.timeout(4000) : pollController.signal,
+        );
+        if (!restartActive) return;
+        if (wifiRestartBoot && status.boot_id === wifiRestartBoot) {
+          scheduleNextPoll();
+          return;
+        }
         if (restartReloadOnSuccess) {
           window.location.reload();
           return;
@@ -214,6 +224,7 @@ const App: Component = () => {
   const handleRestartRequest = async (options?: RestartRequestOptions) => {
     clearRestartFlow();
     restartActive = true;
+    if (options?.wifiChange) wifiRestartBoot = appStatus()?.boot_id;
     restartTarget = options?.targetTab ?? null;
     restartReloadOnSuccess = options?.reloadOnSuccess ?? false;
     restartStartedAt = Date.now();
@@ -226,7 +237,8 @@ const App: Component = () => {
     });
 
     try {
-      await restartDevice();
+      const reply = await restartDevice();
+      if (wifiRestartBoot && reply.ok !== true) throw new Error(t('qwenReconnect'));
       setRestartOverlay({
         open: true,
         phase: 'cooldown',
@@ -246,7 +258,7 @@ const App: Component = () => {
       setRestartOverlay({
         open: true,
         phase: 'error',
-        error: (err as Error).message,
+        error: wifiRestartBoot ? t('qwenReconnect') : (err as Error).message,
         deadlineAt,
       });
     }
@@ -350,7 +362,7 @@ const App: Component = () => {
                     <div class="max-w-5xl mx-auto w-full p-4 sm:p-6">
                       <Suspense fallback={<div class="p-6">{t('statusLoading')}</div>}>
                         <QwenPage
-                          onRestartRequest={() => void handleRestartRequest({ reloadOnSuccess: true })}
+                          onRestartRequest={(wifiChange) => void handleRestartRequest({ reloadOnSuccess: true, wifiChange })}
                         />
                       </Suspense>
                     </div>
@@ -375,7 +387,11 @@ const App: Component = () => {
       <Show when={!deviceConnected() && !restartOverlay().open}>
         <ConnectionOverlay />
       </Show>
-      <RestartOverlay state={restartOverlay()} onClose={closeRestartOverlay} />
+      <RestartOverlay
+        state={restartOverlay()}
+        hint={restartOverlay().open && wifiRestartBoot ? t('qwenReconnect') : undefined}
+        onClose={closeRestartOverlay}
+      />
       <ToastViewport />
     </>
   );

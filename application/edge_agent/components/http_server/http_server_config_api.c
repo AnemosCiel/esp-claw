@@ -513,11 +513,30 @@ static esp_err_t config_post_handler(httpd_req_t *req)
     return http_server_send_json_response(req, resp);
 }
 
+#if CONFIG_QWEN_REALTIME
+/* The HTTPS Wi-Fi handler and this portal run on different server tasks.
+ * Serialize snapshots and complete read/modify/write cycles across portals. */
+static esp_err_t guarded_config_handler(httpd_req_t *req)
+{
+    if (!http_server_config_try_lock()) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Configuration busy, retry");
+    }
+    esp_err_t result = req->method == HTTP_GET ? config_get_handler(req) : config_post_handler(req);
+    http_server_config_unlock();
+    return result;
+}
+#endif
+
 esp_err_t http_server_register_config_routes(httpd_handle_t server)
 {
     const httpd_uri_t handlers[] = {
+#if CONFIG_QWEN_REALTIME
+        { .uri = "/api/config", .method = HTTP_GET,  .handler = guarded_config_handler },
+        { .uri = "/api/config", .method = HTTP_POST, .handler = guarded_config_handler },
+#else
         { .uri = "/api/config", .method = HTTP_GET,  .handler = config_get_handler  },
         { .uri = "/api/config", .method = HTTP_POST, .handler = config_post_handler },
+#endif
     };
 
     for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); ++i) {

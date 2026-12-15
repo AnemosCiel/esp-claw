@@ -506,7 +506,7 @@ esp_err_t qr_net_start(const qr_config_t *cfg, qr_audio_handle_t audio)
     n->tx_idle = xSemaphoreCreateBinary();
     qr_link.io = xSemaphoreCreateMutex();
     if (qr_link.io && n->buf && n->packets && n->free_slots && n->tx_idle &&
-        qr_session_update(n->buf->update, sizeof(n->buf->update), cfg->voice, cfg->vad_mode) &&
+        qr_session_update(n->buf->update, sizeof(n->buf->update), cfg->model, cfg->voice, cfg->vad_mode) &&
         xTaskCreate(uplink, "qwen_tx", TX_STACK, n, TX_PRIORITY, &n->tx) == pdPASS) {
         if (xTaskCreate(rx_worker, "qwen_rx", RX_STACK, n, RX_PRIORITY, NULL) == pdPASS) {
             return ESP_OK;

@@ -3,7 +3,8 @@
 
 #include <stdbool.h>
 
-#define QR_DEFAULT_MODEL "qwen3.8-omni-flash-realtime"
+// This model supports the Beijing endpoint without a workspace ID.
+#define QR_DEFAULT_MODEL "qwen3.5-omni-flash-realtime"
 #define QR_DEFAULT_WS_URL "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=" QR_DEFAULT_MODEL
 
 typedef struct {

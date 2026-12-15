@@ -44,5 +44,5 @@ typedef struct {
 /* All non-NULL values in the event are borrowed until qr_event_free(). */
 qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event);
 void qr_event_free(qr_event_t *event);
-bool qr_session_update(char *dst, size_t cap, const char *voice, const char *vad);
+bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad);
 void qr_session_update_sent(qr_session_t *s);

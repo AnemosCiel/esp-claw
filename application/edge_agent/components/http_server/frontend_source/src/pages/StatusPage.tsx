@@ -1,3 +1,4 @@
+import { QwenSetupLink } from '../components/system/QwenSetupLink';
 import { createSignal, type Component } from 'solid-js';
 import { t } from '../i18n';
 import { TabShell } from '../components/layout/TabShell';
@@ -40,6 +41,8 @@ export const StatusPage: Component<{ onRestartRequest: () => void }> = (props) =
   };
 
   return (
+    <>
+      <QwenSetupLink />
     <TabShell>
       <PageHeader
         title={t('navStatus') as string}
@@ -93,5 +96,6 @@ export const StatusPage: Component<{ onRestartRequest: () => void }> = (props) =
         }}
       />
     </TabShell>
+    </>
   );
 };

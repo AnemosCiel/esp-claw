@@ -232,10 +232,24 @@ export function fetchStatus(signal?: AbortSignal) {
   return request<StatusInfo>('/api/status', { signal }, 'Failed to load status');
 }
 
-function qwenEndpoint() {
+function qwenEndpoint(path: '/api/qwen-realtime' | '/api/qwen-wifi' = '/api/qwen-realtime') {
   if (window.location.protocol !== 'https:') throw new Error('Qwen settings require HTTPS');
   // Resolve against the device origin, independent of the page's base URL.
-  return window.location.origin + '/api/qwen-realtime';
+  return window.location.origin + path;
+}
+
+export function saveQwenWifi(wifi_ssid: string, wifi_password: string) {
+  return request<{ ok: boolean }>(
+    qwenEndpoint('/api/qwen-wifi'),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ wifi_ssid, wifi_password }),
+      signal: AbortSignal.timeout(10000),
+      redirect: 'error',
+    },
+    'Failed to save Wi-Fi settings',
+  );
 }
 
 export function fetchQwenSettings() {
@@ -492,7 +506,7 @@ export async function cancelWechatLogin() {
 export async function restartDevice() {
   return request<{ ok?: boolean; message?: string }>(
     '/api/restart',
-    { method: 'POST' },
+    { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000) },
     'Failed to restart device',
   );
 }

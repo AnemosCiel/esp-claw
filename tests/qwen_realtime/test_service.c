@@ -132,6 +132,11 @@ int main(void)
     expect_status("disabled", "");
 
     persisted.enabled = true;
+    qr_config_t quick_start = persisted;
+    strcpy(persisted.model, "qwen3.8-omni-flash-realtime");
+    strcpy(persisted.vad_mode, "semantic_vad");
+    strcpy(persisted.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime");
+    CHECK(qr_config_valid(&persisted));
     CHECK(qwen_realtime_start() == ESP_OK);
     expect_status("error", "workspace");
     load_result = ESP_FAIL;
@@ -140,7 +145,7 @@ int main(void)
     CHECK(loads == 4 && !starts && !connections && !stops);
 
     load_result = ESP_OK;
-    strcpy(persisted.ws_url, "wss://example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=" QR_DEFAULT_MODEL);
+    strcpy(persisted.ws_url, "wss://example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime");
     audio_result = ESP_ERR_NO_MEM;
     CHECK(qwen_realtime_start() == ESP_ERR_NO_MEM);
     expect_status("error", "ES8311");
@@ -152,8 +157,12 @@ int main(void)
     expect_status("error", "WebSocket");
     CHECK(starts == 2 && connections == 1 && stops == 1 && !audio.open);
 
+    // The first-run path changes only the key and enable flag.
+    persisted = quick_start;
     net_result = ESP_OK;
     CHECK(qwen_realtime_start() == ESP_OK);
+    CHECK(borrowed && !strcmp(borrowed->ws_url, QR_DEFAULT_WS_URL));
+    CHECK(!strcmp(borrowed->voice, "Tina") && !strcmp(borrowed->vad_mode, "server_vad"));
     CHECK(starts == 3 && connections == 2 && stops == 1 && audio.open && !health_queries);
     expect_status("ready", "Listening");
     audio.faulted = true;

@@ -57,9 +57,9 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
     return QR_COMPLETE;
 }
 
-bool qr_session_update(char *dst, size_t cap, const char *voice, const char *vad)
+bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad)
 {
-    if (!dst || !cap || !voice || !*voice || !vad ||
+    if (!dst || !cap || !model || !*model || !voice || !*voice || !vad ||
         (strcmp(vad, "server_vad") && strcmp(vad, "semantic_vad"))) {
         return false;
     }
@@ -70,15 +70,19 @@ bool qr_session_update(char *dst, size_t cap, const char *voice, const char *vad
             return false;
         }
     }
+    // 3.5 uses session.voice and mono PCM by default. Only 3.8 documents
+    // the channel layout fields and the nested output voice.
+    const bool omni38 = !strncmp(model, "qwen3.8-", sizeof("qwen3.8-") - 1);
+    const char *layout = omni38 ? ",\"sample_format\":\"s16le\",\"channels\":1,"
+                                  "\"packing\":\"interleaved\",\"channel_layout\":\"mono\"" : "";
     int n = snprintf(dst, cap,
                      "{\"type\":\"session.update\",\"session\":{"
                      "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
-                     "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000,"
-                     "\"sample_format\":\"s16le\",\"channels\":1,\"packing\":\"interleaved\","
-                     "\"channel_layout\":\"mono\"}},"
-                     "\"output\":{\"voice\":\"%s\",\"format\":{\"type\":\"pcm\",\"sample_rate\":24000}}},"
+                     "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000%s}},"
+                     "\"output\":{%s%s%s\"format\":{\"type\":\"pcm\",\"sample_rate\":24000}}},"
                      "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},"
-                     "\"turn_detection\":{\"type\":\"%s\"}}}", voice, voice, vad);
+                     "\"turn_detection\":{\"type\":\"%s\"}}}", voice, layout,
+                     omni38 ? "\"voice\":\"" : "", omni38 ? voice : "", omni38 ? "\"," : "", vad);
     return n > 0 && (size_t)n < cap;
 }
 

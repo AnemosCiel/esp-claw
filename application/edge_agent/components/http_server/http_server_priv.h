@@ -68,6 +68,8 @@ esp_err_t http_server_register_lua_modules_routes(httpd_handle_t server);
 esp_err_t http_server_register_config_routes(httpd_handle_t server);
 esp_err_t http_server_register_status_routes(httpd_handle_t server);
 #if CONFIG_QWEN_REALTIME
+bool http_server_config_try_lock(void);
+void http_server_config_unlock(void);
 esp_err_t http_server_register_qwen_routes(httpd_handle_t server);
 esp_err_t http_server_qwen_tls_start(void);
 esp_err_t http_server_qwen_tls_stop(void);
