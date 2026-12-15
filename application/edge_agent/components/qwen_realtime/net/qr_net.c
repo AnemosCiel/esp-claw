@@ -23,6 +23,7 @@
 #include "mbedtls/base64.h"
 
 #include "qr_protocol.h"
+#include "qr_retry.h"
 #include "qr_transport.h"
 #include "qwen_realtime.h"
 
@@ -38,8 +39,6 @@ enum {
     HANDSHAKE_TIMEOUT_MS = 20000,
     SEND_TIMEOUT_MS = 1500,
     POLL_MS = 50,
-    RETRY_MIN_SEC = 2,
-    RETRY_MAX_SEC = 60,
     STABLE_SEC = 30,
     RX_STACK = 8192,
     TX_STACK = 5120,
@@ -51,12 +50,8 @@ enum {
 
 // These are the only error details sent to the UI. Server strings, headers,
 // transport errors and URLs must never be forwarded verbatim.
-typedef enum {
-    NET_OK, NET_LINK, NET_AUTH, NET_LIMIT, NET_REPLY, NET_HANDSHAKE,
-    NET_FRAME, NET_BACKLOG, NET_TX, NET_ALLOC, NET_REDIRECT, NET_LOG,
-} net_fault_t;
-
 static const char *const reasons[] = {
+    [NET_DNS] = "DNS lookup failed. Check the Wi-Fi network's DNS settings",
     [NET_LINK] = "WSS disconnected. Check Wi-Fi, TLS, workspace and region",
     [NET_AUTH] = "Authorization failed. Check the API key and workspace permissions",
     [NET_LIMIT] = "Service limit reached. Check quota or rate limits",
@@ -117,8 +112,7 @@ typedef struct {
 
 static void fail(net_t *n, net_fault_t reason)
 {
-    int ok = NET_OK;
-    atomic_compare_exchange_strong(&n->fault, &ok, (int)reason);
+    qr_first_fault(&n->fault, reason);
 }
 
 static void collect_fragment(net_t *n, const esp_websocket_event_data_t *d)
@@ -207,7 +201,7 @@ static bool start_client(net_t *n)
     }
     esp_transport_ssl_crt_bundle_attach(qr_link.tls, esp_crt_bundle_attach);
     qr_link.gate = esp_transport_init();
-    if (!qr_link.gate || !qr_tls_bind()) {
+    if (!qr_link.gate || !qr_tls_bind(&n->fault)) {
         return false;
     }
     n->ws = esp_transport_ws_init(qr_link.gate);
@@ -462,7 +456,7 @@ static void run_session(net_t *n)
 static void rx_worker(void *arg)
 {
     net_t *n = arg;
-    unsigned delay_sec = RETRY_MIN_SEC;
+    qr_retry_t retry = {0};
     for (;;) {
         bool connected = sta_up();
         if (!connected || time(NULL) < 1704067200) { // 2024-01-01 UTC
@@ -471,16 +465,11 @@ static void rx_worker(void *arg)
             continue;
         }
         run_session(n);
-        if (n->ready_us && esp_timer_get_time() - n->ready_us >= STABLE_SEC * 1000000LL) {
-            delay_sec = RETRY_MIN_SEC;
-        }
+        bool stable = n->ready_us && esp_timer_get_time() - n->ready_us >= STABLE_SEC * 1000000LL;
         net_fault_t fault = atomic_load(&n->fault);
-        if (fault == NET_AUTH || fault == NET_LIMIT || fault == NET_REDIRECT || fault == NET_REPLY) {
-            delay_sec = RETRY_MAX_SEC;
-        }
+        unsigned delay_sec = qr_retry_delay(&retry, fault, stable);
         ESP_LOGW(TAG, "%s. Retry in %u s", reasons[fault], delay_sec);
         vTaskDelay(pdMS_TO_TICKS(delay_sec * 1000));
-        delay_sec = delay_sec < RETRY_MAX_SEC / 2 ? delay_sec * 2 : RETRY_MAX_SEC;
     }
 }
 

@@ -37,6 +37,12 @@ void qr_pcm_clear(qr_pcm_ring_t *ring);
 // Capacity and every push/pop must be in whole frames. Returns false on invalid alignment.
 bool qr_frame_push(qr_pcm_ring_t *ring, const int16_t *frame, size_t n, uint32_t *dropped);
 
+enum {
+    QR_CLOUD_RATE = 24000,
+    // Buffer 80 playback blocks at start and after starvation. Finished replies bypass this gate.
+    QR_PREBUFFER_SAMPLES = QR_CLOUD_RATE * 1280 / 1000,
+};
+
 typedef struct {
     qr_pcm_ring_t ring;
     size_t prebuffer;

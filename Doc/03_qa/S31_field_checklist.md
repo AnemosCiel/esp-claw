@@ -4,9 +4,13 @@
 
 ## 2026-12-15 现场记录
 
-用户已授权；分支 `feat/s31-qwen-realtime`，烧录固件提交 `9d187e4a58`。干净 full 报告 `.ci/last-report.json`：28 步 PASS，Host 1432、UI 112；zip SHA-256 `d88c5840039a6dda6c4b7269030b205637ce6c8cc079310494517c47eadce596`。报告匹配烧录时的固件提交；后续纯文档提交不构成新固件。
+用户已授权；分支 `feat/s31-qwen-realtime`，烧录固件提交 `9d187e4a58`。原始干净 full 备份报告 `.ci/qa-pre-jitter-9d187e4a-full.json`：28 步 PASS，Host 1432、UI 112；zip SHA-256 `d88c5840039a6dda6c4b7269030b205637ce6c8cc079310494517c47eadce596`。报告匹配烧录时的固件提交；后续纯文档提交不构成新固件。
 
-COM3 确认 ESP32-S31、16 MiB；旧数据完整备份经 ROM `verify-flash` 验证通过。按 `@flash_args` 全包写入 6/6，另行 `verify-flash` 6/6 digest matched，未整片擦除。COM3 115200 启动 `ota_0`、`edge_agent v0.1.0-277-g9d187e4a`，25.1 秒无异常重启，打印配网热点、HTTPS SHA-256 和 `Returned from app_main`。浏览器证书比对、配置和真实对话仍待验证。
+COM3 确认 ESP32-S31、16 MiB；旧数据完整备份经 ROM `verify-flash` 验证通过。按 `@flash_args` 全包写入 6/6，另行 `verify-flash` 6/6 digest matched，未整片擦除。COM3 115200 启动 `ota_0`、`edge_agent v0.1.0-277-g9d187e4a`，25.1 秒无异常重启，打印配网热点、HTTPS SHA-256 和 `Returned from app_main`。用户已配置，浏览器证书比对、一键重启过程和可辨对话仍待核。
+
+现场已配置，用户听到断续声音后无响应。STA 已连接时两次 WSS 失败，`getaddrinfo 202` 间隔 74.1 秒。板端 `wifi --apply` 复用已存配置重新联网后 19:36:03 会话就绪并连续收到下行，尚无人耳确认可辨对话。
+
+150.2 秒三份统计的单轮最长到包间隔 418 / 648 / 658 ms，累计欠载 4 / 4 / 7，溢出均为 0，上行丢弃 278 / 340 / 402。后续 COM4 被动监测 160 秒共 8 组，最后两份相隔 30.69 秒，累计欠载由 8 增至 33、溢出为 0、上行丢弃由 544 增至 790，音频写入累计最大间隔 1072 ms。候选下行缓冲 1280 ms、短回复完成放行，DNS 额外等待 2 / 4 / 8 秒且非 DNS 退避不变，增加上行最长取帧间隔诊断。候选固件未烧录，实板效果未验证，听感及根因待测。
 
 ## 一阶段最低功能必验
 

@@ -98,15 +98,84 @@ static void check_jitter(void)
 
 static void check_full_size_buffer(void)
 {
-    static int16_t storage[24000 * 12], data[24576], out[384];
-    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}, .prebuffer = 7200};
+    static int16_t storage[24000 * 12], data[QR_PREBUFFER_SAMPLES], out[384];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}, .prebuffer = QR_PREBUFFER_SAMPLES};
     bool end;
-    CHECK(qr_jitter_push(&j, data, 7199));
+    CHECK(qr_jitter_push(&j, data, QR_PREBUFFER_SAMPLES - 1));
     CHECK(!qr_jitter_pull(&j, out, COUNT(out), &end));
     CHECK(qr_jitter_push(&j, data, 1));
     CHECK(qr_jitter_pull(&j, out, COUNT(out), &end) == COUNT(out));
     CHECK(qr_jitter_push(&j, data, COUNT(data)));
-    CHECK(j.ring.count == 7200 - COUNT(out) + COUNT(data));
+    CHECK(j.ring.count == QR_PREBUFFER_SAMPLES - COUNT(out) + COUNT(data));
+}
+
+// The speaker consumes a 16 ms block even while waiting for the next delta.
+static void check_bursty_reply(const unsigned arrivals[4], size_t prebuffer, unsigned expected_silent_blocks)
+{
+    enum { BLOCK = QR_CLOUD_RATE * 16 / 1000, DELTA = QR_CLOUD_RATE * 320 / 1000, PACKETS = 4 };
+    static int16_t storage[QR_CLOUD_RATE * 12], data[PACKETS * DELTA], out[BLOCK];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}, .prebuffer = prebuffer};
+    for (size_t i = 0; i < COUNT(data); ++i) {
+        data[i] = (int16_t)(i + 1);
+    }
+    size_t packet = 0, played = 0;
+    unsigned silent_blocks = 0;
+    bool end = false;
+    for (unsigned ms = 0; ms < 2500 && !end; ms += 16) {
+        if (packet < PACKETS && ms == arrivals[packet]) {
+            CHECK(qr_jitter_push(&j, data + packet * DELTA, DELTA));
+            ++packet;
+        } else if (ms == arrivals[PACKETS - 1] + 16) {
+            // Send done one tick later so the final delta must open the production gate itself.
+            j.finished = true;
+        }
+        size_t got = qr_jitter_pull(&j, out, BLOCK, &end);
+        if (prebuffer == QR_PREBUFFER_SAMPLES && ms == arrivals[PACKETS - 1]) {
+            CHECK(got == BLOCK && played == 0);
+        }
+        if (got) {
+            CHECK(got == BLOCK && played + got <= COUNT(data));
+            CHECK(!memcmp(out, data + played, sizeof(out)));
+            played += got;
+        } else if (played) {
+            ++silent_blocks;
+        }
+    }
+    CHECK(end && played == COUNT(data));
+    CHECK(silent_blocks == expected_silent_blocks);
+    CHECK(j.underflows == (expected_silent_blocks ? 1u : 0u));
+}
+
+static void check_playback_boundaries(void)
+{
+    enum { BLOCK = QR_CLOUD_RATE * 16 / 1000 };
+    static int16_t storage[QR_CLOUD_RATE * 12], data[QR_PREBUFFER_SAMPLES + 1], out[BLOCK];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}, .prebuffer = QR_PREBUFFER_SAMPLES};
+    bool end;
+    CHECK(QR_PREBUFFER_SAMPLES == 80 * BLOCK);
+    // A stalled stream retains its partial block and waits for a full prebuffer again.
+    data[QR_PREBUFFER_SAMPLES] = 1234;
+    CHECK(qr_jitter_push(&j, data, COUNT(data)));
+    for (size_t i = 0; i < QR_PREBUFFER_SAMPLES; i += BLOCK) {
+        CHECK(qr_jitter_pull(&j, out, BLOCK, &end) == BLOCK && !end);
+    }
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end) && !end && j.underflows == 1 && j.ring.count == 1);
+    CHECK(qr_jitter_push(&j, data, QR_PREBUFFER_SAMPLES - 2));
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end) && !end && j.underflows == 1);
+    CHECK(qr_jitter_push(&j, data, 1));
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end) == BLOCK && !end && out[0] == 1234);
+
+    // Interrupt during playback, then deliver a short reply with a one-sample tail.
+    qr_jitter_reset(&j);
+    CHECK(!j.playing && !j.finished && !j.ring.count);
+    data[0] = 55;
+    data[BLOCK] = -8;
+    CHECK(qr_jitter_push(&j, data, BLOCK + 1));
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end) && !end);
+    j.finished = true;
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end) == BLOCK && !end && out[0] == 55);
+    CHECK(qr_jitter_pull(&j, out, BLOCK, &end) == 1 && end && out[0] == -8);
+    CHECK(!qr_jitter_pull(&j, out, BLOCK, &end) && !end && j.underflows == 1);
 }
 
 static void check_uplink(void)
@@ -207,6 +276,13 @@ int main(void)
     check_gain_and_filter();
     check_jitter();
     check_full_size_buffer();
+    const unsigned early_gap[] = {0, 448, 480, 512};
+    const unsigned long_gap[] = {0, 16, 32, 1104}; // 1072 ms between the last two deltas.
+    check_bursty_reply(early_gap, QR_CLOUD_RATE * 300 / 1000, 8);
+    check_bursty_reply(early_gap, QR_PREBUFFER_SAMPLES, 0);
+    check_bursty_reply(long_gap, QR_CLOUD_RATE * 960 / 1000, 8);
+    check_bursty_reply(long_gap, QR_PREBUFFER_SAMPLES, 0);
+    check_playback_boundaries();
     check_uplink();
     check_reference();
     printf("audio: %u/%u PASS\n", checks, checks);

@@ -42,10 +42,22 @@ typedef atomic_bool *SemaphoreHandle_t;
 #define ESP_OK 0
 #define ESP_TLS_ERR_SSL_WANT_READ (-0x6900)
 #define ESP_TLS_ERR_SSL_WANT_WRITE (-0x6880)
+#define ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME 0x8001
+typedef struct esp_mock_tls_error { int last_error; } *esp_tls_error_handle_t;
 #define pdMS_TO_TICKS(ms) (ms)
 #define portMAX_DELAY UINT_MAX
 
 static struct socket_mock tls, gate;
+static atomic_int session_fault;
+static int connect_error;
+static bool missing_error;
+static esp_tls_error_handle_t esp_transport_get_error_handle(esp_transport_handle_t t)
+{
+    static struct esp_mock_tls_error error;
+    CHECK(t == &tls);
+    error.last_error = connect_error;
+    return missing_error ? NULL : &error;
+}
 static int native_context;
 static atomic_bool io;
 static int64_t now_us;
@@ -93,6 +105,9 @@ static int esp_transport_set_context_data(esp_transport_handle_t t, void *ctx)
 static int esp_transport_connect(esp_transport_handle_t t, const char *host, int port, int ms)
 {
     ++connects;
+    if (connect_error) {
+        return -1;
+    }
     return t == &tls && !strcmp(host, "workspace") && port == 443 && ms > 0 ? 0 : -1;
 }
 
@@ -206,9 +221,9 @@ static void transport(void)
     qr_link.io = &io;
     qr_link.tls = &tls;
     qr_link.gate = &gate;
-    CHECK(!qr_tls_bind());
+    CHECK(!qr_tls_bind(&session_fault));
     tls.context = &native_context;
-    CHECK(qr_tls_bind());
+    CHECK(qr_tls_bind(&session_fault));
     CHECK(gate.context == tls.context);
     CHECK(gate.connect(&gate, "workspace", 443, 8000) == 0);
     CHECK(gate.connect(&gate, "redirect", 443, 8000) < 0);
@@ -216,7 +231,7 @@ static void transport(void)
     CHECK(gate.close(&gate) == 0);
     CHECK(gate.context == &native_context && gate.write(&gate, "x", 1, 1500) < 0);
 
-    CHECK(qr_tls_bind());
+    CHECK(qr_tls_bind(&session_fault));
     CHECK(!qr_link.redirected && gate.connect(&gate, "workspace", 443, 8000) == 0);
     CHECK(gate.poll_read(&gate, 1000) == 0); // healthy idle
     CHECK(!qr_link.deadline_us);
@@ -227,7 +242,7 @@ static void transport(void)
     CHECK(now_us - start == 8000000);
     CHECK(gate.close(&gate) == 0 && gate.read(&gate, message, 1, 8000) < 0);
 
-    CHECK(qr_tls_bind() && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
     next_chunk_ms = 200;
     start = now_us;
     qr_fragment_t f = {0};
@@ -254,9 +269,54 @@ static void transport(void)
     CHECK(gate.close(&gate) == 0 && !atomic_load(&io));
 }
 
+static void dns_recovery(void)
+{
+    connect_error = ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME;
+    CHECK(qr_tls_bind(&session_fault));
+    CHECK(gate.connect(&gate, "workspace", 443, 8000) < 0);
+    qr_first_fault(&session_fault, NET_LINK); // subsequent generic WS event
+    CHECK(atomic_load(&session_fault) == NET_DNS);
+    atomic_store(&session_fault, NET_HANDSHAKE); // deadline won the race
+    CHECK(qr_tls_bind(&session_fault));
+    CHECK(gate.connect(&gate, "workspace", 443, 8000) < 0);
+    CHECK(atomic_load(&session_fault) == NET_HANDSHAKE);
+    atomic_store(&session_fault, NET_OK);
+    missing_error = true;
+    CHECK(qr_tls_bind(&session_fault));
+    CHECK(gate.connect(&gate, "workspace", 443, 8000) < 0);
+    CHECK(atomic_load(&session_fault) == NET_OK);
+    missing_error = false;
+    connect_error = 42;
+    CHECK(qr_tls_bind(&session_fault));
+    CHECK(gate.connect(&gate, "workspace", 443, 8000) < 0);
+    qr_first_fault(&session_fault, NET_LINK);
+    CHECK(atomic_load(&session_fault) == NET_LINK);
+    atomic_store(&session_fault, NET_OK);
+    connect_error = 0;
+    CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(atomic_load(&session_fault) == NET_OK);
+
+    qr_retry_t retry = {0};
+    const unsigned normal[] = {2, 4, 8, 16, 32, 60, 60};
+    for (size_t i = 0; i < sizeof(normal) / sizeof(normal[0]); ++i) {
+        CHECK(qr_retry_delay(&retry, NET_LINK, false) == normal[i]);
+    }
+    CHECK(qr_retry_delay(&retry, NET_DNS, false) == 2);
+    CHECK(qr_retry_delay(&retry, NET_DNS, false) == 4);
+    CHECK(qr_retry_delay(&retry, NET_DNS, false) == 8);
+    CHECK(qr_retry_delay(&retry, NET_DNS, false) == 8);
+    CHECK(qr_retry_delay(&retry, NET_AUTH, false) == 60);
+    CHECK(qr_retry_delay(&retry, NET_DNS, false) == 2);
+    CHECK(qr_retry_delay(&retry, NET_LINK, false) == 60);
+    CHECK(qr_retry_delay(&retry, NET_LINK, true) == 2);
+    CHECK(qr_retry_delay(&retry, NET_LIMIT, true) == 60);
+    CHECK(qr_retry_delay(&retry, NET_REPLY, false) == 60);
+    CHECK(qr_retry_delay(&retry, NET_REDIRECT, false) == 60);
+}
+
 static void begin_write(const char *text)
 {
-    CHECK(qr_tls_bind() && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
     memset(&tx, 0, sizeof(tx));
     tx.base = text;
     tx.length = (int)strlen(text);
@@ -518,6 +578,7 @@ static void large_event(void)
 int main(void)
 {
     transport();
+    dns_recovery();
     write_retries();
     fragments();
     update();

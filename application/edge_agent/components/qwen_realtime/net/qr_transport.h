@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include "qr_retry.h"
 
 #ifdef ESP_PLATFORM
 #include <fcntl.h>
@@ -38,6 +39,7 @@ typedef struct {
     esp_transport_handle_t tls;
     esp_transport_handle_t gate;
     SemaphoreHandle_t io;
+    atomic_int *fault;          // session owner joins WS before resetting this slot
     atomic_bool stopped;
     atomic_bool tx_pending;     // exclusive mbedTLS retry, even while select is unlocked
     int64_t tx_deadline_us;     // WS TX lock serializes poll -> header -> optional payload
@@ -61,6 +63,12 @@ static int qr_connect_once(esp_transport_handle_t t, const char *host, int port,
     }
     qr_link.attempted = true;
     if (esp_transport_connect(qr_link.tls, host, port, timeout) < 0) {
+        // IDF copies the connect error into the TLS foundation. The custom
+        // gate has no foundation, so the later WS event loses this detail.
+        esp_tls_error_handle_t error = esp_transport_get_error_handle(qr_link.tls);
+        if (error && error->last_error == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) {
+            qr_first_fault(qr_link.fault, NET_DNS);
+        }
         return -1;
     }
     qr_link.fd = esp_transport_get_socket(qr_link.tls);
@@ -213,8 +221,9 @@ static int qr_tls_close(esp_transport_handle_t t)
     return 0;
 }
 
-static bool qr_tls_bind(void)
+static bool qr_tls_bind(atomic_int *fault)
 {
+    qr_link.fault = fault;
     qr_link.tx_deadline_us = 0;
     atomic_store(&qr_link.tx_pending, false);
     qr_link.attempted = false;

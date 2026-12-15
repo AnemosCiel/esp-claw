@@ -18,10 +18,8 @@
 static const char *TAG = "qr_audio";
 
 enum {
-    CLOUD_RATE = 24000,
     CLOUD_BLOCK = QR_DMA_FRAMES * 3 / 2,
-    PLAYBACK_CAPACITY = CLOUD_RATE * 12,
-    PREBUFFER_SAMPLES = CLOUD_RATE * 300 / 1000,
+    PLAYBACK_CAPACITY = QR_CLOUD_RATE * 12,
     REFERENCE_DELAY = QR_CODEC_RATE * CONFIG_QR_AEC_DELAY_MS / 1000,
     UPLINK_CAPACITY = QR_AUDIO_FRAME_SAMPLES * 8,
     AFE_MAX_CHUNK = 1024,
@@ -30,6 +28,9 @@ enum {
     MIC_PRIORITY = 15,
     PLAY_PRIORITY = 16,
 };
+
+_Static_assert(QR_PREBUFFER_SAMPLES % CLOUD_BLOCK == 0 && (size_t)QR_PREBUFFER_SAMPLES <= PLAYBACK_CAPACITY,
+               "Playback prebuffer must fit the ring and contain whole DMA blocks");
 
 struct qr_audio {
     qr_audio_board_t board;
@@ -59,6 +60,8 @@ struct qr_audio {
     int64_t far_until;
     int64_t last_delta_us;
     int64_t max_gap_us;
+    int64_t last_uplink_read_us;
+    int64_t max_uplink_read_gap_us;
 
     qr_audio_health_t health;
     atomic_bool stopping;
@@ -122,6 +125,7 @@ void qr_audio_set_ready(qr_audio_handle_t a, bool ready)
     if (a->ready != ready) {
         a->ready = ready;
         ++a->session;
+        a->last_uplink_read_us = 0;
         qr_pcm_clear(&a->uplink);
         if (!ready) {
             interrupt_locked(a);
@@ -145,6 +149,13 @@ bool qr_audio_read(qr_audio_handle_t a, int16_t *pcm, size_t samples, uint32_t t
         bool ready = a->ready;
         bool got = ready && a->uplink.count >= samples &&
                    qr_pcm_read(&a->uplink, pcm, samples) == samples;
+        if (got) {
+            int64_t now = esp_timer_get_time();
+            if (a->last_uplink_read_us && now - a->last_uplink_read_us > a->max_uplink_read_gap_us) {
+                a->max_uplink_read_gap_us = now - a->last_uplink_read_us;
+            }
+            a->last_uplink_read_us = now;
+        }
         xSemaphoreGive(a->lock);
         if (got || !ready) {
             return got;
@@ -188,9 +199,11 @@ void qr_audio_finish(qr_audio_handle_t a)
     uint32_t overflows = a->overflows;
     uint32_t dropped = a->dropped;
     int64_t gap = a->max_gap_us;
+    int64_t read_gap = a->max_uplink_read_gap_us;
     xSemaphoreGive(a->lock);
     ESP_LOGI(TAG, "max audio delta gap=%" PRId64 "ms playback underflow=%" PRIu32
-             " overflow=%" PRIu32 " uplink dropped=%" PRIu32, gap / 1000, underflow, overflows, dropped);
+             " overflow=%" PRIu32 " uplink dropped=%" PRIu32 " max uplink read gap=%" PRId64 "ms",
+             gap / 1000, underflow, overflows, dropped, read_gap / 1000);
 }
 
 static void worker_exit(qr_audio_handle_t a)
@@ -401,7 +414,7 @@ static esp_err_t initialize(qr_audio_handle_t a)
                         allocate_ring(&a->uplink, UPLINK_CAPACITY) &&
                         allocate_ring(&a->ref, REFERENCE_DELAY + a->feed_frames + QR_DMA_FRAMES) &&
                         allocate_ring(&a->jitter.ring, PLAYBACK_CAPACITY), ESP_ERR_NO_MEM, TAG, "PCM buffers");
-    a->jitter.prebuffer = PREBUFFER_SAMPLES;
+    a->jitter.prebuffer = QR_PREBUFFER_SAMPLES;
     reset_reference(a);
     ESP_RETURN_ON_ERROR(qr_audio_board_open(&a->board, a->stereo), TAG, "board");
     a->mute_blocks = DRAIN_BLOCKS;
