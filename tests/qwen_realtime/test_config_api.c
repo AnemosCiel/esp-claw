@@ -50,12 +50,19 @@ esp_err_t http_server_send_json_response(httpd_req_t *request, cJSON *obj)
 
 esp_err_t httpd_req_get_hdr_value_str(httpd_req_t *request, const char *name, char *dst, size_t cap)
 {
+    enum { ESP_ERR_NOT_FOUND = -1, ESP_ERR_HTTPD_RESULT_TRUNC = -2 };
     assert(!strcmp(name, "Content-Type"));
-    if (!request->type || strlen(request->type) >= cap) {
-        return ESP_ERR_INVALID_ARG;
+    if (!request->type) {
+        return ESP_ERR_NOT_FOUND;
     }
-    strcpy(dst, request->type);
-    return ESP_OK;
+    /* IDF copies the prefix and terminates it even when reporting truncation. */
+    size_t len = strlen(request->type);
+    if (cap) {
+        size_t count = len < cap ? len : cap - 1;
+        memcpy(dst, request->type, count);
+        dst[count] = '\0';
+    }
+    return len < cap ? ESP_OK : ESP_ERR_HTTPD_RESULT_TRUNC;
 }
 
 int httpd_req_recv(httpd_req_t *request, char *dst, size_t len)
@@ -187,7 +194,23 @@ int main(void)
     POST("{{}}", 400);
     POST("null", 400);
     POST("", 400);
-    request(HTTP_POST, FORM("dummy-for-test", "false"), "text/plain", 400);
+    const char *invalid_types[] = {
+        NULL, "", "text/plain", "application/jsonfoo", "application/xml",
+        "application/json, text/plain", "application/json;", "application/json; charset=",
+        "application/json; charset=utf-16", "application/json; charset=utf-8x",
+        "application/json; charset=\"utf-8", "application/json; x=utf-8",
+        "application/json;charset=utf-8;x=1", "application/json\r\n",
+        "application/json                       x", /* Valid prefix up to the 39-byte limit. */
+    };
+    for (size_t i = 0; i < sizeof(invalid_types) / sizeof(invalid_types[0]); ++i) {
+        request(HTTP_POST, FORM("dummy-for-test", "false"), invalid_types[i], 400);
+        assert(req.pos == 0 && commits == 2);
+    }
+    char oversized[2050];
+    memset(oversized, ' ', sizeof(oversized) - 1);
+    oversized[sizeof(oversized) - 1] = '\0';
+    POST(oversized, 400);
+    assert(req.pos == 0 && commits == 2);
 
     fault = READ_ERROR;
     GET(500);
@@ -218,6 +241,14 @@ int main(void)
     assert(commits == 5 && qr_config_valid(&stored));
     GET(200);
     assert(strstr(req.reply, "\"recovery_required\":false") && strstr(req.reply, "sk-****"));
+    const char *valid_types[] = {
+        "APPLICATION/JSON", "application/json; charset=utf-8", "Application/Json;Charset=UTF-8",
+        " \tapplication/json \t; \tCHARSET=\"UTF-8\"\t", "application/json                       ",
+    };
+    for (size_t i = 0; i < sizeof(valid_types) / sizeof(valid_types[0]); ++i) {
+        request(HTTP_POST, FORM("", "false"), valid_types[i], 200);
+        assert(commits == 6 + i && !strcmp(stored.api_key, "dummy-for-test"));
+    }
     printf("Qwen HTTP/NVS: %u/%u checks PASS, %u commits\n", checks, checks, commits);
     return 0;
 }

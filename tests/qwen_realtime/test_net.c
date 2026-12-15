@@ -40,6 +40,8 @@ typedef struct socket_mock {
 typedef atomic_bool *SemaphoreHandle_t;
 #define pdTRUE 1
 #define ESP_OK 0
+#define ESP_TLS_ERR_SSL_WANT_READ (-0x6900)
+#define ESP_TLS_ERR_SSL_WANT_WRITE (-0x6880)
 #define pdMS_TO_TICKS(ms) (ms)
 #define portMAX_DELAY UINT_MAX
 
@@ -49,6 +51,19 @@ static atomic_bool io;
 static int64_t now_us;
 static int connects, writes, available, next_chunk_ms;
 static bool send_while_waiting;
+static struct {
+    const char *base;
+    int length, accepted, calls, waits, read_waits;
+    int result[8];
+    int wait_ms, poll_ms, cost_ms;
+    bool cancel, probe_rx;
+} tx;
+
+static void vTaskDelay(unsigned ticks)
+{
+    CHECK(!atomic_load(&io) && ticks == 1);
+    now_us += ticks * 1000;
+}
 static int qr_wait_socket(int fd, int ms, bool write);
 
 static int xSemaphoreTake(SemaphoreHandle_t lock, unsigned ticks)
@@ -103,6 +118,16 @@ static int esp_transport_write(esp_transport_handle_t t, const char *buf, int le
     if (t != &tls || !atomic_load(&io) || ms || !buf) {
         return -1;
     }
+    if (tx.base) {
+        CHECK(tx.calls < 8 && buf == tx.base + tx.accepted);
+        CHECK(len == tx.length - tx.accepted);
+        int n = tx.result[tx.calls++];
+        if (n > 0) {
+            tx.accepted += n;
+        }
+        now_us += tx.cost_ms * 1000LL;
+        return n;
+    }
     ++writes;
     return len;
 }
@@ -124,6 +149,32 @@ static void *tx_worker(void *arg)
 
 static int qr_wait_socket(int fd, int ms, bool write)
 {
+    if (tx.base) {
+        CHECK(fd == 7 && !atomic_load(&io) && ms > 0);
+        int delay = tx.poll_ms;
+        if (atomic_load(&qr_link.tx_pending)) {
+            CHECK(tx.calls > 0 && write == (tx.result[tx.calls - 1] != ESP_TLS_ERR_SSL_WANT_READ));
+            ++tx.waits;
+            tx.read_waits += !write;
+            delay = tx.wait_ms;
+            if (tx.probe_rx) {
+                tx.probe_rx = false;
+                // A pending write owns TLS but does not hold the mutex.
+                available = 1;
+                CHECK(gate.poll_read(&gate, 0) == 0);
+                CHECK(gate.read(&gate, message, 1, 2) < 0 && available == 1);
+                qr_link.deadline_us = 0;
+                available = 0;
+            }
+            if (tx.cancel) {
+                CHECK(gate.close(&gate) == 0);
+            }
+        } else {
+            CHECK(write);
+        }
+        now_us += (delay > ms ? ms : delay) * 1000LL;
+        return delay < ms ? 1 : 0;
+    }
     if (write) {
         return fd == 7 && ms == 1500 && !atomic_load(&io) ? 1 : -1;
     }
@@ -201,6 +252,86 @@ static void transport(void)
     CHECK(gate.read(&gate, source, 4096, 8000) < 0);
     CHECK(now_us - start == 8000000 && connects == 3);
     CHECK(gate.close(&gate) == 0 && !atomic_load(&io));
+}
+
+static void begin_write(const char *text)
+{
+    CHECK(qr_tls_bind() && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    memset(&tx, 0, sizeof(tx));
+    tx.base = text;
+    tx.length = (int)strlen(text);
+}
+
+static void write_retries(void)
+{
+    // Upgrade has no preceding poll. WANT must preserve the pointer and length.
+    begin_write("upgrade");
+    tx.result[0] = 2;
+    tx.result[1] = ESP_TLS_ERR_SSL_WANT_READ;
+    tx.result[2] = ESP_TLS_ERR_SSL_WANT_WRITE;
+    tx.result[3] = 0;
+    tx.result[4] = 5;
+    tx.wait_ms = 15;
+    tx.probe_rx = true;
+    CHECK(gate.write(&gate, tx.base, tx.length, 8000) == 7);
+    CHECK(tx.calls == 5 && tx.accepted == 7 && tx.waits == 4 && tx.read_waits == 1);
+    CHECK(!atomic_load(&qr_link.tx_pending) && !atomic_load(&qr_link.stopped));
+
+    // The poll, WS header and payload share one deadline. No second header.
+    begin_write("header");
+    tx.poll_ms = 600;
+    tx.cost_ms = 300;
+    tx.wait_ms = 400;
+    tx.result[0] = 6;
+    tx.result[1] = 1;
+    int64_t start = now_us;
+    CHECK(gate.poll_write(&gate, 1500) == 1);
+    CHECK(gate.write(&gate, tx.base, 6, 1500) == 6);
+    tx.base = "payload";
+    tx.length = 7;
+    tx.accepted = 0;
+    CHECK(gate.write(&gate, tx.base, 7, 1500) < 0);
+    CHECK(tx.calls == 2 && tx.accepted == 1 && now_us - start == 1500000);
+    CHECK(atomic_load(&qr_link.stopped) && !atomic_load(&qr_link.tx_pending));
+
+    begin_write("ping");
+    tx.result[0] = 4;
+    CHECK(gate.poll_write(&gate, 1500) == 1);
+    CHECK(gate.write(&gate, tx.base, 4, 1500) == 4);
+    CHECK(gate.write(&gate, NULL, 0, 1500) == 0 && tx.calls == 1);
+    now_us += 2000000;
+    CHECK(gate.poll_write(&gate, 1500) == 1);
+    tx.accepted = 0;
+    tx.result[1] = 4;
+    CHECK(gate.write(&gate, tx.base, 4, 1500) == 4);
+
+    begin_write("no progress");
+    start = now_us;
+    tx.wait_ms = 400;
+    CHECK(gate.write(&gate, tx.base, tx.length, 1500) < 0);
+    CHECK(tx.calls == 4 && now_us - start == 1500000 && !atomic_load(&qr_link.tx_pending));
+
+    begin_write("spurious readiness");
+    start = now_us;
+    CHECK(gate.write(&gate, tx.base, tx.length, 3) < 0);
+    CHECK(tx.calls == 3 && now_us - start == 3000 && !atomic_load(&qr_link.tx_pending));
+
+    begin_write("stopped");
+    tx.cancel = true;
+    tx.result[0] = ESP_TLS_ERR_SSL_WANT_WRITE;
+    CHECK(gate.write(&gate, tx.base, tx.length, 1500) < 0);
+    CHECK(tx.calls == 1 && !atomic_load(&qr_link.tx_pending) && !atomic_load(&io));
+
+    begin_write("fatal");
+    tx.result[0] = -123;
+    CHECK(gate.write(&gate, tx.base, tx.length, 1500) < 0);
+    CHECK(tx.calls == 1 && !tx.waits && !atomic_load(&qr_link.tx_pending));
+    begin_write("late");
+    tx.result[0] = 4;
+    tx.cost_ms = 1501;
+    CHECK(gate.write(&gate, tx.base, tx.length, 1500) < 0 && tx.calls == 1);
+    CHECK(gate.close(&gate) == 0 && !atomic_load(&io));
+    tx.base = NULL;
 }
 
 static void fragments(void)
@@ -371,6 +502,7 @@ static void large_event(void)
 int main(void)
 {
     transport();
+    write_retries();
     fragments();
     update();
     protocol();

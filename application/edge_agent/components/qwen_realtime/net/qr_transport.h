@@ -9,9 +9,11 @@
 #include <fcntl.h>
 #include <sys/select.h>
 #include "esp_timer.h"
+#include "esp_tls.h"
 #include "esp_transport.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 static bool qr_nonblock(int fd)
 {
@@ -37,6 +39,8 @@ typedef struct {
     esp_transport_handle_t gate;
     SemaphoreHandle_t io;
     atomic_bool stopped;
+    atomic_bool tx_pending;     // exclusive mbedTLS retry, even while select is unlocked
+    int64_t tx_deadline_us;     // WS TX lock serializes poll -> header -> optional payload
     bool attempted;             // WebSocket task only
     bool redirected;
     int fd;
@@ -63,13 +67,28 @@ static int qr_connect_once(esp_transport_handle_t t, const char *host, int port,
     return qr_link.fd >= 0 && qr_nonblock(qr_link.fd) ? 0 : -1;
 }
 
+static int qr_time_left_ms(int64_t deadline)
+{
+    int64_t us = deadline - esp_timer_get_time();
+    return us > 0 ? (int)((us + 999) / 1000) : 0;
+}
+
 // Socket waits run outside the mbedTLS lock. A readable TCP socket may
 // contain only part of a TLS record, so the actual I/O must be nonblocking.
 static int qr_tls_poll_read(esp_transport_handle_t t, int timeout)
 {
-    if (t != qr_link.gate || atomic_load(&qr_link.stopped) ||
-        xSemaphoreTake(qr_link.io, portMAX_DELAY) != pdTRUE) {
+    if (t != qr_link.gate || timeout < 0 || atomic_load(&qr_link.stopped)) {
         return -1;
+    }
+    if (xSemaphoreTake(qr_link.io, pdMS_TO_TICKS(timeout)) != pdTRUE) {
+        return 0;
+    }
+    if (atomic_load(&qr_link.tx_pending)) {
+        xSemaphoreGive(qr_link.io);
+        if (timeout > 0) {
+            vTaskDelay(1);
+        }
+        return 0;
     }
     int ready = esp_transport_poll_read(qr_link.tls, 0); // includes cached plaintext
     xSemaphoreGive(qr_link.io);
@@ -85,10 +104,18 @@ static int qr_tls_read(esp_transport_handle_t t, char *buf, int len, int timeout
         qr_link.deadline_us = esp_timer_get_time() + (int64_t)timeout * 1000;
     }
     while (!atomic_load(&qr_link.stopped) && esp_timer_get_time() < qr_link.deadline_us) {
-        if (xSemaphoreTake(qr_link.io, portMAX_DELAY) != pdTRUE) {
+        if (xSemaphoreTake(qr_link.io, pdMS_TO_TICKS(qr_time_left_ms(qr_link.deadline_us))) != pdTRUE) {
             return -1;
         }
-        int n = esp_transport_read(qr_link.tls, buf, len, 0);
+        // A pending mbedTLS write must resume with the same data. In
+        // particular, RX cannot consume a record requested by WANT_READ.
+        if (atomic_load(&qr_link.tx_pending)) {
+            xSemaphoreGive(qr_link.io);
+            vTaskDelay(1);
+            continue;
+        }
+        int n = atomic_load(&qr_link.stopped) || esp_timer_get_time() >= qr_link.deadline_us
+                ? -1 : esp_transport_read(qr_link.tls, buf, len, 0);
         xSemaphoreGive(qr_link.io);
         if (n != 0) {
             return n;
@@ -112,20 +139,68 @@ static void qr_tls_frame_progress(int offset, int total, int count)
 
 static int qr_tls_poll_write(esp_transport_handle_t t, int timeout)
 {
-    return t == qr_link.gate && timeout >= 0 && !atomic_load(&qr_link.stopped)
-           ? qr_wait_socket(qr_link.fd, timeout, true) : -1;
+    if (t != qr_link.gate || timeout < 0 || atomic_load(&qr_link.stopped)) {
+        return -1;
+    }
+    // IDF _ws_write polls exactly once per frame, including header-only
+    // control frames. The next poll replaces the previous frame's deadline.
+    qr_link.tx_deadline_us = esp_timer_get_time() + (int64_t)timeout * 1000;
+    return qr_wait_socket(qr_link.fd, timeout, true);
 }
 
 static int qr_tls_write(esp_transport_handle_t t, const char *buf, int len, int timeout)
 {
-    if (t != qr_link.gate || timeout <= 0 || atomic_load(&qr_link.stopped) ||
-        xSemaphoreTake(qr_link.io, pdMS_TO_TICKS(timeout)) != pdTRUE) {
+    if (t != qr_link.gate || len < 0 || (!buf && len) || atomic_load(&qr_link.stopped)) {
         return -1;
     }
-    int n = atomic_load(&qr_link.stopped) ? -1 : esp_transport_write(qr_link.tls, buf, len, 0);
-    xSemaphoreGive(qr_link.io);
-    // A short write has already committed a different WS payload length.
-    return n == len ? n : -1;
+    if (!len) {
+        return 0;
+    }
+    // Upgrade directly writes its request without a preceding WS poll.
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout * 1000;
+    if (qr_link.tx_deadline_us && qr_link.tx_deadline_us < deadline) {
+        deadline = qr_link.tx_deadline_us;
+    }
+    int offset = 0;
+    while (!atomic_load(&qr_link.stopped)) {
+        int ms = qr_time_left_ms(deadline);
+        if (!ms || xSemaphoreTake(qr_link.io, pdMS_TO_TICKS(ms)) != pdTRUE) {
+            break;
+        }
+        int n = -1;
+        if (!atomic_load(&qr_link.stopped) && esp_timer_get_time() < deadline) {
+            n = esp_transport_write(qr_link.tls, buf + offset, len - offset, 0);
+        }
+        bool complete = n == len - offset;
+        atomic_store(&qr_link.tx_pending, !complete);
+        xSemaphoreGive(qr_link.io);
+        if (complete) {
+            if (!atomic_load(&qr_link.stopped) && esp_timer_get_time() <= deadline) {
+                return len;
+            }
+            break;
+        }
+        // esp_mbedtls_write may return bytes already accepted, or WANT
+        // without consuming any. Never report a partial WS frame upstream.
+        if (n > 0 && n < len - offset) {
+            offset += n;
+        } else if (n != 0 && n != ESP_TLS_ERR_SSL_WANT_WRITE && n != ESP_TLS_ERR_SSL_WANT_READ) {
+            break;
+        }
+        ms = qr_time_left_ms(deadline);
+        if (!ms || atomic_load(&qr_link.stopped) ||
+            qr_wait_socket(qr_link.fd, ms, n != ESP_TLS_ERR_SSL_WANT_READ) <= 0) {
+            break;
+        }
+        // A spuriously ready fd must not busy-loop on a zero-progress write.
+        if (n <= 0 && qr_time_left_ms(deadline) == ms && !atomic_load(&qr_link.stopped)) {
+            vTaskDelay(1);
+        }
+    }
+    // Never resume RX on a connection with a half-written frame.
+    atomic_store(&qr_link.stopped, true);
+    atomic_store(&qr_link.tx_pending, false);
+    return -1;
 }
 
 static int qr_tls_close(esp_transport_handle_t t)
@@ -140,6 +215,8 @@ static int qr_tls_close(esp_transport_handle_t t)
 
 static bool qr_tls_bind(void)
 {
+    qr_link.tx_deadline_us = 0;
+    atomic_store(&qr_link.tx_pending, false);
     qr_link.attempted = false;
     qr_link.redirected = false;
     qr_link.deadline_us = 0;

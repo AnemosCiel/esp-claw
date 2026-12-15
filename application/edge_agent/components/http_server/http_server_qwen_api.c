@@ -4,6 +4,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /* Keep secrets out of the general app config, status and JSON responses.
  * HTTP handlers run sequentially on the same server task. */
@@ -59,12 +60,37 @@ static const char *parse_settings(cJSON *root, qr_config_t *next, const qr_confi
     return qr_config_prepare(next, saved, cJSON_IsTrue(clear_key));
 }
 
+/* Allow only JSON, optionally with one UTF-8 charset. HTTP optional
+ * whitespace is SP / HTAB, never a line break or part of a token. */
+static bool is_json_type(char *type)
+{
+    static const char json[] = "application/json";
+    type += strspn(type, " \t");
+    size_t len = strlen(type);
+    while (len && (type[len - 1] == ' ' || type[len - 1] == '\t')) {
+        type[--len] = '\0';
+    }
+    if (strncasecmp(type, json, sizeof(json) - 1) != 0) {
+        return false;
+    }
+    type += sizeof(json) - 1;
+    type += strspn(type, " \t");
+    if (!*type) {
+        return true;
+    }
+    if (*type++ != ';') {
+        return false;
+    }
+    type += strspn(type, " \t");
+    return strcasecmp(type, "charset=utf-8") == 0 || strcasecmp(type, "charset=\"utf-8\"") == 0;
+}
+
 static cJSON *receive_settings(httpd_req_t *req)
 {
     char type[40];
     if (req->content_len == 0 || req->content_len > 2048 ||
         httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK ||
-        strcmp(type, "application/json") != 0) {
+        !is_json_type(type)) {
         return NULL;
     }
     char *buf = calloc(1, req->content_len + 1);

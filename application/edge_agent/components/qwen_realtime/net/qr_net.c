@@ -135,6 +135,8 @@ static void collect_fragment(net_t *n, const esp_websocket_event_data_t *d)
     if (result == QR_DROP) {
         // The discarded message may have been a turn boundary. Resynchronize
         // with a fresh session instead of playing audio from the wrong turn.
+        xQueueSend(n->free_slots, &n->incoming, 0);
+        n->incoming = NULL;
         fail(n, NET_FRAME);
     } else if (result == QR_COMPLETE) {
         packet_t packet = {
@@ -143,6 +145,7 @@ static void collect_fragment(net_t *n, const esp_websocket_event_data_t *d)
             .arrival_us = esp_timer_get_time(),
         };
         if (xQueueSend(n->packets, &packet, 0) != pdTRUE) {
+            xQueueSend(n->free_slots, &n->incoming, 0);
             fail(n, NET_BACKLOG);
         }
         n->incoming = NULL;
