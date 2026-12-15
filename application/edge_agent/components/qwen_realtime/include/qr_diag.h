@@ -8,6 +8,19 @@
 extern "C" {
 #endif
 
+/* Stable numeric values exposed through the read-only diagnostics object. */
+typedef enum {
+    QR_WAKE_NONE = 0, QR_WAKE_PENDING = 1, QR_WAKE_READY = 2, QR_WAKE_IDLE = 3,
+    QR_WAKE_TOOL = 4, QR_WAKE_FAILED = 5,
+} qr_wake_state_t;
+
+typedef enum {
+    QR_ISSUE_NONE = 0, QR_ISSUE_WIFI = 1, QR_ISSUE_CLOCK = 2, QR_ISSUE_DNS = 3,
+    QR_ISSUE_LINK = 4, QR_ISSUE_AUTH = 5, QR_ISSUE_LIMIT = 6, QR_ISSUE_VOICE = 7,
+    QR_ISSUE_HANDSHAKE = 8, QR_ISSUE_REPLY = 9, QR_ISSUE_TX = 10, QR_ISSUE_RX = 11,
+    QR_ISSUE_LOCAL = 12, QR_ISSUE_ENDPOINT = 13,
+} qr_issue_t;
+
 /* One physical wake, including reconnects. No identifiers or user content.
  * All counters saturate. A zero output_hz means no session has become ready. */
 typedef struct {
@@ -20,6 +33,8 @@ typedef struct {
     uint32_t stall_ms;
     uint32_t worst_stall_ms;
     uint32_t overflows;
+    uint32_t wake_state;
+    uint32_t last_issue; // Most recent issue this wake, even after recovery.
 } qr_diag_t;
 
 /* Snapshot of completed reporting intervals, retained through local sleep. */
@@ -28,6 +43,8 @@ void qr_diag_get(qr_diag_t *out);
 /* RX owns the wake/connection lifecycle. Report each interval once, after
  * releasing audio locks and before the next wake. Times are milliseconds. */
 void qr_diag_wake(void);
+void qr_diag_issue(qr_issue_t issue);
+void qr_diag_end(bool by_tool);
 void qr_diag_connected(uint32_t output_hz);
 void qr_diag_turn(uint32_t max_gap_ms, bool vad_interrupted);
 void qr_diag_audio(uint32_t dropped_frames, uint32_t stalls, uint32_t stall_ms,

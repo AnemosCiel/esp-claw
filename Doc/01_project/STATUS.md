@@ -10,3 +10,5 @@
 - 慢网首播候选 dirty fast 24/24 PASS、Host 127241（audio 125565），前端仅包 verify，见 `.ci/qa-slowstart-fast.json`；候选尚未上板，C 回放的收益和等待代价见[资源记录](../02_specs/S31_resource_budget.md)。
 - 现场 `9d187e4a58` 经授权烧录及校验，用户配置后听到间歇断音；复用配置重新联网后收到下行，可辨对话待确认。包比对及历史证据见[现场记录](../03_qa/S31_field_checklist.md)。
 - 本地 Edge 158 浏览器脱敏录音转换 3/3 通过、61 秒拒绝，零上传和零麦克风；手机实测待办。
+
+- `82007d73` 干净 full 32/32 PASS，Host 127241、UI 280，372.953 秒，见 `.ci/qa-82007d73-full.json`。唤醒原因候选 dirty fast 24/24 PASS、Host 127335，见 `.ci/qa-wake-cause-fast.json`；候选未现场验证。

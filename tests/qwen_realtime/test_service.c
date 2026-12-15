@@ -134,19 +134,48 @@ static void test_diagnostics(void)
 {
     qr_diag_t snap;
     const qr_diag_t empty = {0};
-    CHECK(sizeof(snap) == 9 * sizeof(uint32_t));
+    const qr_diag_t pending = {.wake_state = QR_WAKE_PENDING};
+    CHECK(sizeof(snap) == 11 * sizeof(uint32_t));
     qr_diag_get(NULL);
+    qr_diag_end(true);
+    qr_diag_issue(QR_ISSUE_LINK);
+    qr_diag_connected(16000);
     qr_diag_get(&snap);
     CHECK(!held && !memcmp(&snap, &empty, sizeof(snap)));
+    for (unsigned i = 1; i <= 13; ++i) {
+        qr_diag_wake();
+        qr_diag_issue((qr_issue_t)i);
+        qr_diag_get(&snap);
+        CHECK(snap.wake_state == 1 && snap.last_issue == i && !snap.output_hz);
+        qr_diag_end(false); // Retry window expired without a ready session.
+        qr_diag_get(&snap);
+        CHECK(snap.wake_state == 5 && snap.last_issue == i && !snap.connections);
+        qr_diag_issue(QR_ISSUE_DNS);
+        qr_diag_connected(24000);
+        qr_diag_end(true);
+        qr_diag_t done;
+        qr_diag_get(&done);
+        CHECK(!memcmp(&snap, &done, sizeof(done)));
+    }
     qr_diag_wake();
+    qr_diag_issue(QR_ISSUE_CLOCK);
+    qr_diag_end(true); // A stale tool flag cannot create a successful connection.
+    qr_diag_get(&snap);
+    CHECK(snap.wake_state == 5 && snap.last_issue == 2 && !snap.connections);
+    qr_diag_wake();
+    qr_diag_issue(QR_ISSUE_NONE);
+    qr_diag_issue((qr_issue_t)14);
     qr_diag_connected(0);
     qr_diag_connected(44100);
     qr_diag_turn(999, true);
     qr_diag_audio(1, 1, 1, 1, 1);
     qr_diag_get(&snap);
-    CHECK(!held && !memcmp(&snap, &empty, sizeof(snap)));
-
+    CHECK(!held && !memcmp(&snap, &pending, sizeof(snap)));
+    qr_diag_issue(QR_ISSUE_WIFI);
+    qr_diag_issue(QR_ISSUE_CLOCK);
     qr_diag_connected(16000);
+    qr_diag_get(&snap);
+    CHECK(snap.wake_state == 2 && snap.last_issue == 2);
     qr_diag_audio(5, 2, 96, 64, 1);
     qr_diag_turn(710, true);
     qr_diag_get(&snap);
@@ -158,6 +187,9 @@ static void test_diagnostics(void)
     qr_diag_t retained;
     qr_diag_get(&retained);
     CHECK(!memcmp(&snap, &retained, sizeof(snap)));
+    qr_diag_issue(QR_ISSUE_DNS);
+    qr_diag_get(&snap);
+    CHECK(snap.wake_state == 1 && snap.last_issue == 3 && snap.output_hz == 16000);
     qr_diag_connected(24000);
     qr_diag_turn(130, true);
     qr_diag_audio(7, 1, 32, 32, 0);
@@ -166,10 +198,25 @@ static void test_diagnostics(void)
     CHECK(snap.output_hz == 24000 && snap.connections == 2 && snap.vad_interrupts == 2);
     CHECK(snap.max_gap_ms == 710 && snap.stalls == 3 && snap.stall_ms == 128);
     CHECK(snap.dropped_frames == 12 && snap.worst_stall_ms == 64 && snap.overflows == 1);
+    qr_diag_end(false);
+    qr_diag_get(&snap);
+    CHECK(snap.wake_state == 3 && snap.last_issue == 3);
 
     qr_diag_wake();
     qr_diag_get(&snap);
-    CHECK(!held && !memcmp(&snap, &empty, sizeof(snap)));
+    CHECK(!held && !memcmp(&snap, &pending, sizeof(snap)));
+    qr_diag_issue(QR_ISSUE_AUTH);
+    qr_diag_connected(16000);
+    qr_diag_end(true);
+    qr_diag_get(&snap);
+    CHECK(snap.wake_state == 4 && snap.last_issue == 5);
+    qr_diag_wake();
+    qr_diag_connected(16000);
+    qr_diag_issue(QR_ISSUE_LINK);
+    qr_diag_end(false);
+    qr_diag_get(&snap);
+    CHECK(snap.wake_state == 5 && snap.last_issue == 4 && snap.output_hz == 16000);
+    qr_diag_wake();
     qr_diag_connected(16000);
     qr_diag_audio(UINT32_MAX - 1, UINT32_MAX, UINT32_MAX - 1, 500, UINT32_MAX);
     qr_diag_audio(2, 2, 2, 1, 2);

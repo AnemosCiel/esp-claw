@@ -227,25 +227,33 @@ static void request(int method, const char *body, const char *type, int expected
 static void test_diagnostics(void)
 {
     const char *names[] = {"output_hz", "connections", "vad_interrupts", "max_gap_ms", "dropped_frames",
-                           "stalls", "stall_ms", "worst_stall_ms", "overflows"};
-    const uint32_t values[] = {24000, 2, 3, 658, UINT32_MAX, 5, 6500, 2416, 1};
+                           "stalls", "stall_ms", "worst_stall_ms", "overflows", "wake_state", "last_issue"};
+    const uint32_t values[] = {24000, 2, 3, 658, UINT32_MAX, 5, 6500, 2416, 1, 2, 3};
     unsigned before = commits;
     for (int populated = 0; populated < 2; ++populated) {
         if (populated) {
             snapshot = (qr_diag_t){.output_hz = 24000, .connections = 2, .vad_interrupts = 3, .max_gap_ms = 658,
                                    .dropped_frames = UINT32_MAX, .stalls = 5, .stall_ms = 6500,
-                                   .worst_stall_ms = 2416, .overflows = 1};
+                                   .worst_stall_ms = 2416, .overflows = 1, .wake_state = 2, .last_issue = 3};
         }
         GET(200);
         cJSON *root = cJSON_Parse(req.reply);
         cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "diagnostics");
-        assert(cJSON_IsObject(obj) && cJSON_GetArraySize(obj) == 9);
-        for (size_t i = 0; i < 9; ++i) {
+        assert(cJSON_IsObject(obj) && cJSON_GetArraySize(obj) == 11);
+        for (size_t i = 0; i < 11; ++i) {
             cJSON *value = cJSON_GetObjectItemCaseSensitive(obj, names[i]);
             assert(cJSON_IsNumber(value) && value->valuedouble == (populated ? values[i] : 0));
         }
         cJSON_Delete(root);
     }
+    snapshot = (qr_diag_t){.wake_state = 5, .last_issue = 5};
+    GET(200);
+    cJSON *failed = cJSON_Parse(req.reply);
+    cJSON *details = cJSON_GetObjectItemCaseSensitive(failed, "diagnostics");
+    assert(cJSON_GetObjectItemCaseSensitive(details, "output_hz")->valueint == 0);
+    assert(cJSON_GetObjectItemCaseSensitive(details, "wake_state")->valueint == 5);
+    assert(cJSON_GetObjectItemCaseSensitive(details, "last_issue")->valueint == 5);
+    cJSON_Delete(failed);
     POST("{" FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false,\"diagnostics\":{}}", 400);
     assert(commits == before);
 }

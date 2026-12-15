@@ -433,6 +433,51 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         mode.querySelector('input').checked, 'GET never applies settings over a draft');
       check(!posts.length && !wifiPosts.length && !calls.includes('/api/restart') && getCount() === 6,
         'Manual refresh never saves or restarts');
+
+      const update = async (snapshot, fields, ...labels) => {
+        const before = getCount();
+        diagnosticsReply = () => Response.json({ diagnostics: { ...snapshot, ...fields } });
+        refresh.click();
+        await until(() => !refresh.disabled && getCount() === before + 1, 'Missing wake status refresh');
+        assert.deepEqual(values(), snapshot.output_hz ? expected : []);
+        check(!failed() && labels.every((label) => conversation.textContent.includes(label)),
+          'Expected wake diagnostics: ' + labels.join(', '));
+      };
+      const empty = settings.diagnostics;
+      const earlier = text('此前遇到的问题', 'Earlier issue');
+      const recent = text('最近一次问题', 'Last issue');
+      const unknown = text('唤醒状态不明', 'Wake status unavailable');
+      await update(empty, { wake_state: 0, last_issue: 0 }, text('尚未识别', 'No wake word'));
+      await update(empty, { wake_state: 1, last_issue: 0 }, text('正在连接', 'Connecting'));
+      const issues = [
+        'Wi-Fi', text('时间未同步', 'clock not synced'), 'DNS', text('安全连接', 'secure connection'),
+        'API Key', text('额度', 'quota'), text('声纹', 'Speaker registration'), text('超时', 'Timed out'),
+        text('模型', 'model'), text('发送失败', 'Send failed'), text('积压', 'backlog'),
+        text('重启', 'Restart'), 'WSS',
+      ];
+      for (const [i, label] of issues.entries()) {
+        await update(empty, { wake_state: 5, last_issue: i + 1 },
+          text('未能建立', 'Could not connect'), recent, label);
+      }
+      await update(diagnostics, { wake_state: 1, last_issue: 3 }, recent, 'DNS');
+      await update(diagnostics, { wake_state: 5, last_issue: 5 }, recent, 'API Key');
+      await update(diagnostics, { wake_state: 2, last_issue: 3 }, earlier, 'DNS', text('已就绪', 'Ready for'));
+      await update(diagnostics, { wake_state: 3, last_issue: 3 }, earlier, text('自动待机', 'after inactivity'));
+      await update(diagnostics, { wake_state: 4, last_issue: 0 }, text('语音指令', 'voice command'));
+      check(!conversation.textContent.includes(earlier), 'No stale issue after a clean wake');
+      for (const fields of [{ wake_state: 2 }, { last_issue: 7 }, { wake_state: '2', last_issue: 0 },
+        { wake_state: 0, last_issue: 0 }, { wake_state: 99, last_issue: 0 },
+        { wake_state: 2, last_issue: -1 }, { wake_state: 2, last_issue: 14 },
+        { wake_state: 2, last_issue: 'internal-error' }]) {
+        await update(diagnostics, fields, unknown);
+        check(!conversation.textContent.includes('internal-error') &&
+          !conversation.textContent.includes(text('已就绪', 'Ready for')), 'No raw or misleading wake labels');
+      }
+      await update(empty, { wake_state: 2, last_issue: 0 }, unknown);
+      await update(empty, { last_issue: 3 }, unknown, recent, 'DNS');
+      await update(empty, {}, text('还没有就绪', 'No connection'));
+      check(!conversation.textContent.includes('DNS') && !posts.length && !wifiPosts.length &&
+        draft.every(([label, value]) => field(label).value === value), 'Wake refresh preserves drafts and supports legacy data');
       return;
     }
     check(!conversation, 'Hide stats when firmware omits the snapshot');

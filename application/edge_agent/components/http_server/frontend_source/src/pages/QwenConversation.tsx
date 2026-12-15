@@ -19,6 +19,43 @@ const secondary = [
   ['overflows', 'qwenOverflows', ''],
 ] as const;
 
+// Numeric wire values from qr_diag.h. Never display raw device-provided text.
+const wakeLabels = [
+  'qwenWakeNone', 'qwenWakePending', 'qwenWakeReady', 'qwenWakeIdle', 'qwenWakeCommand', 'qwenWakeFailed',
+] as const;
+const issueLabels = [
+  undefined, 'qwenIssueWifi', 'qwenIssueClock', 'qwenIssueDns', 'qwenIssueLink', 'qwenIssueKey',
+  'qwenIssueLimit', 'qwenIssueSpeaker', 'qwenIssueTimeout', 'qwenIssueModel', 'qwenIssueSend',
+  'qwenIssueReceive', 'qwenIssueLocal', 'qwenIssueEndpoint',
+] as const;
+
+function wakeSummary(d: QwenDiagnostics) {
+  const { wake_state: state, last_issue: issue } = d;
+  if (state === undefined && issue === undefined) {
+    return d.output_hz ? null : <p>{t('qwenNoConversation')}</p>;
+  }
+  // Keep the original counters readable even if the extension is partial or newer.
+  const knownIssue = typeof issue === 'number' && Number.isInteger(issue) && issue >= 0 && issue < issueLabels.length;
+  const knownState = typeof state === 'number' && Number.isInteger(state) && state >= 0 && state < wakeLabels.length &&
+    (state !== 0 || (!d.output_hz && !d.connections && !issue)) &&
+    (state < 2 || state === 5 || (!!d.output_hz && !!d.connections));
+  const label = (knownState && knownIssue ? wakeLabels[state] : undefined) ?? 'qwenWakeUnknown';
+  const hint = knownIssue ? issueLabels[issue] : undefined;
+  return (
+    <div class="mb-3 space-y-1 break-words">
+      <p class="font-semibold">{t(label)}</p>
+      <Show when={hint}>
+        {(key) => (
+          <p>
+            <span class="font-medium">{t(knownState && state >= 2 && state <= 4 ? 'qwenEarlierIssue' : 'qwenLastIssue')}</span>
+            {' · '}{t(key())}
+          </p>
+        )}
+      </Show>
+    </div>
+  );
+}
+
 export function validDiagnostics(d?: QwenDiagnostics): d is QwenDiagnostics {
   return !!d && [0, 16000, 24000].includes(d.output_hz) &&
     [...primary, ...secondary].every(([key]) =>
@@ -55,7 +92,8 @@ export const QwenConversation: Component<{ initial: QwenDiagnostics; saving: boo
       <summary class="cursor-pointer py-4 font-semibold">{t('qwenConversation')}</summary>
       <div class="space-y-3 pb-4 text-sm" aria-busy={loading()}>
         <div aria-live="polite">
-          <Show when={stats().output_hz} fallback={<p>{t('qwenNoConversation')}</p>}>
+          {wakeSummary(stats())}
+          <Show when={stats().output_hz}>
             <dl class="grid gap-3 grid-cols-2 sm:grid-cols-3">
               <For each={primary}>
                 {([key, label, unit]) => (

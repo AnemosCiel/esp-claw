@@ -41,7 +41,9 @@ static bool add_diagnostics(cJSON *root)
            cJSON_AddNumberToObject(obj, "stalls", d.stalls) &&
            cJSON_AddNumberToObject(obj, "stall_ms", d.stall_ms) &&
            cJSON_AddNumberToObject(obj, "worst_stall_ms", d.worst_stall_ms) &&
-           cJSON_AddNumberToObject(obj, "overflows", d.overflows);
+           cJSON_AddNumberToObject(obj, "overflows", d.overflows) &&
+           cJSON_AddNumberToObject(obj, "wake_state", d.wake_state) &&
+           cJSON_AddNumberToObject(obj, "last_issue", d.last_issue);
 }
 
 static esp_err_t send_settings(httpd_req_t *req, const qr_config_t *cfg, bool recovery_required)

@@ -45,7 +45,38 @@ void qr_diag_get(qr_diag_t *out)
 void qr_diag_wake(void)
 {
     portENTER_CRITICAL(&s_service.lock);
-    s_service.diag = (qr_diag_t){0};
+    s_service.diag = (qr_diag_t){.wake_state = QR_WAKE_PENDING};
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+static bool wake_active(const qr_diag_t *d)
+{
+    return d->wake_state == QR_WAKE_PENDING || d->wake_state == QR_WAKE_READY;
+}
+
+void qr_diag_issue(qr_issue_t issue)
+{
+    qr_diag_t *d = &s_service.diag;
+    portENTER_CRITICAL(&s_service.lock);
+    if (wake_active(d) && issue > QR_ISSUE_NONE && issue <= QR_ISSUE_ENDPOINT) {
+        d->wake_state = QR_WAKE_PENDING;
+        d->last_issue = issue;
+    }
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_diag_end(bool by_tool)
+{
+    qr_diag_t *d = &s_service.diag;
+    portENTER_CRITICAL(&s_service.lock);
+    if (wake_active(d)) {
+        // A prior successful connection does not imply the retry succeeded.
+        if (by_tool && d->connections) {
+            d->wake_state = QR_WAKE_TOOL;
+        } else {
+            d->wake_state = d->wake_state == QR_WAKE_READY ? QR_WAKE_IDLE : QR_WAKE_FAILED;
+        }
+    }
     portEXIT_CRITICAL(&s_service.lock);
 }
 
@@ -55,8 +86,11 @@ void qr_diag_connected(uint32_t output_hz)
         return;
     }
     portENTER_CRITICAL(&s_service.lock);
-    s_service.diag.output_hz = output_hz;
-    s_service.diag.connections = sat_add(s_service.diag.connections, 1);
+    if (wake_active(&s_service.diag)) {
+        s_service.diag.wake_state = QR_WAKE_READY;
+        s_service.diag.output_hz = output_hz;
+        s_service.diag.connections = sat_add(s_service.diag.connections, 1);
+    }
     portEXIT_CRITICAL(&s_service.lock);
 }
 

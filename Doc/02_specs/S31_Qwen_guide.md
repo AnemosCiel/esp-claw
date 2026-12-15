@@ -81,3 +81,7 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 脱敏前端检查见 `.ci/qa-browser-diag/run.log`。页面仍轮询 `/api/status`，诊断通过手动刷新获取；`26e73c74` 干净 full 32/32 已通过，后续交付以对应 HEAD 的 `.ci/last-report.json` 中 `git_dirty=false`、PASS full 为准，现场验证待完成。
 
 后续包比对 `.ci/qa-upgrade-26e/compare.log` 通过，`9d187e4a` 对 `26e73c74` 的 ZIP 12/12、清单 11/11、镜像 6/6；system 132 项和 storage 7 项路径及内容一致，分区、引导和初始 OTA 一致，差异为 FAT 卷 ID 和 WL 元数据。实际操作仍须授权、完整备份校验并核验活动槽。
+
+诊断新增 `wake_state`，0 未唤醒、1 等待、2 就绪、3 空闲待机、4 工具结束、5 失败。`last_issue` 为本次唤醒最近问题，0 无、1 Wi-Fi、2 时钟、3 DNS、4 链路、5 鉴权、6 限额、7 声纹、8 握手、9 回复、10 发送、11 接收、12 本地、13 地址。恢复后历史问题仍保留，不能把它当当前故障；诊断重启丢失，无原始文本。手动刷新诊断，原有 `/api/status` 仍自动轮询。普通离线唤醒和可选本人云端筛选各自独立，现场待验。实现见 `qr_diag.h` 的枚举和 `qr_diag_issue`、`qr_diag_connected`。
+
+排查时先确认待机或唤醒状态、Wi-Fi 与时钟，再查看最近问题和是否已恢复，记录脱敏数值与时间；失败、已恢复历史和正常待机分别判断，不记录参考音频地址或原始会话。

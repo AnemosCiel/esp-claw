@@ -54,6 +54,7 @@ enum {
 // These are the only error details sent to the UI. Server strings, headers,
 // transport errors and URLs must never be forwarded verbatim.
 static const char *const reasons[] = {
+    [NET_WIFI] = "Wi-Fi unavailable",
     [NET_DNS] = "DNS lookup failed. Check the Wi-Fi network's DNS settings",
     [NET_LINK] = "WSS disconnected. Check Wi-Fi, TLS, workspace and region",
     [NET_AUTH] = "Authorization failed. Check the API key and workspace permissions",
@@ -524,19 +525,23 @@ static void run_session(net_t *n)
             }
             xQueueSend(n->free_slots, &packet.data, 0);
         } else if (!sta_up()) {
-            fail(n, NET_LINK);
+            fail(n, NET_WIFI);
         }
     }
     atomic_store(&qr_link.stopped, true);
     qr_audio_set_ready(n->audio, false, 0);
+    // Only RX publishes lifecycle changes. Callback and TX failures compete
+    // for the first fault, but cannot update a completed or subsequent wake.
+    net_fault_t fault = atomic_load(&n->fault);
+    qr_diag_issue(qr_session_issue(fault, n->ready_us != 0, n->ended_by_tool));
     if (n->buf->session.voiceprint && (n->buf->session.phase == QR_WAIT_UPDATED ||
                                         n->buf->session.phase == QR_BLOCKED)) {
         n->voice_error = true;
         n->dialog.awake = false;
-        qr_status_set("error", reasons[NET_VOICE]);
+        qr_status_set("error", reasons[fault == NET_SLEEP ? NET_HANDSHAKE : fault]);
     }
     if (n->dialog.awake) {
-        qr_status_set("error", reasons[atomic_load(&n->fault)]);
+        qr_status_set("error", reasons[fault]);
     }
     // One TX worker lives for the entire service. Only QR_ENABLE wakes it,
     // so a failed handshake has no in-flight TX and produces no idle token.
@@ -553,9 +558,12 @@ static void run_session(net_t *n)
             ESP_LOGW(TAG, "Wi-Fi power policy restore failed");
         }
     }
-    net_fault_t fault = atomic_load(&n->fault);
-    const char *reason = fault == NET_SLEEP ? (n->ended_by_tool ? "end_tool" : "idle_timeout") :
-                         reasons[fault];
+    const char *reason = reasons[fault];
+    if (n->ended_by_tool) {
+        reason = "end_tool";
+    } else if (fault == NET_SLEEP) {
+        reason = n->ready_us ? "idle_timeout" : "handshake_expired";
+    }
     ESP_LOGI(TAG, "session closed: %s; vad_interrupts=%u buffer_full=%u tx_timeout=%d rx_timeout=%d"
              " ps_none=%d nodelay=%d", reason, n->barges, n->overflows,
              atomic_load(&qr_link.tx_timeout), atomic_load(&qr_link.rx_timeout), no_sleep, qr_link.nodelay);
@@ -587,6 +595,7 @@ static void rx_worker(void *arg)
             vTaskDelay(pdMS_TO_TICKS(POLL_MS));
         }
         qr_diag_wake();
+        n->ended_by_tool = false;
         n->voice_error = false;
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
         qr_retry_t retry = {0};
@@ -598,6 +607,7 @@ static void rx_worker(void *arg)
             }
             bool connected = sta_up();
             if (!connected || time(NULL) < 1704067200) { // 2024-01-01 UTC
+                qr_diag_issue(connected ? QR_ISSUE_CLOCK : QR_ISSUE_WIFI);
                 qr_status_set("standby", connected ? "Waiting for clock synchronization" : "Waiting for Wi-Fi");
                 retry_at = esp_timer_get_time() + 1000000;
                 continue;
@@ -612,6 +622,7 @@ static void rx_worker(void *arg)
             ESP_LOGW(TAG, "%s. Retry in %u s if awake", reasons[fault], delay_sec);
             retry_at = esp_timer_get_time() + delay_sec * 1000000LL;
         }
+        qr_diag_end(n->ended_by_tool);
     }
 }
 

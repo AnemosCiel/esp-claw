@@ -1195,8 +1195,27 @@ static void soak(void)
            "50 tool ends, 50 idle ends, cJSON alloc/free %zu/%zu PASS\n", json_allocs, json_frees);
 }
 
+static void wake_issues(void)
+{
+    static const struct { net_fault_t fault; unsigned issue; } cases[] = {
+        {NET_OK, 0}, {NET_WIFI, 1}, {NET_DNS, 3}, {NET_LINK, 4}, {NET_AUTH, 5},
+        {NET_LIMIT, 6}, {NET_VOICE, 7}, {NET_HANDSHAKE, 8}, {NET_REPLY, 9},
+        {NET_TX, 10}, {NET_FRAME, 11}, {NET_BACKLOG, 11}, {NET_ALLOC, 12},
+        {NET_LOG, 12}, {NET_REDIRECT, 13},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        CHECK(qr_session_issue(cases[i].fault, false, false) == cases[i].issue);
+        CHECK(qr_session_issue(cases[i].fault, true, false) == cases[i].issue);
+        CHECK(qr_session_issue(cases[i].fault, true, true) == 0);
+    }
+    CHECK(qr_session_issue(NET_SLEEP, false, false) == 8);
+    CHECK(qr_session_issue(NET_SLEEP, true, false) == 0);
+    CHECK(qr_session_issue(NET_SLEEP, false, true) == 0);
+}
+
 int main(void)
 {
+    wake_issues();
     latency();
     transport();
     dns_recovery();

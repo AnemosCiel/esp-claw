@@ -138,6 +138,8 @@ export type QwenSettings = {
 };
 
 export type QwenDiagnostics = {
+  wake_state?: number;
+  last_issue?: number;
   output_hz: number;
   connections: number;
   vad_interrupts: number;

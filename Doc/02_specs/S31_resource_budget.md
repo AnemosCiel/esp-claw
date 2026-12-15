@@ -86,3 +86,5 @@ Qwen 3.5 Omni Flash / Plus 请求 16 kHz 下行，Qwen Audio 3.1 默认按 24 kH
 24 kHz、2–12 秒的 12,000 对对照 `26e73c74`，卡顿率 27.07%→23.53%，累计静音均值 574.54→460.92 ms、P95 3744→2720.8 ms；首播均值 1898→2064 ms，总等待均值 2472→2525 ms、P95 5920→5456 ms。33.66% 的总等待增加，少数原本卡顿的回放次数增加。50 KiB/s、32 秒四次断流的 500 对全部卡顿，累计静音均值 12406→11745 ms。仿真不是实板听感或新版本 CI。
 
 慢网首播候选 `.ci/qa-slowstart-fast.json` 为 dirty fast 24/24 PASS，Host 127241（audio 125565），前端仅包 verify。`.ci/qa-slowstart-elf-sizeof.txt` 测得 `struct qr_audio` 344 B、`qr_diag_t` 36 B、`qr_jitter_t` 72 B；常驻 `struct qr_audio` 较前增 24 B，PCM 分配不变。应用 5,132,032 B，增加 304 B，分区余 110,848 B；这些不是运行水位。
+
+`82007d73` 干净 full 32/32、Host 127241、UI 280，372.953 秒，应用 5,132,032 B，余 110,848 B，见 `.ci/qa-82007d73-full.json`。后续唤醒原因候选 `.ci/qa-wake-cause-fast.json` dirty fast 24/24 PASS、Host 127335、96.907 秒，应用 5,134,000 B、余 108,880 B，DIRAM 182,760 B；`.ci/qa-wake-cause-elf-sizeof.txt` 的诊断结构 44 B，增 8 B，其余记录尺寸不变。均非动态水位，交付仍以匹配 HEAD 的干净 PASS full 为准。
