@@ -52,6 +52,10 @@ typedef struct {
 typedef struct {
     const char *storage_base_path;
     http_server_services_t services;
+#if CONFIG_QWEN_REALTIME_ONLY
+    // Non-NULL selects a read-only status portal. No caller text is exposed.
+    const char *readonly_reason;
+#endif
 } http_server_config_t;
 
 esp_err_t http_server_init(const http_server_config_t *config);

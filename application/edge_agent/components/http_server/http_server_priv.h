@@ -29,6 +29,7 @@ typedef struct {
 } http_webim_receipt_t;
 
 typedef struct {
+#if !CONFIG_QWEN_REALTIME_ONLY
     SemaphoreHandle_t webim_lock;
     httpd_handle_t webim_server;
     struct { int fd; uint32_t generation; } webim_clients[8];
@@ -36,9 +37,13 @@ typedef struct {
     size_t webim_work_count;
     http_webim_receipt_t webim_receipts[HTTP_WEBIM_RECEIPTS];
     size_t webim_receipt_next;
-    httpd_handle_t server;
-    char boot_id[17];
     char storage_base_path[HTTP_SERVER_PATH_MAX];
+#else
+    bool storage_readonly;
+#endif
+    httpd_handle_t server;
+    bool http_ready;
+    char boot_id[17];
     http_server_services_t services;
 } http_server_ctx_t;
 

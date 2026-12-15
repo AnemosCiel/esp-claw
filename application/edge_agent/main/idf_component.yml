@@ -5,6 +5,8 @@ dependencies:
     public: true
 
   app_claw:
+    rules:
+      - if: $CONFIG{EDGE_AGENT_PROFILE} == full
     path: ../../../components/common/app_claw
 
   app_config:
@@ -14,9 +16,13 @@ dependencies:
     path: ../../../components/common/captive_dns
 
   espressif/ramfs:
+    rules:
+      - if: $CONFIG{EDGE_AGENT_PROFILE} == full
     version: "^0.1"
 
   claw_utils:
+    rules:
+      - if: $CONFIG{EDGE_AGENT_PROFILE} == full
     path: ../../../components/claw_modules/claw_utils
 
   system_ui:
@@ -25,6 +31,8 @@ dependencies:
     path: ../../../components/common/system_ui
 
   http_reuse:
+    rules:
+      - if: $CONFIG{EDGE_AGENT_PROFILE} == full
     path: ../../../components/common/http_reuse
 
   http_server:

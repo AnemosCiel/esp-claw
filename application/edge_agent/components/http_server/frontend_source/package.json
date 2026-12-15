@@ -9,6 +9,8 @@
     "start": "vite",
     "dev": "vite",
     "build": "vite build",
+    "build:realtime": "vite build --mode realtime",
+    "test:realtime": "node --experimental-vm-modules test/qwen.cjs --realtime",
     "serve": "vite preview",
     "test:qwen": "node --experimental-vm-modules test/qwen.cjs",
     "typecheck": "tsc --noEmit"

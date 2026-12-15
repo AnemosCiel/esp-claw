@@ -6,6 +6,7 @@
 
 #include "cJSON.h"
 #include "qr_protocol.h"
+#include "qr_rx_pool.h"
 
 #define CHECK(condition) do { \
     if (!soak_session) ++checks; \
@@ -1213,8 +1214,51 @@ static void wake_issues(void)
     CHECK(qr_session_issue(NET_SLEEP, false, true) == 0);
 }
 
+static qr_rx_pool_t *active_pool;
+static unsigned pool_attempts, pool_releases;
+
+static void *mock_pool_alloc(size_t bytes)
+{
+    CHECK(bytes == 835596);
+    // Simulate one fragmented wake, then two healthy wakes.
+    return ++pool_attempts == 1 ? NULL : malloc(bytes);
+}
+
+static void mock_pool_free(void *p)
+{
+    CHECK(!active_pool && p);
+    ++pool_releases;
+    free(p);
+}
+
+static void check_rx_pool(void)
+{
+    CHECK(!qr_rx_pool_acquire(&active_pool, mock_pool_alloc));
+    CHECK(!active_pool);
+    qr_rx_pool_release(&active_pool, mock_pool_free);
+    CHECK(pool_releases == 0);
+    for (unsigned i = 1; i <= 2; ++i) {
+        CHECK(qr_rx_pool_acquire(&active_pool, mock_pool_alloc));
+        qr_rx_pool_t *first = active_pool;
+        for (unsigned j = 0; j < QR_RX_SLOTS; ++j) {
+            active_pool->slots[j][QR_MESSAGE_MAX] = (char)j;
+        }
+        active_pool->decoded[QR_MESSAGE_MAX * 3 / 4 / sizeof(int16_t) - 1] = 1234;
+        CHECK(qr_rx_pool_acquire(&active_pool, mock_pool_alloc));
+        CHECK(active_pool == first && pool_attempts == i + 1);
+        for (unsigned j = 0; j < QR_RX_SLOTS; ++j) {
+            CHECK(active_pool->slots[j][QR_MESSAGE_MAX] == (char)j);
+        }
+        CHECK(active_pool->decoded[QR_MESSAGE_MAX * 3 / 4 / sizeof(int16_t) - 1] == 1234);
+        qr_rx_pool_release(&active_pool, mock_pool_free);
+        qr_rx_pool_release(&active_pool, mock_pool_free);
+        CHECK(!active_pool && pool_releases == i);
+    }
+}
+
 int main(void)
 {
+    check_rx_pool();
     wake_issues();
     latency();
     transport();

@@ -1,5 +1,5 @@
 """ESP32-S31 build and packaging. Entry point: scripts/ci.ps1."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime
 from pathlib import Path
 import gzip
@@ -18,9 +18,15 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".ci"
 APP = ROOT / "application/edge_agent"
-BUILD = APP / "build"
+MODE = sys.argv[1]
+COMPAT = MODE == "compat"
+PROFILE = "full" if COMPAT else "realtime"
+BUILD = CI / ("build-compat" if COMPAT else "build-rt")
+SDKCONFIG = BUILD / "sdkconfig"
 COMPONENTS = APP / "components"
 FRONTEND = COMPONENTS / "http_server/frontend_source"
+RT_UI = FRONTEND / "dist-realtime/index.html.gz"
+FULL_UI = FRONTEND / "dist/index.html.gz"
 QR = COMPONENTS / "qwen_realtime"
 TEST = ROOT / "tests/qwen_realtime"
 CJSON = APP / "managed_components/espressif__cjson/cJSON"
@@ -31,7 +37,10 @@ IDF = Path(os.getenv("IDF_PATH") or Path(os.getenv("LOCALAPPDATA", "")) / "EdgeC
 TOOLS = Path(os.getenv("IDF_TOOLS_PATH") or "C:/Espressif/tools")
 PY = Path(sys.executable)
 IDF_CMD = [PY, IDF / "tools/idf.py"]
-MODE = sys.argv[1]
+IDF_BUILD = [*IDF_CMD, "-B", BUILD, "-D", "CCACHE_ENABLE=OFF", "-D", f"SDKCONFIG={SDKCONFIG.as_posix()}"]
+# 9a4a5151, 16 MiB S31, ESP-IDF v6.1.1. Preserve all partition entries and flags.
+TABLE_SHA256 = "46a6c00b7e1e00a9880e2c0dc458da5f1c33fe62d13ae838dfb8f944fa431024"
+BASELINE = dict(commit="9a4a5151", app_bytes=5133984, diram_bytes=182760, flash_images_bytes=10974304)
 VERSION = sys.argv[2] if len(sys.argv) > 2 else ""
 REPORT = dict(schema="local-ci-report/v1", project="esp-claw", mode=MODE,
               timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -122,7 +131,32 @@ def board_cache_stale(source, generated):
         if line.startswith("CONFIG_"))
 
 
+@contextmanager
+def protect_local_file(path):
+    # bmgr always deletes build/CMakeCache.txt and can remove sdkconfig on a
+    # board switch, even with -B and a separate SDKCONFIG. Keep the original
+    # next to the file until the subprocess has exited, including on failure.
+    saved = path.with_name(path.name + ".ci-preserved")
+    require(not os.path.lexists(saved), f"Interrupted board setup. Recover {saved} before proceeding")
+    require(not path.is_symlink(), f"Unexpected local configuration link: {path}")
+    if not path.exists():
+        yield
+        return
+    require(path.is_file(), f"Unexpected local configuration: {path}")
+    path.rename(saved)
+    try:
+        yield
+    finally:
+        generated = None
+        if os.path.lexists(path):
+            generated = path.with_name(f"{path.name}.ci-unexpected-{time.time_ns()}")
+            path.rename(generated)
+        saved.rename(path)
+        require(generated is None, f"Unexpected board setup output preserved at {generated}")
+
+
 def toolchain():
+    require(BUILD.resolve() == BUILD, "CI build directory must not be redirected")
     local = CI / "bmgr"
     paths = [PY.parent, IDF / "tools", TOOLS / "riscv32-esp-elf/esp-15.2.0_20251204/riscv32-esp-elf/bin",
              TOOLS / "cmake/4.0.3/bin", TOOLS / "ninja/1.12.1", TOOLS / "esp32ulp-elf/2.38_20240113/esp32ulp-elf/bin"]
@@ -142,11 +176,34 @@ def toolchain():
     board_source = APP / "boards/espressif" / BOARD / "sdkconfig.defaults.board"
     refresh = MODE != "fast" or board_cache_stale(board_source, defaults)
     if refresh:
-        run("board", [*IDF_CMD, "bmgr", "-c", "./boards", "-b", BOARD], APP)
-    if (refresh or not (APP / "sdkconfig").exists() or not (BUILD / "config/sdkconfig.json").exists()
+        with ExitStack() as stack:
+            for path in (APP / "sdkconfig", APP / "build/CMakeCache.txt", APP / "build/config/sdkconfig.json"):
+                stack.enter_context(protect_local_file(path))
+            run("board", [*IDF_CMD, "bmgr", "-c", "./boards", "-b", BOARD], APP)
+        require(not board_cache_stale(board_source, defaults), "Board generation did not apply S31 defaults")
+    # When the developer has a local sdkconfig, bmgr skips defaults injection.
+    # Explicitly layer board defaults last and regenerate only our own config.
+    common = APP / "sdkconfig.defaults"
+    os.environ["SDKCONFIG_DEFAULTS"] = f"{common.as_posix()};{defaults.as_posix()}"
+    if COMPAT:
+        compat = CI / "compat.defaults"
+        compat.write_text("CONFIG_QWEN_REALTIME_ONLY=n\nCONFIG_BT_ENABLED=y\nCONFIG_ESP_WIFI_NVS_ENABLED=y\n"
+                          "CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=n\n",
+                          encoding="ascii")
+        os.environ["SDKCONFIG_DEFAULTS"] += ";" + compat.as_posix()
+    # Managed dependencies are shared by both build trees. Retry configuration
+    # after a failed profile switch, but not just because build outputs are absent.
+    active = CI / "configured-profile"
+    if (refresh or not SDKCONFIG.exists() or common.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
+            or defaults.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
+            or not (BUILD / "config/sdkconfig.json").exists()
             or not (CJSON / "cJSON.c").exists() or not (BUILD / "CMakeCache.txt").exists()
-            or not (BUILD / "esp-idf/qwen_realtime/qr_mn7.z").exists()):
-        run("reconfigure", [*IDF_CMD, "-D", "CCACHE_ENABLE=OFF", "reconfigure"], APP)
+            or not (BUILD / "build.ninja").exists()
+            or not active.is_file() or active.read_text(encoding="ascii") != PROFILE):
+        active.unlink(missing_ok=True)
+        SDKCONFIG.unlink(missing_ok=True)
+        run("reconfigure", [*IDF_BUILD, "reconfigure"], APP)
+        active.write_text(PROFILE, encoding="ascii")
 
 
 def host_tally(name, result):
@@ -154,6 +211,7 @@ def host_tally(name, result):
     formats = {
         "audio": r"audio: {} PASS",
         "config": r"Qwen config: {} checks PASS",
+        "app_config": r"app_config: {} checks PASS",
         "config_api": r"Qwen HTTP/NVS: {} checks PASS, [0-9]+ commits",
         "service": r"service: {} checks PASS",
         "net": r"net: {} checks PASS",
@@ -178,13 +236,19 @@ def host():
         "audio": ["-pedantic", "-I", QR / "audio", QR / "audio/qr_audio_dsp.c"],
         "light": ["-pedantic", "-I", QR],
         "config": ["-pedantic", "-I", config, config / "qr_config.c"],
+        "app_config": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME_ONLY=1", "-I", TEST / "app_config_mocks",
+                       "-I", COMPONENTS / "app_config/include", COMPONENTS / "app_config/app_config.c"],
         "service": ["-pedantic", "-DESP_PLATFORM", "-I", TEST / "service_mocks", "-I", QR / "include",
                     "-I", QR / "audio", "-I", QR / "net", "-I", config,
                     QR / "qwen_realtime.c", config / "qr_config.c"],
         "net": ["-pedantic", "-I", QR / "net", "-I", CJSON, QR / "net/qr_protocol.c", CJSON / "cJSON.c"],
-        "config_api": ["-DESP_PLATFORM", "-I", TEST / "config_mocks", "-I", QR / "include", "-I", config, "-I", CJSON,
+        "config_api": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME=1", "-DCONFIG_QWEN_REALTIME_ONLY=1",
+                       "-I", TEST / "config_mocks", "-I", COMPONENTS / "app_config/include",
+                       "-I", QR / "include", "-I", config, "-I", CJSON,
                        config / "qr_config.c", config / "qr_config_nvs.c", CJSON / "cJSON.c",
-                       COMPONENTS / "http_server/http_server_qwen_api.c"],
+                       COMPONENTS / "http_server/http_server_qwen_api.c",
+                       COMPONENTS / "http_server/http_server_core.c",
+                       COMPONENTS / "http_server/http_server_status_api.c"],
     }
     counts = REPORT["host_tests"] = {}
     for name, args in suites.items():
@@ -196,33 +260,54 @@ def host():
 
 
 def frontend():
-    dist = FRONTEND / "dist/index.html.gz"
-    before = artifact(dist)
-    if MODE != "fast":
+    variants = [
+        ("generic", FULL_UI, "build", "test:qwen", "Qwen UI"),
+        ("realtime", RT_UI, "build:realtime", "test:realtime", "Qwen realtime UI"),
+    ]
+    before = {} if MODE == "frontend" else {dist: artifact(dist) for _, dist, *_ in variants}
+    counts = REPORT["frontend_tests"] = {}
+    if MODE not in {"fast", "compat"}:
         pnpm = ["corepack.cmd", "pnpm@10.34.10"]
         run("frontend_install", [*pnpm, "install", "--frozen-lockfile"], FRONTEND)
         run("frontend_typecheck", [*pnpm, "typecheck"], FRONTEND)
-        run("frontend_build", [*pnpm, "build"], FRONTEND)
-        result = run("frontend_test", [*pnpm, "run", "test:qwen"], FRONTEND)
-        found = re.search(r"Qwen UI: (\d+)/(\d+) checks PASS", result)
-        require(found and int(found[1]) > 0 and found[1] == found[2], "Missing UI test tally")
-        REPORT["frontend_checks_passed"] = int(found[1])
+        for name, _, build, test, prefix in variants:
+            run(f"frontend_build_{name}", [*pnpm, "run", build], FRONTEND)
+            result = run(f"frontend_test_{name}", [*pnpm, "run", test], FRONTEND)
+            found = re.findall(rf"(?m)^{prefix}: ([1-9]\d*)/([1-9]\d*) checks PASS$", result)
+            require(len(found) == 1 and found[0][0] == found[0][1], f"Missing {name} UI test tally")
+            counts[name] = int(found[0][0])
+        REPORT["frontend_checks_passed"] = sum(counts.values())
     with step("frontend_verify"):
-        html = gzip.decompress(dist.read_bytes())
-        require(b"qwen" in html.lower(), "Missing Qwen UI")
-        if MODE != "fast":
-            require(html == (FRONTEND / "dist/index.html").read_bytes(), "Frontend gzip mismatch")
-            require(before == artifact(dist), "Rebuilt dist differs from source tree, review before retry")
-        REPORT["artifacts"].append(before)
-        REPORT["frontend_gzip"] = before
+        for name, dist, *_ in variants:
+            html = gzip.decompress(dist.read_bytes())
+            require(b"qwen" in html.lower(), f"Missing Qwen UI in {name}")
+            if MODE not in {"fast", "compat"}:
+                require(html == dist.with_suffix("").read_bytes(), f"{name} frontend gzip mismatch")
+            current = artifact(dist)
+            if MODE != "frontend":
+                require(before[dist] == current, f"Rebuilt {name} UI differs, review -Mode frontend output")
+            REPORT["artifacts"].append(current)
+        REPORT["frontend_gzip"] = artifact(FULL_UI if COMPAT else RT_UI)
+        require(RT_UI.stat().st_size < FULL_UI.stat().st_size, "Realtime UI must be smaller than generic UI")
 
 
 def verify_board_defaults(config):
     required = ("CODEC_ES8311_SUPPORT", "QWEN_REALTIME", "ESP_HTTPS_SERVER_ENABLE",
                 "MBEDTLS_X509_CRT_WRITE_C", "ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG",
-                "SPIRAM_MODE_OCT", "ESP_WS_CLIENT_SEPARATE_TX_LOCK")
+                "SPIRAM_MODE_OCT", "ESP_WS_CLIENT_SEPARATE_TX_LOCK",
+                "SPIRAM_USE_MALLOC", "SPIRAM_TRY_ALLOCATE_WIFI_LWIP", "MBEDTLS_EXTERNAL_MEM_ALLOC",
+                "FREERTOS_TASK_CREATE_ALLOW_EXT_MEM")
+    generic = ("BT_ENABLED", "ESP_WIFI_NVS_ENABLED")
+    realtime = ("QWEN_REALTIME_ONLY", "SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY")
+    required += generic if COMPAT else realtime
+    disabled = ("SPIRAM_XIP_FROM_PSRAM",) + (realtime if COMPAT else generic)
     missing = ["CONFIG_" + key for key in required if config.get(key) is not True]
-    network = {
+    missing.extend("CONFIG_" + key + "=n" for key in disabled if config.get(key))
+    settings = {
+        "EDGE_AGENT_PROFILE": PROFILE,
+        "QR_AEC_DELAY_MS": 80,
+        "SPIRAM_MALLOC_ALWAYSINTERNAL": 0,
+        "SPIRAM_MALLOC_RESERVE_INTERNAL": 32768,
         "ESP_WIFI_STATIC_RX_BUFFER_NUM": 6,
         "ESP_WIFI_DYNAMIC_RX_BUFFER_NUM": 16,
         "ESP_WIFI_RX_BA_WIN": 12,
@@ -231,20 +316,20 @@ def verify_board_defaults(config):
         "LWIP_TCP_RECVMBOX_SIZE": 14,
     }
     missing.extend(f"CONFIG_{key}={value} (got {config.get(key)})"
-                   for key, value in network.items() if config.get(key) != value)
+                   for key, value in settings.items() if config.get(key) != value)
     if config.get("ESP_BOARD_NAME") != BOARD:
         missing.append("CONFIG_ESP_BOARD_NAME=" + BOARD)
-    REPORT["verified_sdkconfig"] = {key: config.get(key) for key in (*required, *network)}
-    require(not missing, "Missing S31 defaults: " + ", ".join(missing) +
-            ". Back up and move aside application/edge_agent/sdkconfig and its build directory, "
-            "then rerun scripts/ci.ps1 -Mode full for a clean build.")
+    REPORT["verified_sdkconfig"] = {key: config.get(key) for key in (*required, *disabled, *settings)}
+    require(not missing, "Missing S31 defaults: " + ", ".join(missing))
 
 
 def verify_embedded_frontend(app_path):
-    bundle = (FRONTEND / "dist/index.html.gz").read_bytes()
+    bundle = (FULL_UI if COMPAT else RT_UI).read_bytes()
     digest = hashlib.sha256(bundle).hexdigest()
     require(bundle and digest == REPORT["frontend_gzip"]["sha256"], "UI changed during firmware build")
-    offset = app_path.read_bytes().find(bundle)
+    app = app_path.read_bytes()
+    require((RT_UI if COMPAT else FULL_UI).read_bytes() not in app, "Unexpected second frontend in firmware")
+    offset = app.find(bundle)
     require(offset >= 0, "Firmware does not contain the verified index.html.gz. "
             "Clean the IDF build directory and rerun scripts/ci.ps1 -Mode full.")
     REPORT["embedded_frontend"] = dict(offset_bytes=offset, size_bytes=len(bundle), sha256=digest)
@@ -341,11 +426,155 @@ def verify_embedded_wake(app_path):
                                    uncompressed_sha256=hashlib.sha256(raw).hexdigest(), files=hashes)
 
 
+def verify_runtime():
+    # LOAD lines include every archive seen by ld. Only count allocated, nonempty
+    # input sections from the memory map, excluding discarded and debug sections.
+    data = (BUILD / "edge_agent.map").read_text(encoding="utf-8", errors="replace")
+    sections = data.split("Linker script and memory map", 1)[-1].split("Cross Reference Table", 1)[0]
+    objects = set()
+    for addr, size, component, obj in re.findall(
+            r"0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+esp-idf/([^/]+)/[^/(\s]+\.a\(([^)]+)\)", sections):
+        if int(addr, 16) and int(size, 16):
+            objects.add((component, obj))
+    linked = sorted({component for component, _ in objects})
+    require({"main", "qwen_realtime", "http_server", "app_config"} <= set(linked),
+            "Incomplete runtime link map")
+    http_objects = sorted(obj for component, obj in objects if component == "http_server")
+    legacy = [name for name in linked if name.startswith(
+        ("app_claw", "cap_", "lua_", "espressif__lua", "claw_core", "claw_manager", "claw_skill",
+         "claw_memory", "claw_endpoint", "claw_event_router", "claw_cap", "bt", "esp_ble"))]
+    legacy.extend(obj for obj in http_objects if re.match(
+        r"http_server_(capabilities|config_api|files|lua|wechat|webim)", obj))
+    REPORT["runtime"] = dict(profile=PROFILE, linked_components=linked,
+                             http_objects=http_objects, legacy_code=legacy)
+    if COMPAT:
+        require({"app_claw", "claw_core", "espressif__lua", "claw_skill", "cap_llm_config"} <= set(linked),
+                "Incomplete generic runtime")
+        require("http_server_webim_api.c.obj" in http_objects, "Missing generic WebIM API")
+    else:
+        require(not legacy, f"Legacy code in realtime firmware: {legacy}")
+        require(("main", "realtime_main.c.obj") in objects, "Missing realtime entry point")
+    require("http_server_qwen_api.c.obj" in http_objects, "Missing realtime provisioning")
+
+
+def static_psram(elf):
+    # Only actual NOLOAD data consumes physical PSRAM. ld.ext_ram.sections also
+    # emits a virtual-address placeholder (.ext_ram.dummy) which must be ignored.
+    sections = {}
+    for name in (".ext_ram.bss", ".ext_ram_noinit"):
+        section = elf.get_section_by_name(name)
+        if section is None or not section["sh_size"]:
+            continue
+        require(section["sh_type"] == "SHT_NOBITS" and section["sh_flags"] & 2, f"Invalid {name}")
+        sections[name] = section["sh_size"]
+    REPORT["static_psram"] = dict(source="ELF allocated NOLOAD sections", sections_bytes=sections,
+                                   used_bytes=sum(sections.values()))
+    if COMPAT:
+        require(not sections, "Generic profile unexpectedly reserves static PSRAM")
+    else:
+        require(sections.get(".ext_ram.bss", 0) > 0, "Realtime ELF must place nonempty .ext_ram.bss in PSRAM")
+
+
+def realtime_allocation_sizes():
+    # The host ABI has wider pointers. Resolve these allocation types from
+    # the linked RISC-V ELF, not from a host sizeof or source-code estimates.
+    from elftools.elf.elffile import ELFFile
+
+    wanted = {"qr_net.c": {"net_t", "buffers_t", "qr_rx_pool_t"}, "qr_audio.c": {"qr_audio"}}
+    sizes = {}
+    with (BUILD / "edge_agent.elf").open("rb") as stream:
+        elf = ELFFile(stream)
+        static_psram(elf)
+        if COMPAT:
+            return
+        require(elf.has_dwarf_info(strict=True), "Missing target DWARF")
+        for cu in elf.get_dwarf_info(relocate_dwarf_sections=False).iter_CUs():
+            top = cu.get_top_DIE()
+            unit = top.attributes.get("DW_AT_name")
+            if not unit:
+                continue
+            source = Path(unit.value.decode("utf-8", errors="replace")).name
+            if source not in wanted:
+                continue
+            for die in top.iter_children():
+                if die.tag not in {"DW_TAG_typedef", "DW_TAG_structure_type"}:
+                    continue
+                attr = die.attributes.get("DW_AT_name")
+                key = attr.value.decode("ascii", errors="replace") if attr else ""
+                if key not in wanted[source]:
+                    continue
+                definition = die.get_DIE_from_attribute("DW_AT_type") if die.tag == "DW_TAG_typedef" else die
+                size = definition.attributes.get("DW_AT_byte_size")
+                if size:
+                    sizes[key] = size.value
+            if len(sizes) == 4:
+                break
+    require(sizes.keys() == set.union(*wanted.values()), f"Incomplete target allocation types: {sizes}")
+    # Keep the voice path subtotals comparable when provisioning is unavailable.
+    # N and W are obtained from DSP libraries at runtime, not from the linker.
+    n, w = 256, 512
+    scratch = sum((2 * count + 15) & ~15 for count in (w, 2 * n, n, 512, 384, 256, 512))
+    delay_ms = REPORT["verified_sdkconfig"]["QR_AEC_DELAY_MS"]
+    internal = {"net_t": sizes["net_t"], "struct qr_audio": sizes["qr_audio"], "rx_stack": 8192}
+    resident = {
+        "buffers_t": sizes["buffers_t"], "mn7": REPORT["embedded_wake"]["uncompressed_bytes"],
+        "playback_pcm": 2 * 24000 * 16, "uplink_pcm": 2 * 512 * 40, "standby_pcm": 2 * 8000,
+        "reference_pcm": 2 * (16000 * delay_ms // 1000 + n + 256), "scratch_pcm": scratch,
+        "play_stack": 4096, "mic_stack": 6144, "wake_stack": 12288, "tx_stack": 5120,
+    }
+    active = {"qr_rx_pool_t": sizes["qr_rx_pool_t"]}
+    REPORT["realtime_allocations"] = dict(
+        source="Selected dynamic requests only. Target types from ELF DWARF, MN7 from bundle, "
+               "rings and task stack requests from qr_audio.c and qr_net.c. Not runtime heap usage.",
+        assumptions=dict(aec_feed_N_samples=n, wake_W_samples=w, playback_seconds=16,
+                         playback_fallback_seconds=12, delay_ms=delay_ms),
+        excludes="Voice subtotals exclude static sections, portal stacks, DMA, allocator overhead, "
+                 "task control blocks, queues, network and DSP internals",
+        portal_stack_requests=dict(
+            source="http_server_core.c and http_server_qwen_tls.c, separate from voice subtotals",
+            http_bytes=5120, http_preferred="PSRAM", http_alternative="internal",
+            http_condition="One stack only. Internal if largest available PSRAM block is too small.",
+            https_internal_bytes=12288, https_condition="Only while HTTPS is running"),
+        i2s_dma_payload=dict(
+            source="qr_audio_board.c stereo PCM16. Separate from voice subtotals, excludes descriptors and padding",
+            descriptors_per_direction=6, frames_per_descriptor=256, bytes_per_frame=4,
+            internal_tx_bytes=6 * 256 * 4, internal_rx_bytes=6 * 256 * 4),
+        internal_resident_bytes=internal, internal_active_only_bytes={"ws_stack": 6144},
+        psram_resident_bytes=resident, psram_active_only_bytes=active,
+        psram_standby_estimate_bytes=sum(resident.values()),
+        psram_conversation_estimate_bytes=sum(resident.values()) + sum(active.values()),
+        psram_fallback_reduction_bytes=2 * 24000 * 4)
+    require(0 < sizes["buffers_t"] < sizes["qr_rx_pool_t"] < 1024 * 1024,
+            "Realtime RX pool no longer fits reserved PSRAM headroom")
+
+
+def resource_budget(flash_bytes):
+    diram = next(row for row in REPORT["static_memory"]["layout"] if row["name"] == "DIRAM")
+    app = REPORT["app"]
+    total = sum(item["size_bytes"] for item in REPORT["flash_images"])
+    metrics = dict(app_bytes=app["size_bytes"], diram_bytes=diram["used"], flash_images_bytes=total)
+    REPORT["resource_budget"] = dict(
+        baseline=BASELINE, current=metrics,
+        saved_bytes={key: BASELINE[key] - value for key, value in metrics.items()},
+        app_slot_percent=round(100 * app["size_bytes"] / app["partition_bytes"], 2),
+        static_diram_percent=round(100 * diram["used"] / diram["total"], 2),
+        flash_images_percent=round(100 * total / flash_bytes, 2))
+    realtime_allocation_sizes()
+    if not COMPAT:
+        REPORT["resource_budget"]["max_app_slot_percent"] = 85
+        require(metrics["app_bytes"] * 100 <= 85 * app["partition_bytes"], "Realtime OTA slot exceeds 85%")
+        require(total < BASELINE["flash_images_bytes"], "No total image saving over full firmware")
+        require(metrics["diram_bytes"] <= BASELINE["diram_bytes"], "Static DIRAM exceeds full firmware")
+
+
 def inspect_build():
     project = read(BUILD / "project_description.json")
     config = read(BUILD / "config/sdkconfig.json")
     require(project["target"] == TARGET and project["git_revision"] == "v6.1.1", "Wrong target or IDF")
+    require(Path(project["config_file"]).resolve() == SDKCONFIG.resolve(), "Wrong SDKCONFIG path")
     verify_board_defaults(config)
+    with step("verify_runtime"):
+        verify_runtime()
     REPORT.update(target=TARGET, board=BOARD, idf_version=project["git_revision"])
     size_file = CI / "size.json"
     size_file.unlink(missing_ok=True)
@@ -357,6 +586,11 @@ def inspect_build():
     require(args["extra_esptool_args"]["chip"] == TARGET, "Wrong flash target")
     require(args["extra_esptool_args"]["stub"] is False, "Expected no-stub flash mode")
     files = args["flash_files"]
+    expected = {"0x2000": "bootloader/bootloader.bin", "0x9000": "partition_table/partition-table.bin",
+                "0x10000": "ota_data_initial.bin", "0x20000": "edge_agent.bin"}
+    if COMPAT:
+        expected.update({"0xa20000": "system.bin", "0xcaa000": "storage.bin"})
+    require(files == expected, f"Unexpected {PROFILE} flash list: {files}")
     lines = (BUILD / "flash_args").read_text(encoding="utf-8").splitlines()
     require(sorted(lines[0].split()) == sorted(args["write_flash_args"]), "Flash settings differ")
     require([line.split() for line in lines[1:] if line.strip()] == list(map(list, files.items())),
@@ -365,15 +599,22 @@ def inspect_build():
         require(re.fullmatch(r"[\w./-]+\.bin", path) and ".." not in Path(path).parts
                 and not Path(path).is_absolute() and (BUILD / path).resolve().is_relative_to(BUILD.resolve()),
                 f"Invalid image path: {path}")
-    for key in ("bootloader", "partition-table", "app"):
-        require(files[args[key]["offset"]] == args[key]["file"], f"Missing {key}")
+    for key, offset in (("bootloader", "0x2000"), ("partition-table", "0x9000"),
+                        ("otadata", "0x10000"), ("app", "0x20000")):
+        require(args[key]["offset"] == offset and files[offset] == args[key]["file"], f"Incorrect {key}")
     table = (BUILD / args["partition-table"]["file"]).read_bytes()
+    require(hashlib.sha256(table).hexdigest() == TABLE_SHA256 and args["flash_settings"]["flash_size"] == "16MB",
+            "S31 16 MiB partition layout changed")
     parts = REPORT["partitions"] = []
+    flash_bytes = 16 * 1024 * 1024
+    previous_end = 0xa000
     for pos in range(0, len(table), 32):
         magic, kind, subtype, offset, size, label, _ = struct.unpack_from("<HBBII16sI", table, pos)
         if magic in (0xebeb, 0xffff):
             break
-        require(magic == 0x50aa and size, "Invalid ESP partition")
+        require(magic == 0x50aa and size and previous_end <= offset and offset + size <= flash_bytes,
+                "Invalid or overlapping ESP partition")
+        previous_end = offset + size
         parts.append(dict(label=label.rstrip(b"\0").decode(), offset=offset, size_bytes=size,
                           type=kind, subtype=subtype))
     app = next(p for p in parts if p["type"] == 0 and p["offset"] == int(args["app"]["offset"], 0))
@@ -383,25 +624,31 @@ def inspect_build():
         verify_embedded_wake(app_path)
     with step("verify_embedded_voice_eq"):
         verify_embedded_eq(app_path)
-    if MODE != "fast":
+    with step("verify_embedded_frontend"):
         verify_embedded_frontend(app_path)
     REPORT["app"] = dict(**binary, partition=app["label"], partition_bytes=app["size_bytes"],
                          free_bytes=app["size_bytes"] - binary["size_bytes"])
     require(REPORT["app"]["free_bytes"] >= 0, "App partition overflow")
-    flash_bytes = int(args["flash_settings"]["flash_size"].removesuffix("MB")) * 1024 * 1024
     images = REPORT["flash_images"] = []
     previous_end = 0
     for base, path in sorted(files.items(), key=lambda pair: int(pair[0], 0)):
         start = int(base, 0)
         item = artifact(BUILD / path)
+        if path in ("system.bin", "storage.bin"):
+            require(item["size_bytes"] == next(p["size_bytes"] for p in parts if p["offset"] == start),
+                    f"Unexpected filesystem image size: {path}")
         end = start + item["size_bytes"]
         require(previous_end <= start and end <= flash_bytes, f"Image out of range: {path}")
         previous_end = end
-        if path not in (args["bootloader"]["file"], args["partition-table"]["file"]):
+        if base in ("0x2000", "0x9000"):
+            require(end <= (0x9000 if base == "0x2000" else 0xa000), f"System image overflow: {path}")
+        else:
             require(any(p["offset"] == start and p["size_bytes"] >= item["size_bytes"] for p in parts),
                     f"Partition missing or too small: {path}")
         REPORT["artifacts"].append(item)
         images.append(dict(offset=base, path=path, sha256=item["sha256"], size_bytes=item["size_bytes"]))
+    with step("resource_budget"):
+        resource_budget(flash_bytes)
     return [*files.values(), "flash_args", "flasher_args.json"]
 
 
@@ -418,11 +665,17 @@ def package(names):
         require(artifact(folder / image["path"])["sha256"] == image["sha256"], "Image changed after validation")
     manifest = {k: REPORT[k] for k in ("project", "target", "board", "idf_version", "git_head",
                                       "git_dirty", "timestamp", "flash_images", "embedded_wake",
-                                      "embedded_voice_eq")}
+                                      "embedded_voice_eq", "embedded_frontend", "resource_budget",
+                                      "static_psram", "realtime_allocations")}
+    manifest.update(profile=REPORT["runtime"]["profile"],
+                    app_partition={key: REPORT["app"][key] for key in
+                                   ("partition", "partition_bytes", "size_bytes", "free_bytes")})
     save(folder / "RELEASE.json", dict(manifest, version=VERSION or None))
     (folder / "README.txt").write_text(
         "ESP32-S31-Function-CoreBoard-1 (ES8311), ESP-IDF v6.1.1\n"
-        "First install only. This overwrites application and filesystem data. Back up first.\n"
+        "First install only. This writes the bootloader, partition table, OTA selection and ota_0.\n"
+        "Back up first. No SYSTEM, DATA or NVS images are included.\n"
+        "RELEASE.json reports linked static memory and selected allocation estimates, not measured runtime heap usage.\n"
         "Extract all files. From this directory in the IDF shell, replace COMx with your port:\n"
         'python -m esptool --chip esp32s31 --port COMx --no-stub write-flash "@flash_args"\n'
         "Connect to the device hotspot (default esp-claw-XXXXXX) and open https://192.168.4.1/#qwen\n"
@@ -469,20 +722,26 @@ def main():
     output = CI / "last-report.json"
     save(output, REPORT)
     try:
-        require(MODE in {"fast", "full", "release"}, "Invalid mode")
+        require(MODE in {"fast", "full", "release", "frontend", "compat"}, "Invalid mode")
         require(MODE == "release" or not VERSION, "-Version only applies to release")
         git_state()
+        if MODE == "frontend":
+            frontend()
+            git_state("_end")
+            REPORT["status"] = "PASS"
+            return 0
         toolchain()
         if MODE != "fast":
             with step("verify_board_defaults"):
                 verify_board_defaults(read(BUILD / "config/sdkconfig.json"))
-        host()
+        if not COMPAT:
+            host()
         frontend()
-        run("idf_build", [*IDF_CMD, "-D", "CCACHE_ENABLE=OFF", "build"], APP)
+        run("idf_build", [*IDF_BUILD, "build"], APP)
         with step("verify_firmware"):
             names = inspect_build()
         git_state("_end")
-        if MODE != "fast":
+        if MODE in {"full", "release"}:
             with step("package"):
                 package(names)
         REPORT["status"] = "PASS"

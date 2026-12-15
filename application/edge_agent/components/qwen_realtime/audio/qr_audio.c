@@ -15,6 +15,8 @@
 #include "qr_audio_dsp.h"
 #include "qr_diag.h"
 #include "qr_wake.h"
+#include "qr_pcm_layout.h"
+#include "qr_worker.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "qr_audio";
@@ -58,8 +60,9 @@ struct qr_audio {
     afe_aec_handle_t *aec;
     const qr_voice_profile_t *profile;
     size_t feed_frames;
+    int16_t *scratch;  // Owns the seven aligned worker slices, separate from I2S DMA.
     int16_t *mr;       // Only the capture worker touches interleaved microphone/reference PCM.
-    int16_t *clean;    // One aligned AEC output block, in internal RAM.
+    int16_t *clean;    // One aligned AEC output block.
     int16_t *capture;  // The capture worker assembles 32 ms frames.
     int16_t *cloud;    // The playback worker owns these three staging buffers.
     int16_t *mono;
@@ -92,6 +95,8 @@ struct qr_audio {
     qr_audio_health_t health;
     atomic_bool stopping;
     atomic_uint workers;
+    TaskHandle_t tasks[3];
+    unsigned launched;
 };
 
 bool qr_audio_faulted(qr_audio_handle_t a)
@@ -322,9 +327,11 @@ void qr_audio_finish(qr_audio_handle_t a)
 
 static void worker_exit(qr_audio_handle_t a)
 {
-    // Last use of a. The owner may free it as soon as all worker counts reach zero.
+    // No more accesses to a. The owner joins and deletes the parked task.
     atomic_fetch_sub(&a->workers, 1);
-    vTaskDelete(NULL);
+    for (;;) {
+        vTaskSuspend(NULL);
+    }
 }
 
 static void wake_task(void *arg)
@@ -552,9 +559,29 @@ static esp_err_t create_afe(qr_audio_handle_t a)
     return ESP_OK;
 }
 
-static int16_t *internal_pcm(size_t samples)
+static bool allocate_scratch(qr_audio_handle_t a)
 {
-    return heap_caps_aligned_alloc(16, samples * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    // Both chunk sizes were validated against the 1024-sample model limits.
+    const size_t samples[] = {a->wake_chunk, a->feed_frames * 2, a->feed_frames,
+                              QR_AUDIO_FRAME_SAMPLES, QR_CLOUD_BLOCK, QR_DMA_FRAMES, QR_DMA_FRAMES * 2};
+    size_t offsets[sizeof(samples) / sizeof(samples[0])];
+    size_t bytes;
+    if (!qr_pcm_layout(samples, sizeof(samples) / sizeof(samples[0]), offsets, &bytes)) {
+        return false;
+    }
+    a->scratch = heap_caps_aligned_alloc(QR_PCM_ALIGN, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!a->scratch) {
+        return false;
+    }
+    a->wake_pcm = a->scratch + offsets[0];
+    a->mr = a->scratch + offsets[1];
+    a->clean = a->scratch + offsets[2];
+    a->capture = a->scratch + offsets[3];
+    a->cloud = a->scratch + offsets[4];
+    a->mono = a->scratch + offsets[5];
+    a->stereo = a->scratch + offsets[6];
+    ESP_LOGI(TAG, "PCM scratch=%zuB PSRAM", bytes);
+    return true;
 }
 
 static bool allocate_ring(qr_pcm_ring_t *ring, size_t samples)
@@ -585,11 +612,15 @@ static bool allocate_playback(qr_pcm_ring_t *ring)
 
 static bool launch(qr_audio_handle_t a, TaskFunction_t fn, const char *name, uint32_t stack, unsigned priority)
 {
+    if (a->launched >= sizeof(a->tasks) / sizeof(a->tasks[0])) {
+        return false;
+    }
     atomic_fetch_add(&a->workers, 1);
-    if (xTaskCreate(fn, name, stack, a, priority, NULL) != pdPASS) {
+    if (!qr_worker_start(fn, name, stack, a, priority, &a->tasks[a->launched])) {
         atomic_fetch_sub(&a->workers, 1);
         return false;
     }
+    ++a->launched;
     return true;
 }
 
@@ -600,18 +631,11 @@ static esp_err_t initialize(qr_audio_handle_t a)
     a->wake_available = xSemaphoreCreateBinary();
     ESP_RETURN_ON_FALSE(a->lock && a->available && a->wake_available, ESP_ERR_NO_MEM, TAG, "audio semaphores");
     ESP_RETURN_ON_ERROR(qr_wake_open(&a->wake, &a->wake_chunk), TAG, "offline wake");
-    a->wake_pcm = internal_pcm(a->wake_chunk);
-    ESP_RETURN_ON_FALSE(a->wake_pcm && allocate_ring(&a->standby.ring, WAKE_CAPACITY),
+    ESP_RETURN_ON_FALSE(allocate_ring(&a->standby.ring, WAKE_CAPACITY),
                         ESP_ERR_NO_MEM, TAG, "wake buffers");
     qr_wake_reset(&a->standby, true);
     ESP_RETURN_ON_ERROR(create_afe(a), TAG, "AFE");
-    a->mr = internal_pcm(a->feed_frames * 2);
-    a->clean = internal_pcm(a->feed_frames);
-    a->capture = internal_pcm(QR_AUDIO_FRAME_SAMPLES);
-    a->cloud = internal_pcm(QR_CLOUD_BLOCK);
-    a->mono = internal_pcm(QR_DMA_FRAMES);
-    a->stereo = internal_pcm(QR_DMA_FRAMES * 2);
-    ESP_RETURN_ON_FALSE(a->mr && a->clean && a->capture && a->cloud && a->mono && a->stereo &&
+    ESP_RETURN_ON_FALSE(allocate_scratch(a) &&
                         allocate_ring(&a->uplink, UPLINK_CAPACITY) &&
                         allocate_ring(&a->ref, REFERENCE_DELAY + a->feed_frames + QR_DMA_FRAMES) &&
                         allocate_playback(&a->jitter.ring), ESP_ERR_NO_MEM, TAG, "PCM buffers");
@@ -662,22 +686,19 @@ void qr_audio_stop(qr_audio_handle_t a)
     while (atomic_load(&a->workers)) {
         vTaskDelay(1);
     }
+    while (a->launched) {
+        qr_worker_delete(a->tasks[--a->launched]);
+    }
     qr_audio_board_close(&a->board);
     qr_wake_close(a->wake);
     heap_caps_free(a->standby.ring.pcm);
-    heap_caps_free(a->wake_pcm);
+    heap_caps_free(a->scratch);
     if (a->wake_available) {
         vSemaphoreDelete(a->wake_available);
     }
     if (a->aec) {
         afe_aec_destroy(a->aec);
     }
-    heap_caps_free(a->mr);
-    heap_caps_free(a->clean);
-    heap_caps_free(a->capture);
-    heap_caps_free(a->cloud);
-    heap_caps_free(a->mono);
-    heap_caps_free(a->stereo);
     heap_caps_free(a->uplink.pcm);
     heap_caps_free(a->ref.pcm);
     heap_caps_free(a->jitter.ring.pcm);

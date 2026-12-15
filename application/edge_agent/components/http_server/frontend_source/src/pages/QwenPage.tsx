@@ -86,7 +86,7 @@ export const QwenPage: Component<QwenProps> = (props) => {
           <Banner message={t('qwenVerify')} />
           <Show when={!secure}>
             <a
-              class="inline-block underline font-semibold text-[var(--color-accent-soft)]"
+              class="inline-block rounded-[var(--radius-md)] bg-[var(--color-accent)] px-4 py-3 font-semibold text-[var(--color-text-on-accent)]"
               href={'https://' + window.location.hostname + '/#qwen'}
               rel="noreferrer"
             >

@@ -7,7 +7,9 @@ const { SourceTextModule } = require('node:vm');
 const { setTimeout: sleep } = require('node:timers/promises');
 const assert = require('node:assert/strict');
 
-const html = gunzipSync(readFileSync(join(__dirname, '../dist/index.html.gz'))).toString();
+const realtime = process.argv.includes('--realtime');
+const dist = realtime ? '../dist-realtime' : '../dist';
+const html = gunzipSync(readFileSync(join(__dirname, dist, 'index.html.gz'))).toString();
 const endpoint = '/api/qwen-realtime';
 let checks = 0;
 function check(condition, message) {
@@ -208,6 +210,16 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       qwen_reason: 'Missing API key',
       qwen_https: available,
     });
+  if (realtime && scenario === 'storage') {
+    status.readonly_reason = 'storage';
+    if (!secure) delete status.qwen_state;
+  }
+  if (realtime && secure && scenario === 'diagnostics') {
+    status.memory = {
+      internal: { total: 409600, free: 153600, min_free: 102400, largest: 122880 },
+      psram: { total: 16777216, free: 12582912, min_free: 10485760, largest: 8388608 },
+    };
+  }
   let settings = {
     enabled: false,
     api_key: '',
@@ -289,6 +301,19 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     });
     await mod.link(() => {});
     await mod.evaluate();
+    if (realtime && scenario === 'storage') {
+      await until(() => d.querySelector('main')?.textContent.includes(text('只读模式', 'read-only')),
+        'Storage recovery banner missing');
+      const main = d.querySelector('main');
+      check(main.textContent.includes(text('未擦除原数据', 'not been erased')) &&
+        main.textContent.includes(text('备份配置分区', 'back up the configuration partition')),
+        'Storage recovery explains how to preserve data');
+      check(!main.querySelector('a, input, select, textarea, form, button') &&
+        !main.textContent.includes('Missing API key'), 'No configuration or TLS controls in recovery');
+      check(requests.length && requests.every((r) => r.method === 'GET' &&
+        r.target.pathname === '/api/status'), 'Recovery never touches configuration');
+      return;
+    }
     if (!supported) {
       await until(
         () => w.location.hash === '#status',
@@ -301,7 +326,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       check(!calls.includes(endpoint), 'Unsupported board should not fetch Qwen settings');
       return;
     }
-    if (scenario === 'status' || scenario === 'start') {
+    if (!realtime && (scenario === 'status' || scenario === 'start')) {
       await until(() => d.body.textContent.includes('配置 Wi-Fi 和语音对话'), 'No setup link');
       check([...d.querySelectorAll('a')].some((a) =>
         a.href === 'https://esp-claw.local/?lang=zh-cn#qwen' && a.textContent.includes('配置 Wi-Fi')),
@@ -370,6 +395,23 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     const conversation = [...main.querySelectorAll('summary')]
       .find((s) => s.textContent === text('最近一次对话', 'Last conversation'))?.parentElement;
     if (scenario === 'diagnostics') {
+      if (realtime) {
+        const memory = [...main.querySelectorAll('summary')]
+          .find((s) => s.textContent === text('运行时堆内存', 'Runtime heap'))?.parentElement;
+        check(memory && !memory.open, 'Heap statistics are collapsed by default');
+        memory.open = true;
+        const rows = memory.querySelectorAll('section');
+        check(rows[0].textContent.includes('62.5%') && rows[0].textContent.includes('150.0 / 400.0 KiB') &&
+          rows[0].textContent.includes('100.0 KiB') && rows[0].textContent.includes('120.0 KiB'),
+          'Internal heap separates free, minimum and largest block');
+        check(rows[1].textContent.includes('PSRAM') && rows[1].textContent.includes('25.0%') &&
+          rows[1].textContent.includes('12288.0 / 16384.0 KiB'), 'External heap has an independent denominator');
+        status.memory.internal.total = 0;
+        d.dispatchEvent(new w.Event('visibilitychange'));
+        await until(() => memory.querySelectorAll('section').length === 1, 'Invalid heap was not hidden');
+        check(memory.open && memory.textContent.includes('PSRAM') && !memory.textContent.includes('NaN'),
+          'Status refresh preserves disclosure and skips unavailable heap');
+      }
       const getCount = () => calls.filter((p) => p === endpoint).length;
       check(conversation && !conversation.open && getCount() === 1, 'Collapsed stats share the initial GET');
       conversation.open = true;
@@ -750,11 +792,23 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     );
   } finally {
     w.close();
+    if (realtime) {
+      check(calls.every((path) => path === '/api/status' ||
+        (secure && [endpoint, '/api/qwen-wifi', '/api/restart'].includes(path))),
+        'Realtime build uses only supported device routes');
+    }
   }
 }
 
 testApiGuard()
-  .then(() => test(false))
+  .then(() => {
+    if (!realtime) return test(false);
+    for (const url of ['/api/capabilities', '/api/lua-modules', '/api/webim', '/api/config']) {
+      check(!html.includes(url), 'Unexpected legacy API in realtime bundle: ' + url);
+    }
+  })
+  .then(() => realtime && test(true, false, false, 'storage'))
+  .then(() => realtime && test(true, true, true, 'storage', 'en'))
   .then(() => test(true))
   .then(() => test(true, false, false))
   .then(() => test(true, true, null))
@@ -774,7 +828,7 @@ testApiGuard()
   .then(() => test(true, true, true, 'diagnostics', 'zh-cn'))
   .then(() => test(true, true, true, 'diagnostics', 'en'))
   .then(() => {
-    console.log('Qwen UI: %d/%d checks PASS', checks, checks);
+    console.log((realtime ? 'Qwen realtime UI' : 'Qwen UI') + ': %d/%d checks PASS', checks, checks);
   })
   .catch((error) => {
     console.error(error.message);

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "qr_audio_dsp.h"
+#include "qr_pcm_layout.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static unsigned checks;
@@ -829,8 +830,37 @@ static void check_render(unsigned rate, const qr_voice_profile_t *profile)
     }
 }
 
+static void check_pcm_layout(void)
+{
+    size_t samples[] = {512, 512, 256, 512, QR_CLOUD_BLOCK, 256, 512};
+    size_t offsets[COUNT(samples)];
+    size_t bytes;
+    CHECK(qr_pcm_layout(samples, COUNT(samples), offsets, &bytes));
+    CHECK(bytes == 5888 && offsets[0] == 0);
+    samples[0] = 511;
+    samples[1] = 514;
+    samples[2] = 257;
+    CHECK(qr_pcm_layout(samples, COUNT(samples), offsets, &bytes));
+    CHECK(bytes == 5920);
+    for (size_t i = 0; i < COUNT(samples); ++i) {
+        CHECK((offsets[i] * sizeof(int16_t)) % 16 == 0);
+        size_t next = i + 1 == COUNT(samples) ? bytes / sizeof(int16_t) : offsets[i + 1];
+        CHECK(next >= offsets[i] + samples[i] && next - offsets[i] - samples[i] < 8);
+    }
+    CHECK(!qr_pcm_layout(samples, 0, offsets, &bytes));
+    samples[0] = 0;
+    CHECK(!qr_pcm_layout(samples, COUNT(samples), offsets, &bytes));
+    samples[0] = SIZE_MAX;
+    CHECK(!qr_pcm_layout(samples, COUNT(samples), offsets, &bytes));
+    samples[0] = SIZE_MAX / 2;
+    CHECK(!qr_pcm_layout(samples, COUNT(samples), offsets, &bytes));
+    samples[0] -= 7;
+    CHECK(!qr_pcm_layout(samples, COUNT(samples), offsets, &bytes));
+}
+
 int main(void)
 {
+    check_pcm_layout();
     check_slow_start();
     check_turn_boundaries();
     CHECK(replay_up(8, false) == 118);

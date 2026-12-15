@@ -9,6 +9,8 @@
 #define CONFIG_QWEN_REALTIME 1
 #include "../../application/edge_agent/components/http_server/http_server_priv.h"
 #include "nvs.h"
+#include "esp_heap_caps.h"
+#include "qwen_realtime.h"
 #include "qr_config.h"
 #include "qr_diag.h"
 
@@ -17,14 +19,18 @@
 #endif
 
 enum { WIFI_POST = 2 };
-static httpd_uri_t routes[3];
+static httpd_uri_t routes[3], status_route, restart_route;
 static int plain_server, tls_server;
 static httpd_req_t req;
 static qr_config_t pending, stored;
 static bool opened, has_record;
 static unsigned commits, checks;
 static enum { NO_FAULT, SHORT_BLOB, LONG_BLOB, V1_BLOB, V1_SHORT, V1_EXTRA, READ_ERROR, WRITE_ERROR, COMMIT_ERROR } fault;
-static app_config_t app = {.llm_api_key = "dummy-for-test"};
+static app_config_t app = {
+    .ap_ssid = "test-ap-unchanged",
+    .ap_password = "test-ap-private",
+    .ap_behavior = "auto",
+};
 static unsigned wifi_saves;
 static unsigned diag_reads;
 static qr_diag_t snapshot;
@@ -53,7 +59,9 @@ esp_err_t app_config_validate_wifi(const app_config_t *config, const char **mess
 static esp_err_t save_config(const app_config_t *config)
 {
     assert(!http_server_config_try_lock());
-    assert(!strcmp(config->llm_api_key, "dummy-for-test"));
+    assert(!strcmp(config->ap_ssid, "test-ap-unchanged"));
+    assert(!strcmp(config->ap_password, "test-ap-private"));
+    assert(!strcmp(config->ap_behavior, "auto"));
     if (fault == WRITE_ERROR) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -62,12 +70,68 @@ static esp_err_t save_config(const app_config_t *config)
     return ESP_OK;
 }
 
-http_server_ctx_t *http_server_ctx(void)
+static enum { HTTP_NORMAL, FAIL_ASSETS, FAIL_STATUS, FAIL_CAPTIVE, FAIL_TLS } server_fault;
+static bool fail_stop, fail_tls_stop;
+static unsigned starts, stops, tls_starts;
+
+esp_err_t httpd_start(httpd_handle_t *out, const httpd_config_t *config)
 {
-    static http_server_ctx_t ctx = {
-        .services = {.load_config = load_config, .save_config = save_config},
-    };
-    return &ctx;
+    assert(!*out && config->server_port == 80 && config->max_uri_handlers == 4);
+    status_route = restart_route = (httpd_uri_t){0};
+    *out = &plain_server;
+    ++starts;
+    return ESP_OK;
+}
+
+esp_err_t httpd_stop(httpd_handle_t server)
+{
+    assert(server == &plain_server);
+    if (fail_stop) return ESP_ERR_INVALID_RESPONSE;
+    ++stops;
+    return ESP_OK;
+}
+
+esp_err_t http_server_register_assets_routes(httpd_handle_t server)
+{
+    assert(server == &plain_server);
+    return server_fault == FAIL_ASSETS ? ESP_ERR_NO_MEM : ESP_OK;
+}
+
+esp_err_t httpd_register_err_handler(httpd_handle_t server, httpd_err_code_t error,
+                                     esp_err_t (*handler)(httpd_req_t *, httpd_err_code_t))
+{
+    assert(server == &plain_server && error == HTTPD_404_NOT_FOUND && handler == http_server_captive_404_handler);
+    return server_fault == FAIL_CAPTIVE ? ESP_ERR_NO_MEM : ESP_OK;
+}
+
+esp_err_t http_server_qwen_tls_start(void)
+{
+    assert(!http_server_ctx()->storage_readonly && status_route.handler && !restart_route.handler);
+    ++tls_starts;
+    return server_fault == FAIL_TLS ? ESP_ERR_NO_MEM : ESP_OK;
+}
+
+esp_err_t http_server_qwen_tls_stop(void)
+{
+    return fail_tls_stop ? ESP_ERR_INVALID_RESPONSE : ESP_OK;
+}
+
+esp_err_t httpd_resp_set_status(httpd_req_t *req, const char *status)
+{
+    assert(req && status);
+    return ESP_OK;
+}
+
+esp_err_t httpd_resp_set_hdr(httpd_req_t *req, const char *key, const char *value)
+{
+    assert(req && key && value);
+    return ESP_OK;
+}
+
+esp_err_t httpd_resp_send(httpd_req_t *req, const char *data, int len)
+{
+    assert(req && !data && len == 0);
+    return ESP_OK;
 }
 
 esp_err_t httpd_resp_send_500(httpd_req_t *request)
@@ -126,8 +190,19 @@ void *httpd_get_global_transport_ctx(httpd_handle_t server)
     return server == &tls_server ? &tls_server : NULL;
 }
 
-esp_err_t httpd_register_uri_handler(httpd_handle_t server, httpd_uri_t *route)
+esp_err_t httpd_register_uri_handler(httpd_handle_t server, const httpd_uri_t *route)
 {
+    if (!strcmp(route->uri, "/api/status")) {
+        assert(route->method == HTTP_GET && !status_route.handler);
+        if (server_fault == FAIL_STATUS) return ESP_ERR_NO_MEM;
+        status_route = *route;
+        return ESP_OK;
+    }
+    if (!strcmp(route->uri, "/api/restart")) {
+        assert(server == &tls_server && route->method == HTTP_POST && !restart_route.handler);
+        restart_route = *route;
+        return ESP_OK;
+    }
     assert(server == &tls_server);
     assert(route->method == HTTP_GET || route->method == HTTP_POST);
     if (!strcmp(route->uri, "/api/qwen-wifi")) {
@@ -209,6 +284,7 @@ static void request(int method, const char *body, const char *type, int expected
         exit(1);
     }
     assert(!strstr(req.reply, "dummy-for-test"));
+    assert(!strstr(req.reply, "test-ap-unchanged") && !strstr(req.reply, "test-ap-private"));
     assert(!strstr(req.reply, "private-signature") && !strstr(req.reply, "bucket.example.org"));
     bool reports = method == HTTP_GET && expected == 200;
     assert(diag_reads == reads + reports);
@@ -281,6 +357,8 @@ static void test_wifi(void)
     SAVE_WIFI("{\"wifi_ssid\":\"Cafe\",\"wifi_password\":[]}", 400);
     SAVE_WIFI("{\"wifi_ssid\":\"Cafe\",\"wifi_password\":\"\",\"wifi_password\":\"\"}", 400);
     SAVE_WIFI("{\"wifi_ssid\":\"Cafe\",\"wifi_password\":\"\",\"llm_api_key\":\"\"}", 400);
+    SAVE_WIFI("{\"wifi_ssid\":\"Cafe\",\"wifi_password\":\"\",\"ap_password\":\"\"}", 400);
+    SAVE_WIFI("{\"wifi_ssid\":\"Cafe\",\"wifi_password\":\"\",\"ap_ssid\":\"\"}", 400);
     request(WIFI_POST, WIFI("Cafe", "dummy-for-test"), "text/plain", 400);
     assert(http_server_config_try_lock());
     SAVE_WIFI(WIFI("Cafe", "dummy-for-test"), 500);
@@ -402,8 +480,142 @@ static void test_voiceprint(void)
     assert(!memcmp(stored.voiceprint_url, (char[1024]){0}, 1024));
 }
 
+static esp_err_t wifi_status(http_server_wifi_status_t *status)
+{
+    *status = (http_server_wifi_status_t){.ap_active = true, .ap_ip = "192.168.4.1"};
+    return ESP_OK;
+}
+
+void http_server_json_add_string(cJSON *root, const char *key, const char *value)
+{
+    assert(cJSON_AddStringToObject(root, key, value ? value : ""));
+}
+
+bool http_server_qwen_tls_ready(void)
+{
+    assert(!http_server_ctx()->storage_readonly);
+    return server_fault != FAIL_TLS;
+}
+
+void qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len)
+{
+    assert(!http_server_ctx()->storage_readonly);
+    snprintf(state, state_len, "standby");
+    snprintf(reason, reason_len, "offline");
+}
+
+size_t heap_caps_get_total_size(uint32_t caps)
+{
+    assert(caps == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) || caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    return (caps & MALLOC_CAP_INTERNAL) ? 400000 : 16777216;
+}
+
+void heap_caps_get_info(multi_heap_info_t *stats, uint32_t caps)
+{
+    size_t total = heap_caps_get_total_size(caps);
+    *stats = (multi_heap_info_t){total / 2, total / 4, total / 8};
+}
+
+static void test_status(httpd_handle_t server, bool recovery)
+{
+    http_server_ctx_t *ctx = http_server_ctx();
+    ctx->services.get_wifi_status = wifi_status;
+    ctx->storage_readonly = recovery;
+    status_route = restart_route = (httpd_uri_t){0};
+    assert(http_server_register_status_routes(server) == ESP_OK);
+    assert(status_route.handler && !!restart_route.handler == (server == &tls_server && !recovery));
+    ++checks;
+    httpd_req_t status = {.method = HTTP_GET, .handle = server};
+    assert(status_route.handler(&status) == ESP_OK && status.status == 200);
+    assert(!strstr(status.reply, "dummy-for-test") && !strstr(status.reply, "api_key"));
+    assert(!opened && commits == 0);
+    if (recovery) {
+        assert(strstr(status.reply, "\"readonly_reason\":\"storage\"") && strstr(status.reply, "\"qwen_https\":false"));
+        assert(!strstr(status.reply, "qwen_state") && !strstr(status.reply, "qwen_reason"));
+        assert(http_server_register_qwen_routes(&tls_server) == ESP_ERR_INVALID_STATE);
+    } else {
+        assert(!strstr(status.reply, "readonly_reason") && strstr(status.reply, "\"qwen_https\":true"));
+        assert(strstr(status.reply, "\"qwen_state\":\"standby\""));
+    }
+    ++checks;
+    if (server == &tls_server && !recovery) {
+        assert(strstr(status.reply, "\"internal\":{\"total\":400000,\"free\":200000,\"min_free\":100000,\"largest\":50000}"));
+        assert(strstr(status.reply, "\"psram\":{\"total\":16777216,\"free\":8388608,\"min_free\":4194304,\"largest\":2097152}"));
+    } else {
+        assert(!strstr(status.reply, "\"memory\""));
+    }
+    ++checks;
+    ctx->storage_readonly = false;
+}
+
+static esp_err_t restart(void)
+{
+    return ESP_OK;
+}
+
+static void test_server_lifecycle(void)
+{
+    const http_server_config_t normal = {
+        .services = {.get_wifi_status = wifi_status, .restart_device = restart,
+                     .load_config = load_config, .save_config = save_config},
+    };
+    const http_server_config_t recovery = {
+        .services.get_wifi_status = wifi_status,
+        .readonly_reason = "private-error-detail",
+    };
+    http_server_ctx_t *ctx = http_server_ctx();
+    assert(http_server_start() == ESP_ERR_INVALID_STATE);
+    assert(http_server_init(&normal) == ESP_OK);
+    for (server_fault = FAIL_ASSETS; server_fault <= FAIL_CAPTIVE; ++server_fault) {
+        assert(http_server_start() == ESP_ERR_NO_MEM);
+        assert(!ctx->server && starts == stops && !tls_starts);
+        ++checks;
+    }
+
+    server_fault = FAIL_STATUS;
+    fail_stop = true;
+    assert(http_server_start() == ESP_ERR_INVALID_RESPONSE);
+    assert(ctx->server == &plain_server && starts == stops + 1);
+    assert(http_server_init(&recovery) == ESP_ERR_INVALID_STATE && ctx->services.load_config == load_config);
+    assert(http_server_start() == ESP_ERR_INVALID_STATE);
+    fail_stop = false;
+    assert(http_server_stop() == ESP_OK && !ctx->server && starts == stops);
+    ++checks;
+
+    server_fault = FAIL_TLS;
+    assert(http_server_start() == ESP_OK && ctx->server && tls_starts == 1);
+    assert(http_server_start() == ESP_OK && tls_starts == 1);
+    assert(http_server_init(&recovery) == ESP_ERR_INVALID_STATE);
+    httpd_req_t status = {.method = HTTP_GET, .handle = &plain_server};
+    assert(status_route.handler(&status) == ESP_OK && strstr(status.reply, "\"qwen_https\":false"));
+    assert(http_server_stop() == ESP_OK && starts == stops);
+    ++checks;
+
+    server_fault = HTTP_NORMAL;
+    assert(http_server_init(&recovery) == ESP_OK);
+    assert(!ctx->services.load_config && !ctx->services.save_config && !ctx->services.restart_device);
+    assert(http_server_start() == ESP_OK && tls_starts == 1 && !restart_route.handler);
+    assert(status_route.handler(&status) == ESP_OK && strstr(status.reply, "\"readonly_reason\":\"storage\""));
+    assert(!strstr(status.reply, "private-error-detail"));
+    assert(http_server_stop() == ESP_OK && starts == stops);
+    ++checks;
+
+    assert(http_server_init(&normal) == ESP_OK && http_server_start() == ESP_OK && tls_starts == 2);
+    fail_tls_stop = true;
+    assert(http_server_stop() == ESP_ERR_INVALID_RESPONSE && starts == stops + 1);
+    assert(http_server_init(&recovery) == ESP_ERR_INVALID_STATE && http_server_start() == ESP_ERR_INVALID_STATE);
+    fail_tls_stop = false;
+    assert(http_server_stop() == ESP_OK && starts == stops && !ctx->server);
+    ++checks;
+}
+
 int main(void)
 {
+    test_server_lifecycle();
+    test_status(&plain_server, true);
+    test_status(&tls_server, true);
+    test_status(&plain_server, false);
+    test_status(&tls_server, false);
     assert(http_server_register_qwen_routes(NULL) == ESP_ERR_INVALID_ARG);
     ++checks;
     assert(http_server_register_qwen_routes(&plain_server) == ESP_ERR_INVALID_ARG);

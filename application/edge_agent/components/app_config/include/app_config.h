@@ -5,7 +5,10 @@
  */
 #pragma once
 
+#include "sdkconfig.h"
+#if !CONFIG_QWEN_REALTIME_ONLY
 #include "app_claw.h"
+#endif
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -20,11 +23,21 @@ extern "C" {
 #define APP_SEARCH_HTTP_ALLOWLIST CONFIG_APP_SEARCH_HTTP_ALLOWLIST
 
 typedef struct {
+#if CONFIG_QWEN_REALTIME_ONLY
+    // Reserve the valid byte limit plus one invalid byte and a terminator.
+    // Even a truncated compile-time default must fail validation if too long.
+    char wifi_ssid[33];
+    char wifi_password[65];
+    char ap_ssid[34];
+    char ap_password[65];
+#else
     char wifi_ssid[APP_CONFIG_STR_LEN];
     char wifi_password[APP_CONFIG_STR_LEN];
     char ap_ssid[APP_CONFIG_STR_LEN];
     char ap_password[APP_CONFIG_STR_LEN];
+#endif
     char ap_behavior[16];
+#if !CONFIG_QWEN_REALTIME_ONLY
     char llm_api_key[APP_CONFIG_STR_LEN];
     char llm_backend_type[32];
     char llm_endpoint_provider[32];
@@ -58,15 +71,20 @@ typedef struct {
     char llm_visible_cap_groups[APP_CONFIG_STR_LEN];
     char enabled_lua_modules[APP_CONFIG_STR_LEN];
     char time_timezone[APP_CONFIG_TIMEZONE_LEN];
+#endif
 } app_config_t;
 
+// Call once during boot, before publishing any settings callbacks. The
+// selected settings_store namespace is process-wide for the rest of this boot.
 esp_err_t app_config_init(void);
 void app_config_load_defaults(app_config_t *config);
 esp_err_t app_config_load(app_config_t *config);
 esp_err_t app_config_save(const app_config_t *config);
 esp_err_t app_config_validate_wifi(const app_config_t *config, const char **message);
+#if !CONFIG_QWEN_REALTIME_ONLY
 void app_config_to_claw(const app_config_t *config, app_claw_config_t *out);
 const char *app_config_get_timezone(const app_config_t *config);
+#endif
 
 #ifdef __cplusplus
 }

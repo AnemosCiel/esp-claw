@@ -1,0 +1,6 @@
+dependencies:
+  app_claw:
+    path: ../../../../components/common/app_claw
+    public: true
+    rules:
+      - if: $CONFIG{EDGE_AGENT_PROFILE} == full

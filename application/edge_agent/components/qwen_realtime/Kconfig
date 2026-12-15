@@ -10,6 +10,13 @@ config QWEN_REALTIME
 
 if QWEN_REALTIME
 
+config QWEN_REALTIME_ONLY
+    bool "Build only realtime voice and its provisioning portal"
+    default y
+    help
+        Skip the general agent, Lua, IM, command shell and filesystem images.
+        Disable this option for the original full Edge Agent application.
+
 config QR_AEC_DELAY_MS
     int "Playback reference delay in milliseconds"
     range 0 160

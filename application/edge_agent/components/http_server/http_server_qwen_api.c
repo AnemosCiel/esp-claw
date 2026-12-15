@@ -279,6 +279,11 @@ esp_err_t http_server_register_qwen_routes(httpd_handle_t server)
     if (!server || !httpd_get_global_transport_ctx(server)) {
         return ESP_ERR_INVALID_ARG;
     }
+#if CONFIG_QWEN_REALTIME_ONLY
+    if (http_server_ctx()->storage_readonly) {
+        return ESP_ERR_INVALID_STATE;
+    }
+#endif
     httpd_uri_t route = {
         .uri = "/api/qwen-realtime",
         .method = HTTP_GET,

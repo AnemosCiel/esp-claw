@@ -29,3 +29,5 @@ Thumbs.db
 # dist
 dist/*
 !dist/index.html.gz
+dist-realtime/*
+!dist-realtime/index.html.gz

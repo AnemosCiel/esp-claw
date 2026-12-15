@@ -157,7 +157,16 @@ export type QwenResponse = QwenSettings & {
   diagnostics?: QwenDiagnostics;
 };
 
+export type HeapInfo = {
+  total: number;
+  free: number;
+  min_free: number;
+  largest: number;
+};
+
 export type StatusInfo = {
+  memory?: { internal: HeapInfo; psram: HeapInfo };
+  readonly_reason?: string;
   qwen_state?: 'disabled' | 'unconfigured' | 'connecting' | 'ready' | 'error' | 'standby' | 'sleeping';
   qwen_reason?: string;
   qwen_https?: boolean;

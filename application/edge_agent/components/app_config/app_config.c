@@ -69,6 +69,7 @@ static const app_config_field_t s_fields[] = {
     APP_CONFIG_FIELD(ap_ssid, "ap_ssid", ""),
     APP_CONFIG_FIELD(ap_password, "ap_password", ""),
     APP_CONFIG_FIELD(ap_behavior, "ap_behavior", "keep"),
+#if !CONFIG_QWEN_REALTIME_ONLY
     APP_CONFIG_FIELD(llm_api_key, "llm_api_key", APP_DEFAULT_LLM_API_KEY),
     APP_CONFIG_FIELD(llm_backend_type, "llm_backend", APP_DEFAULT_LLM_BACKEND_TYPE),
     APP_CONFIG_FIELD(llm_endpoint_provider, "llm_endpoint", APP_DEFAULT_LLM_ENDPOINT_PROVIDER),
@@ -102,6 +103,7 @@ static const app_config_field_t s_fields[] = {
     APP_CONFIG_FIELD(llm_visible_cap_groups, "vis_cap_groups", APP_DEFAULT_LLM_VISIBLE_CAP_GROUPS),
     APP_CONFIG_FIELD(enabled_lua_modules, "en_lua_mods", APP_DEFAULT_ENABLED_LUA_MODULES),
     APP_CONFIG_FIELD(time_timezone, "time_timezone", APP_DEFAULT_TIME_TIMEZONE),
+#endif
 };
 
 static inline char *app_config_field_ptr(app_config_t *config, const app_config_field_t *field)
@@ -121,6 +123,7 @@ static bool app_config_ap_behavior_is_valid(const char *ap_behavior)
            strcmp(ap_behavior, "close_on_sta") == 0;
 }
 
+#if !CONFIG_QWEN_REALTIME_ONLY
 static esp_err_t app_config_upgrade_endpoint_settings(void)
 {
     bool migrated = false;
@@ -147,6 +150,48 @@ static esp_err_t app_config_upgrade_endpoint_settings(void)
     return settings_store_commit();
 }
 
+#endif
+
+#if CONFIG_QWEN_REALTIME_ONLY
+// Leave incompatible agent data intact. A recovery portal may reuse the old
+// AP identity only if its password is known and valid. Otherwise the caller
+// exposes an isolated diagnostics-only AP without starting the voice service.
+static esp_err_t init_realtime_wifi_store(void)
+{
+    char password[64];
+    char ssid[33];
+    ESP_RETURN_ON_ERROR(settings_store_get_string("ap_password", password, sizeof(password), ""),
+                        TAG, "Cannot read AP protection");
+    if (strlen(password) < 8) return ESP_ERR_INVALID_STATE;
+    ESP_RETURN_ON_ERROR(settings_store_get_string("ap_ssid", ssid, sizeof(ssid), ""),
+                        TAG, "Cannot read AP name");
+
+    ESP_RETURN_ON_ERROR(settings_store_init(&(settings_store_config_t) {
+        .namespace_name = "rt_wifi",
+    }), TAG, "Cannot open realtime settings");
+    char version[8];
+    ESP_RETURN_ON_ERROR(settings_store_get_string(APP_CONFIG_SCHEMA_KEY, version, sizeof(version), ""),
+                        TAG, "Cannot read realtime settings version");
+    if (version[0]) {
+        if (strcmp(version, APP_CONFIG_SCHEMA_VERSION)) return ESP_ERR_INVALID_VERSION;
+        char saved[64];
+        ESP_RETURN_ON_ERROR(settings_store_get_string("ap_password", saved, sizeof(saved), ""),
+                            TAG, "Cannot verify AP protection");
+        return strcmp(saved, password) == 0 ? ESP_OK : ESP_ERR_INVALID_STATE;
+    }
+
+    // Set the marker last. Interrupted initialization can be safely repeated.
+    ESP_RETURN_ON_ERROR(settings_store_set_string("ap_password", password), TAG, "Cannot protect AP");
+    ESP_RETURN_ON_ERROR(settings_store_set_string("ap_ssid", ssid), TAG, "Cannot save AP name");
+    ESP_RETURN_ON_ERROR(settings_store_set_string("wifi_ssid", ""), TAG, "Cannot initialize STA");
+    ESP_RETURN_ON_ERROR(settings_store_set_string("wifi_password", ""), TAG, "Cannot initialize STA");
+    ESP_RETURN_ON_ERROR(settings_store_set_string("ap_behavior", "keep"), TAG, "Cannot initialize AP");
+    ESP_RETURN_ON_ERROR(settings_store_set_string(APP_CONFIG_SCHEMA_KEY, APP_CONFIG_SCHEMA_VERSION),
+                        TAG, "Cannot save realtime settings version");
+    return settings_store_commit();
+}
+#endif
+
 esp_err_t app_config_init(void)
 {
     char stored_version[8];
@@ -156,6 +201,23 @@ esp_err_t app_config_init(void)
     }), TAG, "Failed to initialize app settings");
 
     esp_err_t err = settings_store_get_string(APP_CONFIG_SCHEMA_KEY, stored_version, sizeof(stored_version), "");
+#if CONFIG_QWEN_REALTIME_ONLY
+    // The shared namespace can contain a full agent configuration. Never
+    // erase it or migrate unrelated endpoints from the provisioning build.
+    if (err == ESP_ERR_NVS_TYPE_MISMATCH || err == ESP_ERR_NVS_INVALID_LENGTH ||
+            (err == ESP_OK && stored_version[0] && strcmp(stored_version, APP_CONFIG_SCHEMA_VERSION))) {
+        return init_realtime_wifi_store();
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (!stored_version[0]) {
+        ESP_RETURN_ON_ERROR(settings_store_set_string(APP_CONFIG_SCHEMA_KEY, APP_CONFIG_SCHEMA_VERSION),
+                            TAG, "Failed to save config schema version");
+        return settings_store_commit();
+    }
+    return ESP_OK;
+#else
     if (err != ESP_OK && err != ESP_ERR_NVS_TYPE_MISMATCH && err != ESP_ERR_NVS_INVALID_LENGTH) {
         ESP_LOGE(TAG, "Failed to read config schema version: %s", esp_err_to_name(err));
         return err;
@@ -178,6 +240,7 @@ esp_err_t app_config_init(void)
     ESP_RETURN_ON_ERROR(settings_store_set_string(APP_CONFIG_SCHEMA_KEY, APP_CONFIG_SCHEMA_VERSION),
                         TAG, "Failed to save config schema version");
     return app_config_upgrade_endpoint_settings();
+#endif
 }
 
 void app_config_load_defaults(app_config_t *config)
@@ -213,6 +276,7 @@ esp_err_t app_config_load(app_config_t *config)
         }
     }
 
+#if !CONFIG_QWEN_REALTIME_ONLY
     // Preserve the legacy provider when upgrading settings without a selection.
     bool has_provider = false;
     esp_err_t provider_err = settings_store_has_key("search_provider", &has_provider);
@@ -245,6 +309,7 @@ esp_err_t app_config_load(app_config_t *config)
         }
     }
 
+#endif
     return ESP_OK;
 }
 
@@ -315,6 +380,7 @@ esp_err_t app_config_validate_wifi(const app_config_t *config, const char **mess
     return ESP_OK;
 }
 
+#if !CONFIG_QWEN_REALTIME_ONLY
 void app_config_to_claw(const app_config_t *config, app_claw_config_t *out)
 {
     if (!config || !out) {
@@ -367,3 +433,4 @@ const char *app_config_get_timezone(const app_config_t *config)
 {
     return config ? config->time_timezone : NULL;
 }
+#endif

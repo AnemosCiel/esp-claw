@@ -1,3 +1,10 @@
+# A hidden false bool is absent from sdkconfig.cm. Use a profile string
+# so Component Manager can resolve rules for both configurations.
+config EDGE_AGENT_PROFILE
+    string
+    default "realtime" if QWEN_REALTIME_ONLY
+    default "full"
+
 menu "App Config"
 
 menu "Default Wi-Fi Settings"

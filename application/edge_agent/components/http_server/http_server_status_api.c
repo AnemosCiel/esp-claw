@@ -8,6 +8,21 @@
 #include "qwen_realtime.h"
 #endif
 
+#if CONFIG_QWEN_REALTIME_ONLY
+#include "esp_heap_caps.h"
+
+static bool add_heap(cJSON *memory, const char *name, uint32_t caps)
+{
+    multi_heap_info_t stats = {0};
+    heap_caps_get_info(&stats, caps);
+    cJSON *heap = cJSON_AddObjectToObject(memory, name);
+    return heap && cJSON_AddNumberToObject(heap, "total", heap_caps_get_total_size(caps)) &&
+           cJSON_AddNumberToObject(heap, "free", stats.total_free_bytes) &&
+           cJSON_AddNumberToObject(heap, "min_free", stats.minimum_free_bytes) &&
+           cJSON_AddNumberToObject(heap, "largest", stats.largest_free_block);
+}
+#endif
+
 static esp_err_t status_handler(httpd_req_t *req)
 {
     http_server_ctx_t *ctx = http_server_ctx();
@@ -26,12 +41,30 @@ static esp_err_t status_handler(httpd_req_t *req)
     http_server_json_add_string(root, "boot_id", ctx->boot_id);
     cJSON_AddBoolToObject(root, "wifi_connected", status.wifi_connected);
     http_server_json_add_string(root, "ip", status.ip);
+#if CONFIG_QWEN_REALTIME_ONLY
+    if (!ctx->storage_readonly && httpd_get_global_transport_ctx(req->handle)) {
+        cJSON *memory = cJSON_AddObjectToObject(root, "memory");
+        if (!memory || !add_heap(memory, "internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) ||
+            !add_heap(memory, "psram", MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) {
+            cJSON_Delete(root);
+            return httpd_resp_send_500(req);
+        }
+    }
+#else
     http_server_json_add_string(root, "storage_base_path", ctx->storage_base_path);
+#endif
     cJSON_AddBoolToObject(root, "ap_active", status.ap_active);
     http_server_json_add_string(root, "ap_ssid", status.ap_ssid);
     http_server_json_add_string(root, "ap_ip", status.ap_ip);
     http_server_json_add_string(root, "wifi_mode", status.wifi_mode);
 #if CONFIG_QWEN_REALTIME
+#if CONFIG_QWEN_REALTIME_ONLY
+    if (ctx->storage_readonly) {
+        cJSON_AddBoolToObject(root, "qwen_https", false);
+        http_server_json_add_string(root, "readonly_reason", "storage");
+        return http_server_send_json_response(req, root);
+    }
+#endif
     cJSON_AddBoolToObject(root, "qwen_https", http_server_qwen_tls_ready());
     char state[24], reason[128];
     qr_status_get(state, sizeof(state), reason, sizeof(reason));
@@ -67,6 +100,12 @@ esp_err_t http_server_register_status_routes(httpd_handle_t server)
     };
 
     for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); i++) {
+#if CONFIG_QWEN_REALTIME_ONLY
+        if (handlers[i].method != HTTP_GET &&
+            (http_server_ctx()->storage_readonly || !httpd_get_global_transport_ctx(server))) {
+            continue;
+        }
+#endif
         esp_err_t err = httpd_register_uri_handler(server, &handlers[i]);
         if (err != ESP_OK) {
             return err;

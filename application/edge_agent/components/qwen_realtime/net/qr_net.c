@@ -21,6 +21,9 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/platform_util.h"
+#include "qr_rx_pool.h"
+#include "qr_worker.h"
 
 #include "qr_protocol.h"
 #include "qr_diag.h"
@@ -38,7 +41,6 @@ static const char *TAG = "qwen_ws";
 static atomic_flag started = ATOMIC_FLAG_INIT;
 enum {
     IO_BYTES = 4096,
-    RX_SLOTS = 12,
     HANDSHAKE_TIMEOUT_MS = 20000,
     SEND_TIMEOUT_MS = 1500,
     POLL_MS = 50,
@@ -77,8 +79,6 @@ typedef struct {
 } packet_t;
 
 typedef struct {
-    char slots[RX_SLOTS][QR_MESSAGE_MAX + 1];
-    int16_t decoded[QR_MESSAGE_MAX * 3 / 4 / sizeof(int16_t)];
     int16_t mic[2 * QR_AUDIO_FRAME_SAMPLES];
     char append[3072];
     char update[QR_UPDATE_CAP];
@@ -91,6 +91,7 @@ typedef struct {
     const qr_config_t *cfg;
     qr_audio_handle_t audio;
     buffers_t *buf;
+    qr_rx_pool_t *rx_pool;
     QueueHandle_t free_slots;
     QueueHandle_t packets;
     SemaphoreHandle_t tx_idle;
@@ -109,7 +110,7 @@ typedef struct {
 
     // RX only.
     qr_dialog_t dialog;
-    bool voice_error;
+    bool keep_error;
     uint32_t cancel_id;
     int64_t update_us;
     int64_t ready_us;
@@ -339,7 +340,7 @@ static void interrupt_turn(net_t *n, bool cancel)
 static void audio_delta(net_t *n, const char *delta, int64_t arrival_us)
 {
     size_t bytes = 0;
-    if (mbedtls_base64_decode((unsigned char *)n->buf->decoded, sizeof(n->buf->decoded), &bytes,
+    if (mbedtls_base64_decode((unsigned char *)n->rx_pool->decoded, sizeof(n->rx_pool->decoded), &bytes,
                               (const unsigned char *)delta, strlen(delta)) != 0 ||
         bytes == 0 || bytes % sizeof(int16_t)) {
         fail(n, NET_FRAME);
@@ -353,7 +354,7 @@ static void audio_delta(net_t *n, const char *delta, int64_t arrival_us)
     }
     ++n->delta_count;
     n->last_delta_us = arrival_us;
-    if (!qr_audio_write(n->audio, n->buf->decoded, bytes / sizeof(int16_t))) {
+    if (!qr_audio_write(n->audio, n->rx_pool->decoded, bytes / sizeof(int16_t))) {
         ++n->overflows;
         interrupt_turn(n, true);
         n->turn_end = "buffer_full";
@@ -487,8 +488,8 @@ static void run_session(net_t *n)
     qr_tls_reset_observations(); // also covers failures before the TLS bind
     xQueueReset(n->packets);
     xQueueReset(n->free_slots);
-    for (int i = 0; i < RX_SLOTS; ++i) {
-        char *slot = n->buf->slots[i];
+    for (int i = 0; i < QR_RX_SLOTS; ++i) {
+        char *slot = n->rx_pool->slots[i];
         xQueueSend(n->free_slots, &slot, 0);
     }
     qr_status_set("connecting", "Opening a verified WSS session");
@@ -536,7 +537,7 @@ static void run_session(net_t *n)
     qr_diag_issue(qr_session_issue(fault, n->ready_us != 0, n->ended_by_tool));
     if (n->buf->session.voiceprint && (n->buf->session.phase == QR_WAIT_UPDATED ||
                                         n->buf->session.phase == QR_BLOCKED)) {
-        n->voice_error = true;
+        n->keep_error = true;
         n->dialog.awake = false;
         qr_status_set("error", reasons[fault == NET_SLEEP ? NET_HANDSHAKE : fault]);
     }
@@ -582,13 +583,25 @@ static void run_session(net_t *n)
     }
 }
 
+static void *allocate_rx(size_t bytes)
+{
+    return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+static void dispose_rx(void *pool)
+{
+    // The pool may contain transcripts or decoded speech.
+    mbedtls_platform_zeroize(pool, sizeof(qr_rx_pool_t));
+    heap_caps_free(pool);
+}
+
 static void rx_worker(void *arg)
 {
     net_t *n = arg;
     for (;;) {
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
-        if (!n->voice_error) {
+        if (!n->keep_error) {
             qr_status_set("sleeping", "Say 达妮娅 to start");
         }
         while (!qr_audio_take_wake(n->audio)) {
@@ -596,7 +609,7 @@ static void rx_worker(void *arg)
         }
         qr_diag_wake();
         n->ended_by_tool = false;
-        n->voice_error = false;
+        n->keep_error = false;
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
         qr_retry_t retry = {0};
         int64_t retry_at = 0;
@@ -612,6 +625,15 @@ static void rx_worker(void *arg)
                 retry_at = esp_timer_get_time() + 1000000;
                 continue;
             }
+            if (!qr_rx_pool_acquire(&n->rx_pool, allocate_rx)) {
+                n->keep_error = true;
+                n->dialog.awake = false;
+                qr_diag_issue(QR_ISSUE_LOCAL);
+                qr_status_set("error", "Insufficient contiguous PSRAM for audio reception. Wake again to retry");
+                ESP_LOGE(TAG, "RX pool needs %zuB PSRAM, largest block=%zuB", sizeof(qr_rx_pool_t),
+                         heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                break;
+            }
             run_session(n);
             if (!qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
                 break;
@@ -622,6 +644,13 @@ static void rx_worker(void *arg)
             ESP_LOGW(TAG, "%s. Retry in %u s if awake", reasons[fault], delay_sec);
             retry_at = esp_timer_get_time() + delay_sec * 1000000LL;
         }
+        // run_session has already joined TX and destroyed the WS client.
+        // No callback can enqueue a slot or finish a fragment past this point.
+        n->incoming = NULL;
+        n->fragment = (qr_fragment_t){0};
+        xQueueReset(n->packets);
+        xQueueReset(n->free_slots);
+        qr_rx_pool_release(&n->rx_pool, dispose_rx);
         qr_diag_end(n->ended_by_tool);
     }
 }
@@ -644,19 +673,20 @@ esp_err_t qr_net_start(const qr_config_t *cfg, qr_audio_handle_t audio)
     atomic_init(&n->fault, NET_OK);
     atomic_init(&n->max_send_ms, 0);
     n->buf = heap_caps_calloc(1, sizeof(*n->buf), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    n->packets = xQueueCreate(RX_SLOTS, sizeof(packet_t));
-    n->free_slots = xQueueCreate(RX_SLOTS, sizeof(char *));
+    n->packets = xQueueCreate(QR_RX_SLOTS, sizeof(packet_t));
+    n->free_slots = xQueueCreate(QR_RX_SLOTS, sizeof(char *));
     n->tx_idle = xSemaphoreCreateBinary();
     qr_link.io = xSemaphoreCreateMutex();
     if (qr_link.io && n->buf && n->packets && n->free_slots && n->tx_idle &&
         qr_session_update(n->buf->update, sizeof(n->buf->update), cfg->model, cfg->voice, cfg->vad_mode,
                           cfg->voiceprint_url) &&
-        xTaskCreate(uplink, "qwen_tx", TX_STACK, n, TX_PRIORITY, &n->tx) == pdPASS) {
+        qr_worker_start(uplink, "qwen_tx", TX_STACK, n, TX_PRIORITY, &n->tx)) {
+        // RX also configures Wi-Fi and TLS. Keep that control path on internal RAM.
         if (xTaskCreate(rx_worker, "qwen_rx", RX_STACK, n, RX_PRIORITY, NULL) == pdPASS) {
             return ESP_OK;
         }
         // TX cannot access n until notified by the RX worker, which did not start.
-        vTaskDelete(n->tx);
+        qr_worker_delete(n->tx);
     }
     if (qr_link.io) {
         vSemaphoreDelete(qr_link.io);

@@ -1,10 +1,16 @@
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import solidPlugin from 'vite-plugin-solid';
 import tailwindcss from '@tailwindcss/vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 import { compression } from 'vite-plugin-compression2';
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  resolve: {
+    alias: mode === 'realtime'
+      ? [{ find: /^\.\/App$/, replacement: fileURLToPath(new URL('./src/RealtimeApp.tsx', import.meta.url)) }]
+      : [],
+  },
   plugins: [
     solidPlugin(),
     tailwindcss(),
@@ -20,7 +26,7 @@ export default defineConfig({
   },
   build: {
     target: 'es2020',
-    outDir: 'dist',
+    outDir: mode === 'realtime' ? 'dist-realtime' : 'dist',
     emptyOutDir: true,
     cssCodeSplit: false,
     assetsInlineLimit: 100_000_000,
@@ -31,4 +37,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));
