@@ -29,3 +29,7 @@
 - 24 kHz 新首播候选的 C 回放显示卡顿率下降，但部分回放等待增加，持续 50 KiB/s 断流仍全部卡顿。详见[资源记录](../02_specs/S31_resource_budget.md)，实板效果待验证。
 
 - 唤醒原因诊断及语音链路候选尚未现场验证。已恢复后的历史错误不等于当前仍失败；浏览器手动刷新诊断，原有 `/api/status` 轮询仍在。
+
+## 2026-12-16：旧构建缓存恢复
+
+本轮 bmgr 曾移除旧 `build/config/sdkconfig.json` 构建缓存。已根据原生成文件重建并交叉核对 2707 项，缺少原文件哈希，不能证明字节完全一致。CI 已保护 sdkconfig、CMakeCache.txt 和此缓存，未写板。证据 `.ci/recover-cache-154740/evidence.txt`。
