@@ -29,11 +29,17 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 
 未联网时页面先向 HTTPS `POST /api/qwen-wifi` 提交 `wifi_ssid`（1–31 字节）和 `wifi_password`（空或 8–63 字节），再提交 `/api/qwen-realtime` 并请求 `/api/restart`。这些请求不是事务，中途失败可能部分保存；按提示检查当前配置再重试。HTTP 不接受 Qwen 配置，HTTPS 不可用时停止。未增加管理口令且 NVS 默认未加密；仅可信隔离网络使用。唤醒进入会话后麦克风音频上传，日志可能含敏感信息。
 
-## 交付及回家自行烧板
+## 已配置设备升级
+
+已配置 `9d187e4a` 的设备请勿直接运行全包 `@flash_args`，以免覆盖数据。升级前复验最终包、实际启动槽和分区布局，获授权并完整备份校验后，可优先仅更新应用。覆盖正在使用的槽存在断电风险。重新保存 V2 配置后的回退限制见下文。
+
+`.ci/qa-upgrade/compare.log` 记录 `9d187e4a` 与 `e44aeeb6` 前序候选的出厂 FAT 132+7 个文件路径、长度和内容哈希一致，bootloader、分区表和 ota_data_initial 相同。最终包与实际设备需分别核验。
+
+## 首次安装或迁移
 
 - 先获取最终 QA 通过的完整包与 SHA-256；本地脚本的包位于 `.ci/packages/` 对应目录或 zip，报告为 `.ci/last-report.json`。包名、摘要及最终结果以交付报告为准；本指南不预设已通过。
-- 首次切换及写入 `ota_0` 前由获授权人员备份并验证完整 16 MiB flash，确认板型、串口和完整 `flash_args`；全包可能覆盖旧项目数据，旧 NVS 不保证兼容。此前 EdgeCraft 参考分区表在 `0x8000`、`factory` 在 `0x10000`，与新固件分区表 `0x9000`、`ota_0` `0x20000` 不兼容。首次切换使用核验后的完整包，禁止沿用旧偏移只写单个应用；无授权不得烧录或擦除。
-- 从核验后的完整包解压目录，在 ESP-IDF Shell 人工执行：
+- 首次切换及写入 `ota_0` 前由获授权人员备份并验证完整 16 MiB flash，确认板型、串口和完整 `flash_args`；全包可能覆盖旧项目数据，旧 NVS 不保证兼容。此前 EdgeCraft 参考分区表在 `0x8000`、`factory` 在 `0x10000`，与新固件分区表 `0x9000`、`ota_0` `0x20000` 不兼容。首次安装或迁移使用核验后的完整包，禁止沿用旧偏移只写单个应用；无授权不得烧录或擦除。
+- 仅首次安装或迁移时，从核验后的完整包解压目录，在 ESP-IDF Shell 人工执行：
 
   ```powershell
   python -m esptool --chip esp32s31 --port COMx --no-stub write-flash "@flash_args"
@@ -69,3 +75,7 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 - `up_dropped` 和 `up_read_gap` 分别表示上行丢帧和最长取帧间隔。
 - `max audio delta gap`、`max_send`、`max_queue`、`max_handler` 分别用于检查下行音频事件间隔、发送、排队及处理耗时。
 - `underflow` / `overflow` 记录播放欠载或溢出，`session closed` 中的 `vad_interrupts` 可帮助区分插话打断与缓冲不足。
+
+“最近一次对话”通过既有 HTTPS `GET /api/qwen-realtime` 的可选 `diagnostics` 获取，手动刷新，仅数值，不写 NVS、不含内容。字段为 `output_hz`、`connections`、`vad_interrupts`、`max_gap_ms`、`dropped_frames`、`stalls`、`stall_ms`、`worst_stall_ms`、`overflows`。各轮结算，物理唤醒清零、重连累积、休眠保留；首次成功就绪前 `output_hz=0`。`stall_ms` 和 `worst_stall_ms` 按开始播放后缺块等待的 16 ms 帧计，不含首播、正常结束和打断本身，不可直接视为扬声器物理静音时长。实现依据 `qr_diag.h` 的 `qr_diag_t` 和 `qwen_realtime.c` 的 `qr_diag_wake`、`qr_diag_connected`、`qr_diag_turn`、`qr_diag_audio`。
+
+脱敏前端检查见 `.ci/qa-browser-diag/run.log`。页面仍轮询 `/api/status`，诊断通过手动刷新获取；最终干净 full 和现场验证待完成。

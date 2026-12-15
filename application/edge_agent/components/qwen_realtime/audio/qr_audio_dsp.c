@@ -181,9 +181,24 @@ bool qr_frame_push(qr_pcm_ring_t *ring, const int16_t *frame, size_t n, uint32_t
     }
     if (ring->count == ring->capacity) {
         discard(ring, n);
-        ++*dropped;
+        if (*dropped < UINT32_MAX) {
+            ++*dropped;
+        }
     }
     return qr_pcm_write(ring, frame, n);
+}
+
+qr_jitter_stats_t qr_jitter_take_stats(qr_jitter_t *jitter)
+{
+    qr_jitter_stats_t stats = {
+        .underflows = jitter->underflows,
+        .stall_ms = jitter->stall_ms,
+        .worst_stall_ms = jitter->worst_stall_ms,
+    };
+    jitter->underflows = 0;
+    jitter->stall_ms = 0;
+    jitter->worst_stall_ms = 0;
+    return stats;
 }
 
 bool qr_jitter_configure(qr_jitter_t *jitter, unsigned output_hz)
@@ -192,8 +207,8 @@ bool qr_jitter_configure(qr_jitter_t *jitter, unsigned output_hz)
         return false;
     }
     qr_jitter_reset(jitter);
-    jitter->underflows = 0;
-    jitter->block = output_hz * 16 / 1000;
+    qr_jitter_take_stats(jitter);
+    jitter->block = output_hz * QR_BLOCK_MS / 1000;
     jitter->prebuffer = jitter->block * (QR_PREBUFFER_SAMPLES / QR_CLOUD_BLOCK);
     jitter->rebuffer = jitter->block * (QR_REBUFFER_SAMPLES / QR_CLOUD_BLOCK);
     return true;
@@ -228,9 +243,29 @@ void qr_jitter_reset(qr_jitter_t *jitter)
     jitter->finished = false;
 }
 
+// Count the first missed DMA tick and every subsequent recovery tick, including
+// waits beyond the point where the recovery gate returns to its normal target.
+static void wait_for_audio(qr_jitter_t *jitter)
+{
+    if (jitter->wait_blocks < UINT32_MAX / QR_BLOCK_MS) {
+        ++jitter->wait_blocks;
+    }
+    if (jitter->stall_ms <= UINT32_MAX - QR_BLOCK_MS) {
+        jitter->stall_ms += QR_BLOCK_MS;
+    }
+    uint32_t elapsed = jitter->wait_blocks * QR_BLOCK_MS;
+    if (elapsed > jitter->worst_stall_ms) {
+        jitter->worst_stall_ms = elapsed;
+    }
+}
+
 size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end)
 {
-    enum { BURST_WINDOW = 512 / 16, BURST_TARGET = 1600 / 16, RECOVERY_LIMIT = 2240 / 16 };
+    enum {
+        BURST_WINDOW = 512 / QR_BLOCK_MS,
+        BURST_TARGET = 1600 / QR_BLOCK_MS,
+        RECOVERY_LIMIT = 2240 / QR_BLOCK_MS,
+    };
     *end = false;
     if (jitter->draining) {
         size_t got = qr_pcm_read(&jitter->ring, pcm, n < jitter->drain ? n : jitter->drain);
@@ -251,16 +286,18 @@ size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end)
         }
     }
     if (!jitter->playing && !jitter->finished && jitter->ring.count < target) {
-        if (jitter->stalls && jitter->wait_blocks < RECOVERY_LIMIT) {
-            ++jitter->wait_blocks;
+        if (jitter->stalls) {
+            wait_for_audio(jitter);
         }
         return 0;
     }
     if (!jitter->finished && jitter->ring.count < n) {
         // Retain a partial block and resume only after another prebuffer.
         if (jitter->playing) {
-            ++jitter->underflows;
-            jitter->wait_blocks = 1;
+            if (jitter->underflows < UINT32_MAX) {
+                ++jitter->underflows;
+            }
+            wait_for_audio(jitter);
             if (jitter->stalls < 2) {
                 ++jitter->stalls;
             }

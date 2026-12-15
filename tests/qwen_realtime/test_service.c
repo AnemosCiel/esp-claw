@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "qr_net.h"
+#include "qr_diag.h"
 #include "qwen_realtime.h"
 
 #ifdef NDEBUG
@@ -129,6 +130,56 @@ static void expect_status(const char *expected, const char *detail)
     CHECK(!*persisted.voiceprint_url || !strstr(reason, persisted.voiceprint_url));
 }
 
+static void test_diagnostics(void)
+{
+    qr_diag_t snap;
+    const qr_diag_t empty = {0};
+    CHECK(sizeof(snap) == 9 * sizeof(uint32_t));
+    qr_diag_get(NULL);
+    qr_diag_get(&snap);
+    CHECK(!held && !memcmp(&snap, &empty, sizeof(snap)));
+    qr_diag_wake();
+    qr_diag_connected(0);
+    qr_diag_connected(44100);
+    qr_diag_turn(999, true);
+    qr_diag_audio(1, 1, 1, 1, 1);
+    qr_diag_get(&snap);
+    CHECK(!held && !memcmp(&snap, &empty, sizeof(snap)));
+
+    qr_diag_connected(16000);
+    qr_diag_audio(5, 2, 96, 64, 1);
+    qr_diag_turn(710, true);
+    qr_diag_get(&snap);
+    CHECK(snap.output_hz == 16000 && snap.connections == 1 && snap.vad_interrupts == 1);
+    CHECK(snap.max_gap_ms == 710 && snap.stalls == 2 && snap.stall_ms == 96);
+    CHECK(snap.dropped_frames == 5 && snap.worst_stall_ms == 64 && snap.overflows == 1);
+    qr_diag_turn(0, false); // disconnect after a completed turn
+    qr_status_set("error", "Disconnected");
+    qr_diag_t retained;
+    qr_diag_get(&retained);
+    CHECK(!memcmp(&snap, &retained, sizeof(snap)));
+    qr_diag_connected(24000);
+    qr_diag_turn(130, true);
+    qr_diag_audio(7, 1, 32, 32, 0);
+    qr_status_set("sleeping", "Waiting");
+    qr_diag_get(&snap);
+    CHECK(snap.output_hz == 24000 && snap.connections == 2 && snap.vad_interrupts == 2);
+    CHECK(snap.max_gap_ms == 710 && snap.stalls == 3 && snap.stall_ms == 128);
+    CHECK(snap.dropped_frames == 12 && snap.worst_stall_ms == 64 && snap.overflows == 1);
+
+    qr_diag_wake();
+    qr_diag_get(&snap);
+    CHECK(!held && !memcmp(&snap, &empty, sizeof(snap)));
+    qr_diag_connected(16000);
+    qr_diag_audio(UINT32_MAX - 1, UINT32_MAX, UINT32_MAX - 1, 500, UINT32_MAX);
+    qr_diag_audio(2, 2, 2, 1, 2);
+    qr_diag_turn(UINT32_MAX, false);
+    qr_diag_get(&snap);
+    CHECK(snap.dropped_frames == UINT32_MAX && snap.stalls == UINT32_MAX && snap.stall_ms == UINT32_MAX);
+    CHECK(snap.overflows == UINT32_MAX && snap.worst_stall_ms == 500 && snap.max_gap_ms == UINT32_MAX);
+    CHECK(snap.connections == 1 && !snap.vad_interrupts && !held);
+}
+
 int main(void)
 {
     qr_config_defaults(&persisted);
@@ -216,6 +267,7 @@ int main(void)
     CHECK(loads == 9 && starts == 5 && connections == 3 && stops == 2);
     CHECK(borrowed && borrowed != &persisted && borrowed->enabled);
     expect_status("ready", "Listening");
+    test_diagnostics();
     printf("service: %u/%u checks PASS\n", checks, checks);
     return 0;
 }

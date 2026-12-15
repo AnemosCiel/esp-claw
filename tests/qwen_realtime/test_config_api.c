@@ -10,6 +10,7 @@
 #include "../../application/edge_agent/components/http_server/http_server_priv.h"
 #include "nvs.h"
 #include "qr_config.h"
+#include "qr_diag.h"
 
 #ifdef NDEBUG
 #error "This test requires active assertions"
@@ -25,6 +26,14 @@ static unsigned commits, checks;
 static enum { NO_FAULT, SHORT_BLOB, LONG_BLOB, V1_BLOB, V1_SHORT, V1_EXTRA, READ_ERROR, WRITE_ERROR, COMMIT_ERROR } fault;
 static app_config_t app = {.llm_api_key = "dummy-for-test"};
 static unsigned wifi_saves;
+static unsigned diag_reads;
+static qr_diag_t snapshot;
+
+void qr_diag_get(qr_diag_t *out)
+{
+    ++diag_reads;
+    *out = snapshot;
+}
 
 static esp_err_t load_config(app_config_t *out)
 {
@@ -191,6 +200,7 @@ void nvs_close(nvs_handle_t handle)
 
 static void request(int method, const char *body, const char *type, int expected)
 {
+    unsigned reads = diag_reads;
     req = (httpd_req_t){.method = routes[method].method, .content_len = strlen(body), .body = body, .type = type};
     assert(routes[method].handler(&req) == ESP_OK);
     assert(!opened);
@@ -200,6 +210,9 @@ static void request(int method, const char *body, const char *type, int expected
     }
     assert(!strstr(req.reply, "dummy-for-test"));
     assert(!strstr(req.reply, "private-signature") && !strstr(req.reply, "bucket.example.org"));
+    bool reports = method == HTTP_GET && expected == 200;
+    assert(diag_reads == reads + reports);
+    assert((strstr(req.reply, "\"diagnostics\"") != NULL) == reports);
     ++checks;
 }
 
@@ -210,6 +223,32 @@ static void request(int method, const char *body, const char *type, int expected
 #define GET(wanted) request(HTTP_GET, "", NULL, wanted)
 #define WIFI(SSID, PWD) "{\"wifi_ssid\":\"" SSID "\",\"wifi_password\":\"" PWD "\"}"
 #define SAVE_WIFI(body, wanted) request(WIFI_POST, body, "application/json; charset=utf-8", wanted)
+
+static void test_diagnostics(void)
+{
+    const char *names[] = {"output_hz", "connections", "vad_interrupts", "max_gap_ms", "dropped_frames",
+                           "stalls", "stall_ms", "worst_stall_ms", "overflows"};
+    const uint32_t values[] = {24000, 2, 3, 658, UINT32_MAX, 5, 6500, 2416, 1};
+    unsigned before = commits;
+    for (int populated = 0; populated < 2; ++populated) {
+        if (populated) {
+            snapshot = (qr_diag_t){.output_hz = 24000, .connections = 2, .vad_interrupts = 3, .max_gap_ms = 658,
+                                   .dropped_frames = UINT32_MAX, .stalls = 5, .stall_ms = 6500,
+                                   .worst_stall_ms = 2416, .overflows = 1};
+        }
+        GET(200);
+        cJSON *root = cJSON_Parse(req.reply);
+        cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "diagnostics");
+        assert(cJSON_IsObject(obj) && cJSON_GetArraySize(obj) == 9);
+        for (size_t i = 0; i < 9; ++i) {
+            cJSON *value = cJSON_GetObjectItemCaseSensitive(obj, names[i]);
+            assert(cJSON_IsNumber(value) && value->valuedouble == (populated ? values[i] : 0));
+        }
+        cJSON_Delete(root);
+    }
+    POST("{" FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false,\"diagnostics\":{}}", 400);
+    assert(commits == before);
+}
 
 static void test_wifi(void)
 {
@@ -368,6 +407,7 @@ int main(void)
     assert(strstr(req.reply, "\"enabled\":false") && !strstr(req.reply, "****"));
     assert(strstr(req.reply, QR_DEFAULT_WS_URL) && strstr(req.reply, "\"voice\":\"Serena\"") &&
            strstr(req.reply, "\"vad_mode\":\"server_vad\""));
+    test_diagnostics();
     test_wifi();
     POST(FORM("dummy-for-test", "false"), 200);
     assert(strstr(req.reply, "sk-****"));

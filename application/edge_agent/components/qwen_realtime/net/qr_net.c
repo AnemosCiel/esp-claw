@@ -23,6 +23,7 @@
 #include "mbedtls/base64.h"
 
 #include "qr_protocol.h"
+#include "qr_diag.h"
 #include "qr_light.h"
 #include "qr_latency.h"
 #include "qr_retry.h"
@@ -119,6 +120,7 @@ typedef struct {
     unsigned barges;
     unsigned overflows;
     bool ended_by_tool;
+    bool vad_interrupted;
     const char *turn_end;
 } net_t;
 
@@ -306,6 +308,8 @@ static void uplink(void *arg)
 
 static void report_turn(net_t *n, const char *reason)
 {
+    qr_diag_turn(n->max_gap_ms, n->vad_interrupted);
+    n->vad_interrupted = false;
     ESP_LOGI(TAG, "turn=%s deltas=%" PRIu32 " max audio delta gap=%" PRIu32
              " ms max_send=%u ms max_queue=%u ms max_handler=%u ms",
              reason, n->delta_count, n->max_gap_ms, atomic_exchange(&n->max_send_ms, 0),
@@ -377,12 +381,17 @@ static void handle_packet(net_t *n, const packet_t *packet)
             break;
         }
         n->ready_us = esp_timer_get_time();
+        qr_diag_connected(session->output_hz);
         qr_audio_set_ready(n->audio, true, session->output_hz);
         xTaskNotifyGive(n->tx);
         qr_status_set("ready", "Session updated. Listening");
         ESP_LOGI(TAG, "Session ready, 16000 Hz input / %u Hz output", session->output_hz);
         break;
     case QR_BEGIN:
+        // A superseding response may arrive without a preceding done event.
+        if (n->max_gap_ms) {
+            qr_diag_turn(n->max_gap_ms, false);
+        }
         n->last_delta_us = 0;
         n->delta_count = 0;
         n->max_gap_ms = 0;
@@ -421,6 +430,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
         interrupt_turn(n, false);
         if (barge) {
             ++n->barges;
+            n->vad_interrupted = true;
             n->turn_end = "vad_interrupt";
         } else if (!session->speaking) {
             n->turn_end = "server_cancel";
@@ -467,6 +477,7 @@ static void run_session(net_t *n)
     n->incoming = NULL;
     n->ready_us = 0;
     n->ended_by_tool = false;
+    n->vad_interrupted = false;
     n->turn_end = NULL;
     n->barges = n->overflows = 0;
     n->max_queue_ms = n->max_handler_ms = 0;
@@ -575,6 +586,7 @@ static void rx_worker(void *arg)
         while (!qr_audio_take_wake(n->audio)) {
             vTaskDelay(pdMS_TO_TICKS(POLL_MS));
         }
+        qr_diag_wake();
         n->voice_error = false;
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
         qr_retry_t retry = {0};

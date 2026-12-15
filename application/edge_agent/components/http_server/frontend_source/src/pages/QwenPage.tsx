@@ -4,6 +4,7 @@ import {
   fetchQwenSettings,
   saveQwenSettings,
   saveQwenWifi,
+  type QwenDiagnostics,
   type QwenResponse,
   type QwenSettings,
 } from '../api/client';
@@ -19,6 +20,7 @@ import { Switch } from '../components/ui/Switch';
 import { t } from '../i18n';
 import { appStatus, configGeneration, reloadStatus } from '../state/config';
 import { useDirtyTracker } from '../state/dirty';
+import { QwenConversation, validDiagnostics } from './QwenConversation';
 import { QwenRecording } from './QwenRecording';
 
 const stateLabels = {
@@ -104,6 +106,7 @@ export const QwenPage: Component<QwenProps> = (props) => {
 const QwenForm: Component<QwenProps> = (props) => {
   const generation = configGeneration();
   const [saved, setSaved] = createSignal<QwenResponse>();
+  const [initialDiagnostics, setInitialDiagnostics] = createSignal<QwenDiagnostics>();
   const [form, setForm] = createStore<QwenSettings>({
     enabled: false,
     api_key: '',
@@ -223,7 +226,10 @@ const QwenForm: Component<QwenProps> = (props) => {
     setError('');
     try {
       const settings = await fetchQwenSettings();
-      if (generation === configGeneration()) apply(settings);
+      if (generation === configGeneration()) {
+        if (validDiagnostics(settings.diagnostics)) setInitialDiagnostics(settings.diagnostics);
+        apply(settings);
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -513,6 +519,9 @@ const QwenForm: Component<QwenProps> = (props) => {
             />
           </details>
         </fieldset>
+        <Show when={initialDiagnostics()}>
+          {(initial) => <QwenConversation initial={initial()} saving={busy()} />}
+        </Show>
       </Show>
       <RestartConfirmModal
         open={confirmOpen()}

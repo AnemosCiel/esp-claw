@@ -137,7 +137,23 @@ export type QwenSettings = {
   vad_mode: 'semantic_vad' | 'server_vad' | 'smart_turn_v2';
 };
 
-export type QwenResponse = QwenSettings & { recovery_required: boolean; has_voiceprint?: boolean };
+export type QwenDiagnostics = {
+  output_hz: number;
+  connections: number;
+  vad_interrupts: number;
+  max_gap_ms: number;
+  dropped_frames: number;
+  stalls: number;
+  stall_ms: number;
+  worst_stall_ms: number;
+  overflows: number;
+};
+
+export type QwenResponse = QwenSettings & {
+  recovery_required: boolean;
+  has_voiceprint?: boolean;
+  diagnostics?: QwenDiagnostics;
+};
 
 export type StatusInfo = {
   qwen_state?: 'disabled' | 'unconfigured' | 'connecting' | 'ready' | 'error' | 'standby' | 'sleeping';

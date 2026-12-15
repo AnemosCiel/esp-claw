@@ -281,6 +281,11 @@ static void check_uplink(void)
     }
     CHECK(!qr_pcm_read(&q, pcm, COUNT(pcm)));
     CHECK(qr_frame_push(&q, pcm, COUNT(pcm), &drops));
+    drops = UINT32_MAX;
+    for (size_t i = 0; i < COUNT(storage) / COUNT(pcm); ++i) {
+        CHECK(qr_frame_push(&q, pcm, COUNT(pcm), &drops));
+    }
+    CHECK(drops == UINT32_MAX);
     qr_pcm_clear(&q);
     CHECK(!qr_pcm_read(&q, pcm, COUNT(pcm)));
 }
@@ -472,6 +477,7 @@ static unsigned replay_down(enum trace trace, unsigned seconds, size_t rebuffer,
         played += got;
     }
     CHECK(end && sent == played && packet == 240 && !j.ring.count);
+    CHECK(j.stall_ms == silent && j.worst_stall_ms == longest);
     if (trace == RECOVER) {
         CHECK(first == 1424 && !silent);
     } else if (trace == SLOW) {
@@ -542,7 +548,8 @@ static void check_turn_boundaries(void)
     CHECK(qr_jitter_push(&j, in, 9));
     // A tool finishes the first stream and adds a follow-up before playback runs.
     j.finished = true;
-    j.underflows = 0;
+    qr_jitter_stats_t stats = qr_jitter_take_stats(&j);
+    CHECK(stats.underflows == 3 && stats.stall_ms == 64 && stats.worst_stall_ms == 32);
     CHECK(!qr_jitter_push(&j, in, 16) && j.finished);
     CHECK(qr_jitter_push(&j, in + 1, 2));
     CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end && out[0] == 1);
@@ -572,6 +579,59 @@ static void check_turn_boundaries(void)
     CHECK(qr_jitter_pull(&j, out, 4, &end) == 1 && end && out[0] == 1);
     CHECK(qr_jitter_pull(&j, out, 4, &end) == 1 && end && out[0] == 2);
     CHECK(!j.ring.count && !j.underflows && !j.finished);
+    CHECK(!j.stall_ms && !j.worst_stall_ms);
+}
+
+static void check_stall_stats(unsigned rate)
+{
+    static int16_t storage[QR_REBUFFER_SAMPLES], pcm[QR_PREBUFFER_SAMPLES], out[QR_CLOUD_BLOCK];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}};
+    CHECK(qr_jitter_configure(&j, rate));
+    const size_t block = j.block;
+    bool end;
+    const unsigned waits[] = {0, 1, 203};
+    for (size_t i = 0; i < COUNT(waits); ++i) {
+        // Idle time and initial buffering are never charged, even after a previous stall.
+        CHECK(!qr_jitter_pull(&j, out, block, &end) && !end);
+        CHECK(qr_jitter_push(&j, pcm, j.prebuffer - 1));
+        CHECK(!qr_jitter_pull(&j, out, block, &end) && !end);
+        CHECK(qr_jitter_push(&j, pcm, 1));
+        while (j.ring.count) {
+            CHECK(qr_jitter_pull(&j, out, block, &end) == block && !end);
+        }
+        for (unsigned k = 0; k < waits[i]; ++k) {
+            CHECK(!qr_jitter_pull(&j, out, block, &end) && !end);
+        }
+        j.finished = true;
+        qr_jitter_stats_t stats = qr_jitter_take_stats(&j);
+        CHECK(stats.underflows == (waits[i] != 0) && stats.stall_ms == waits[i] * 16 &&
+              stats.worst_stall_ms == stats.stall_ms);
+        CHECK(!qr_jitter_pull(&j, out, block, &end) && end);
+        stats = qr_jitter_take_stats(&j);
+        CHECK(!stats.underflows && !stats.stall_ms && !stats.worst_stall_ms);
+    }
+
+    // Interrupt during starvation, then reconfigure before the next DMA tick.
+    CHECK(qr_jitter_push(&j, pcm, j.prebuffer));
+    while (j.ring.count) {
+        CHECK(qr_jitter_pull(&j, out, block, &end) == block);
+    }
+    CHECK(!qr_jitter_pull(&j, out, block, &end));
+    CHECK(!qr_jitter_pull(&j, out, block, &end));
+    qr_jitter_reset(&j);
+    CHECK(!qr_jitter_pull(&j, out, block, &end) && !j.wait_blocks);
+    qr_jitter_stats_t stats = qr_jitter_take_stats(&j);
+    CHECK(stats.underflows == 1 && stats.stall_ms == 32 && stats.worst_stall_ms == 32);
+    CHECK(qr_jitter_configure(&j, rate == QR_NATIVE_RATE ? QR_CLOUD_RATE : QR_NATIVE_RATE));
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end) && !j.stall_ms && !j.worst_stall_ms);
+
+    // Counters must not wrap if the producer never returns.
+    j.stalls = 1;
+    j.wait_blocks = UINT32_MAX / 16 - 1;
+    j.stall_ms = j.wait_blocks * 16;
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end));
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end));
+    CHECK(j.stall_ms == UINT32_MAX / 16 * 16 && j.worst_stall_ms == j.stall_ms);
 }
 
 static void check_rate_gates(unsigned rate)
@@ -685,6 +745,7 @@ int main(void)
     const unsigned rates[] = {QR_NATIVE_RATE, QR_CLOUD_RATE};
     for (size_t i = 0; i < COUNT(rates); ++i) {
         check_rate_gates(rates[i]);
+        check_stall_stats(rates[i]);
         check_render(rates[i], NULL);
         check_render(rates[i], qr_voice_select("Serena"));
         check_render(rates[i], qr_voice_select("xuxiaoqiao_v3.1"));

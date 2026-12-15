@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "qr_audio.h"
 #include "qr_config.h"
+#include "qr_diag.h"
 #include "qr_net.h"
 
 static const char *TAG = "qwen_realtime";
@@ -20,11 +21,74 @@ static struct {
     char reason[112];
     qr_config_t *config;
     qr_audio_handle_t audio;
+    qr_diag_t diag;
 } s_service = {
     .lock = portMUX_INITIALIZER_UNLOCKED,
     .state = "standby",
     .reason = "Starting",
 };
+
+static uint32_t sat_add(uint32_t total, uint32_t delta)
+{
+    return delta > UINT32_MAX - total ? UINT32_MAX : total + delta;
+}
+
+void qr_diag_get(qr_diag_t *out)
+{
+    if (out) {
+        portENTER_CRITICAL(&s_service.lock);
+        *out = s_service.diag;
+        portEXIT_CRITICAL(&s_service.lock);
+    }
+}
+
+void qr_diag_wake(void)
+{
+    portENTER_CRITICAL(&s_service.lock);
+    s_service.diag = (qr_diag_t){0};
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_diag_connected(uint32_t output_hz)
+{
+    if (output_hz != 16000 && output_hz != 24000) {
+        return;
+    }
+    portENTER_CRITICAL(&s_service.lock);
+    s_service.diag.output_hz = output_hz;
+    s_service.diag.connections = sat_add(s_service.diag.connections, 1);
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_diag_turn(uint32_t max_gap_ms, bool vad_interrupted)
+{
+    qr_diag_t *d = &s_service.diag;
+    portENTER_CRITICAL(&s_service.lock);
+    if (d->output_hz) {
+        if (max_gap_ms > d->max_gap_ms) {
+            d->max_gap_ms = max_gap_ms;
+        }
+        d->vad_interrupts = sat_add(d->vad_interrupts, vad_interrupted);
+    }
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_diag_audio(uint32_t dropped_frames, uint32_t stalls, uint32_t stall_ms,
+                   uint32_t worst_stall_ms, uint32_t overflows)
+{
+    qr_diag_t *d = &s_service.diag;
+    portENTER_CRITICAL(&s_service.lock);
+    if (d->output_hz) {
+        d->dropped_frames = sat_add(d->dropped_frames, dropped_frames);
+        d->stalls = sat_add(d->stalls, stalls);
+        d->stall_ms = sat_add(d->stall_ms, stall_ms);
+        if (worst_stall_ms > d->worst_stall_ms) {
+            d->worst_stall_ms = worst_stall_ms;
+        }
+        d->overflows = sat_add(d->overflows, overflows);
+    }
+    portEXIT_CRITICAL(&s_service.lock);
+}
 
 void qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len)
 {

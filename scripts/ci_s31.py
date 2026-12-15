@@ -182,7 +182,7 @@ def host():
                     "-I", QR / "audio", "-I", QR / "net", "-I", config,
                     QR / "qwen_realtime.c", config / "qr_config.c"],
         "net": ["-pedantic", "-I", QR / "net", "-I", CJSON, QR / "net/qr_protocol.c", CJSON / "cJSON.c"],
-        "config_api": ["-DESP_PLATFORM", "-I", TEST / "config_mocks", "-I", config, "-I", CJSON,
+        "config_api": ["-DESP_PLATFORM", "-I", TEST / "config_mocks", "-I", QR / "include", "-I", config, "-I", CJSON,
                        config / "qr_config.c", config / "qr_config_nvs.c", CJSON / "cJSON.c",
                        COMPONENTS / "http_server/http_server_qwen_api.c"],
     }

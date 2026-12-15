@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "qr_audio_board.h"
 #include "qr_audio_dsp.h"
+#include "qr_diag.h"
 #include "qr_wake.h"
 #include "sdkconfig.h"
 
@@ -44,7 +45,7 @@ typedef struct {
     uint32_t read_frames;
     uint32_t dropped;
     uint32_t deltas;
-    uint32_t underflows;
+    qr_jitter_stats_t playback;
     uint32_t overflows;
     size_t uplink_peak;
     size_t playback_peak_ms;
@@ -138,21 +139,24 @@ static void interrupt_locked(qr_audio_handle_t a)
 static turn_stats_t take_stats_locked(qr_audio_handle_t a)
 {
     turn_stats_t stats = a->stats;
-    stats.underflows = a->jitter.underflows;
-    a->jitter.underflows = 0;
+    stats.playback = qr_jitter_take_stats(&a->jitter);
     a->stats = (turn_stats_t){0};
     return stats;
 }
 
-static void log_stats(const char *reason, turn_stats_t stats)
+static void publish_stats(const char *reason, turn_stats_t stats)
 {
-    if (stats.read_frames || stats.dropped || stats.deltas || stats.overflows || stats.underflows) {
+    if (stats.read_frames || stats.dropped || stats.deltas || stats.overflows || stats.playback.underflows) {
+        qr_diag_audio(stats.dropped, stats.playback.underflows, stats.playback.stall_ms,
+                      stats.playback.worst_stall_ms, stats.overflows);
         ESP_LOGI(TAG, "turn=%s up_frames=%" PRIu32 " up_dropped=%" PRIu32
                  " up_peak=%zums up_read_gap=%" PRId64 "ms down_deltas=%" PRIu32
-                 " down_peak=%zums underflow=%" PRIu32 " overflow=%" PRIu32,
+                 " down_peak=%zums underflow=%" PRIu32 " stall_ms=%" PRIu32
+                 " worst_stall_ms=%" PRIu32 " overflow=%" PRIu32,
                  reason, stats.read_frames, stats.dropped, stats.uplink_peak / (QR_CODEC_RATE / 1000),
                  stats.max_read_gap_us / 1000, stats.deltas, stats.playback_peak_ms,
-                 stats.underflows, stats.overflows);
+                 stats.playback.underflows, stats.playback.stall_ms, stats.playback.worst_stall_ms,
+                 stats.overflows);
     }
 }
 
@@ -169,7 +173,7 @@ void qr_audio_interrupt(qr_audio_handle_t a)
     }
     interrupt_locked(a);
     xSemaphoreGive(a->lock);
-    log_stats("interrupt", stats);
+    publish_stats("interrupt", stats);
 }
 
 bool qr_audio_playing(qr_audio_handle_t a)
@@ -222,7 +226,7 @@ void qr_audio_set_ready(qr_audio_handle_t a, bool ready, unsigned output_hz)
     if (ready && output_hz != QR_NATIVE_RATE && output_hz != QR_CLOUD_RATE) {
         ready = false;
     }
-    if (a->ready != ready || (ready && a->jitter.block != output_hz * 16 / 1000)) {
+    if (a->ready != ready || (ready && a->jitter.block != output_hz * QR_BLOCK_MS / 1000)) {
         if (a->ready && ready) {
             interrupt_locked(a);
         }
@@ -244,8 +248,8 @@ void qr_audio_set_ready(qr_audio_handle_t a, bool ready, unsigned output_hz)
     xSemaphoreGive(a->lock);
     if (!ready) {
         xSemaphoreGive(a->available);
-        log_stats("disconnect", stats);
     }
+    publish_stats(ready ? "reconfigure" : "disconnect", stats);
 }
 
 bool qr_audio_read(qr_audio_handle_t a, int16_t *pcm, size_t samples, uint32_t timeout_ms)
@@ -293,11 +297,11 @@ bool qr_audio_write(qr_audio_handle_t a, const int16_t *pcm, size_t samples)
     bool accepted = a->ready && qr_jitter_push(&a->jitter, pcm, samples);
     if (accepted) {
         ++a->stats.deltas;
-        size_t queued_ms = a->jitter.ring.count * 16 / a->jitter.block;
+        size_t queued_ms = a->jitter.ring.count * QR_BLOCK_MS / a->jitter.block;
         if (queued_ms > a->stats.playback_peak_ms) {
             a->stats.playback_peak_ms = queued_ms;
         }
-    } else if (a->ready) {
+    } else if (a->ready && a->stats.overflows < UINT32_MAX) {
         ++a->stats.overflows;
     }
     xSemaphoreGive(a->lock);
@@ -313,7 +317,7 @@ void qr_audio_finish(qr_audio_handle_t a)
     a->jitter.finished = a->ready;
     turn_stats_t stats = take_stats_locked(a);
     xSemaphoreGive(a->lock);
-    log_stats("finish", stats);
+    publish_stats("finish", stats);
 }
 
 static void worker_exit(qr_audio_handle_t a)

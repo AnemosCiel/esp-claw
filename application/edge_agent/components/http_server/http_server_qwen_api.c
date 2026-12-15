@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "http_server_priv.h"
 #include "qr_config.h"
+#include "qr_diag.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -27,6 +28,22 @@ static void wipe(void *data, size_t size)
     }
 }
 
+static bool add_diagnostics(cJSON *root)
+{
+    qr_diag_t d = {0};
+    qr_diag_get(&d);
+    cJSON *obj = cJSON_AddObjectToObject(root, "diagnostics");
+    return obj && cJSON_AddNumberToObject(obj, "output_hz", d.output_hz) &&
+           cJSON_AddNumberToObject(obj, "connections", d.connections) &&
+           cJSON_AddNumberToObject(obj, "vad_interrupts", d.vad_interrupts) &&
+           cJSON_AddNumberToObject(obj, "max_gap_ms", d.max_gap_ms) &&
+           cJSON_AddNumberToObject(obj, "dropped_frames", d.dropped_frames) &&
+           cJSON_AddNumberToObject(obj, "stalls", d.stalls) &&
+           cJSON_AddNumberToObject(obj, "stall_ms", d.stall_ms) &&
+           cJSON_AddNumberToObject(obj, "worst_stall_ms", d.worst_stall_ms) &&
+           cJSON_AddNumberToObject(obj, "overflows", d.overflows);
+}
+
 static esp_err_t send_settings(httpd_req_t *req, const qr_config_t *cfg, bool recovery_required)
 {
     cJSON *root = cJSON_CreateObject();
@@ -37,7 +54,8 @@ static esp_err_t send_settings(httpd_req_t *req, const qr_config_t *cfg, bool re
         !cJSON_AddStringToObject(root, "ws_url", cfg->ws_url) ||
         !cJSON_AddStringToObject(root, "model", cfg->model) ||
         !cJSON_AddStringToObject(root, "voice", cfg->voice) ||
-        !cJSON_AddStringToObject(root, "vad_mode", cfg->vad_mode)) {
+        !cJSON_AddStringToObject(root, "vad_mode", cfg->vad_mode) ||
+        (req->method == HTTP_GET && !add_diagnostics(root))) {
         cJSON_Delete(root);
         return httpd_resp_send_500(req);
     }

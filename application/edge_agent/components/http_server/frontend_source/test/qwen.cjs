@@ -225,6 +225,13 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     settings.vad_mode = 'server_vad';
   }
   let failWifi = scenario === 'retry';
+  let diagnosticsReply;
+  if (scenario === 'diagnostics') {
+    settings.diagnostics = {
+      output_hz: 0, connections: 0, vad_interrupts: 0, max_gap_ms: 0,
+      dropped_frames: 0, stalls: 0, stall_ms: 0, worst_stall_ms: 0, overflows: 0,
+    };
+  }
   if (scenario === 'oldServer') {
     delete settings.has_voiceprint;
     status.qwen_state = 'error';
@@ -254,6 +261,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       return Response.json({ ok: true });
     }
     if (url === endpoint) {
+      if (diagnosticsReply && init.method !== 'POST') return diagnosticsReply(init);
       if (init.method === 'POST') {
         const obj = JSON.parse(init.body);
         posts.push({ obj, init });
@@ -304,7 +312,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     await until(
       () => d.querySelector('main')?.textContent.includes(scenario === 'personal'
         ? text('等待唤醒 · 达妮娅', 'Waiting for wake word · 达妮娅')
-        : scenario === 'oldServer' ? status.qwen_reason : '未配置 API Key'),
+        : scenario === 'oldServer' ? status.qwen_reason : text('未配置 API Key', 'API key not configured')),
       'Qwen status not visible',
     );
     if (!secure || !available) {
@@ -359,6 +367,75 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     const button = (label) =>
       [...d.querySelectorAll('button')].find((el) => el.textContent.includes(label));
     const key = () => field('DashScope API Key');
+    const conversation = [...main.querySelectorAll('summary')]
+      .find((s) => s.textContent === text('最近一次对话', 'Last conversation'))?.parentElement;
+    if (scenario === 'diagnostics') {
+      const getCount = () => calls.filter((p) => p === endpoint).length;
+      check(conversation && !conversation.open && getCount() === 1, 'Collapsed stats share the initial GET');
+      conversation.open = true;
+      const refresh = conversation.querySelector('button');
+      check(refresh.textContent === text('刷新统计', 'Refresh stats') &&
+        conversation.textContent.includes(text('还没有就绪', 'No connection')) &&
+        !conversation.querySelector('dd'), 'Empty snapshot is not a completed conversation');
+      check(conversation.textContent.includes(text('正常插话', 'normal interjections')) &&
+        conversation.textContent.includes(text('不保存录音', 'no recordings')), 'Explain interruptions and privacy');
+      button(text('更换网络', 'Change network')).click();
+      main.querySelector('details').open = true;
+      const mode = [...main.querySelectorAll('label')]
+        .find((l) => l.textContent.startsWith(text('只回应我', 'Only respond to me')));
+      mode.querySelector('input').click();
+      const draft = [
+        ['DashScope API Key', 'demo-val'],
+        [text('Wi-Fi 名称', 'Wi-Fi SSID'), 'demo-network'],
+        [text('Wi-Fi 密码', 'Wi-Fi Password'), 'demo-only'],
+        [text('本人录音 HTTPS', 'Recording HTTPS'), 'https://cdn.example.com/me.wav'],
+        [text('音色', 'Voice'), 'custom-demo'],
+      ];
+      for (const [label, value] of draft) input(field(label), value);
+      await sleep(20);
+      check(getCount() === 1, 'Opening diagnostics does not start a background GET');
+      let finish;
+      let options;
+      diagnosticsReply = (init) => {
+        options = init;
+        return new Promise((resolve) => { finish = resolve; });
+      };
+      refresh.click();
+      refresh.click();
+      await until(() => finish, 'Manual refresh missing');
+      check(refresh.disabled && getCount() === 2 && !options.body && options.cache === 'no-store',
+        'Only one uncached GET in flight');
+      const diagnostics = {
+        output_hz: 24000, connections: 2, vad_interrupts: 3, max_gap_ms: 658,
+        dropped_frames: 4294967295, stalls: 6, stall_ms: 13312, worst_stall_ms: 2416, overflows: 1,
+      };
+      finish(Response.json({ ...settings, voice: 'Tina', diagnostics }));
+      await until(() => !refresh.disabled, 'Manual refresh did not finish');
+      const values = () => [...conversation.querySelectorAll('dd')].map((e) => e.textContent);
+      const expected = ['6', '2416 ms', '13312 ms', '3', '4294967295', '24000 Hz', '2', '658 ms', '1'];
+      assert.deepEqual(values(), expected);
+      const failed = () => conversation.textContent.includes(text('刷新失败', 'Refresh failed'));
+      for (const response of [
+        new Response('internal-error', { status: 500 }),
+        Response.json({}),
+        Response.json({ diagnostics: { ...diagnostics, stalls: 'invalid' } }),
+      ]) {
+        diagnosticsReply = () => response;
+        refresh.click();
+        await until(() => !refresh.disabled && failed(), 'Failure should be local and visible');
+        assert.deepEqual(values(), expected);
+        check(!main.textContent.includes('internal-error'), 'No raw error in diagnostics');
+      }
+      diagnosticsReply = () => Response.json(settings);
+      refresh.click();
+      await until(() => !refresh.disabled && !failed() && !values().length, 'Clear on new wake');
+      check(draft.every(([label, value]) => field(label).value === value) &&
+        mode.querySelector('input').checked, 'GET never applies settings over a draft');
+      check(!posts.length && !wifiPosts.length && !calls.includes('/api/restart') && getCount() === 6,
+        'Manual refresh never saves or restarts');
+      return;
+    }
+    check(!conversation, 'Hide stats when firmware omits the snapshot');
     if (scenario === 'oldServer') {
       const mode = [...main.querySelectorAll('label')]
         .find((l) => l.textContent.startsWith(text('只回应我', 'Only respond to me')));
@@ -649,6 +726,8 @@ testApiGuard()
   .then(() => test(true, true, true, 'oldServer', 'en'))
   .then(() => test(true, true, true, 'personal', 'zh-cn'))
   .then(() => test(true, true, true, 'personal', 'en'))
+  .then(() => test(true, true, true, 'diagnostics', 'zh-cn'))
+  .then(() => test(true, true, true, 'diagnostics', 'en'))
   .then(() => {
     console.log('Qwen UI: %d/%d checks PASS', checks, checks);
   })
