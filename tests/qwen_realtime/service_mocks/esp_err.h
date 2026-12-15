@@ -7,4 +7,5 @@ enum {
     ESP_FAIL = -1,
     ESP_ERR_NO_MEM = 0x101,
     ESP_ERR_INVALID_STATE = 0x103,
+    ESP_ERR_INVALID_CRC = 0x109,
 };

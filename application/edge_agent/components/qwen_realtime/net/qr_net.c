@@ -23,6 +23,8 @@
 #include "mbedtls/base64.h"
 
 #include "qr_protocol.h"
+#include "qr_light.h"
+#include "qr_latency.h"
 #include "qr_retry.h"
 #include "qr_transport.h"
 #include "qwen_realtime.h"
@@ -35,7 +37,7 @@ static const char *TAG = "qwen_ws";
 static atomic_flag started = ATOMIC_FLAG_INIT;
 enum {
     IO_BYTES = 4096,
-    RX_SLOTS = 8,
+    RX_SLOTS = 12,
     HANDSHAKE_TIMEOUT_MS = 20000,
     SEND_TIMEOUT_MS = 1500,
     POLL_MS = 50,
@@ -63,6 +65,7 @@ static const char *const reasons[] = {
     [NET_ALLOC] = "WebSocket initialization failed",
     [NET_REDIRECT] = "Endpoint redirected. Configure the final workspace WSS URL",
     [NET_LOG] = "Cannot suppress WebSocket transport logs",
+    [NET_VOICE] = "Voiceprint verification unavailable. Check the enrollment recording and wake again",
 };
 
 typedef struct {
@@ -74,9 +77,10 @@ typedef struct {
 typedef struct {
     char slots[RX_SLOTS][QR_MESSAGE_MAX + 1];
     int16_t decoded[QR_MESSAGE_MAX * 3 / 4 / sizeof(int16_t)];
-    int16_t mic[QR_AUDIO_FRAME_SAMPLES];
-    char append[1536];
-    char update[768];
+    int16_t mic[2 * QR_AUDIO_FRAME_SAMPLES];
+    char append[3072];
+    char update[QR_UPDATE_CAP];
+    qr_session_t session;
     char auth[sizeof(((qr_config_t *)0)->api_key) + 32];
     esp_websocket_client_config_t ws_cfg;
 } buffers_t;
@@ -95,19 +99,27 @@ typedef struct {
     esp_transport_handle_t ws;
     esp_websocket_client_handle_t client;
     atomic_int fault;
+    atomic_uint max_send_ms;
 
     // Callback only.
     char *incoming;
     qr_fragment_t fragment;
 
     // RX only.
-    qr_session_t session;
+    qr_dialog_t dialog;
+    bool voice_error;
     uint32_t cancel_id;
     int64_t update_us;
     int64_t ready_us;
     int64_t last_delta_us;
     uint32_t max_gap_ms;
     uint32_t delta_count;
+    unsigned max_queue_ms;
+    unsigned max_handler_ms;
+    unsigned barges;
+    unsigned overflows;
+    bool ended_by_tool;
+    const char *turn_end;
 } net_t;
 
 static void fail(net_t *n, net_fault_t reason)
@@ -241,12 +253,16 @@ static bool start_client(net_t *n)
            esp_websocket_client_start(n->client) == ESP_OK;
 }
 
-static bool send_text(net_t *n, const char *text, size_t len)
+static bool send_text(void *ctx, const char *text, size_t len)
 {
+    net_t *n = ctx;
     if (atomic_load(&n->fault) != NET_OK) {
         return false;
     }
-    if (esp_websocket_client_send_text(n->client, text, (int)len, pdMS_TO_TICKS(SEND_TIMEOUT_MS)) != (int)len) {
+    int64_t start = esp_timer_get_time();
+    int sent = esp_websocket_client_send_text(n->client, text, (int)len, pdMS_TO_TICKS(SEND_TIMEOUT_MS));
+    qr_record_peak(&n->max_send_ms, esp_timer_get_time() - start);
+    if (sent != (int)len) {
         fail(n, NET_TX);
         return false;
     }
@@ -267,10 +283,15 @@ static void uplink(void *arg)
             if (!qr_audio_read(n->audio, b->mic, QR_AUDIO_FRAME_SAMPLES, POLL_MS)) {
                 continue;
             }
+            // Two 32 ms frames still fit one WS write, halving TLS and JSON
+            // overhead. Flush a lone frame on timeout instead of padding it.
+            bool pair = qr_audio_read(n->audio, b->mic + QR_AUDIO_FRAME_SAMPLES,
+                                      QR_AUDIO_FRAME_SAMPLES, POLL_MS);
+            size_t bytes = pair ? sizeof(b->mic) : sizeof(b->mic) / 2;
             size_t encoded = 0;
             if (mbedtls_base64_encode((unsigned char *)b->append + head,
                                       sizeof(b->append) - head - sizeof(suffix), &encoded,
-                                      (const unsigned char *)b->mic, sizeof(b->mic)) != 0) {
+                                      (const unsigned char *)b->mic, bytes) != 0) {
                 fail(n, NET_TX);
                 break;
             }
@@ -283,10 +304,20 @@ static void uplink(void *arg)
     }
 }
 
+static void report_turn(net_t *n, const char *reason)
+{
+    ESP_LOGI(TAG, "turn=%s deltas=%" PRIu32 " max audio delta gap=%" PRIu32
+             " ms max_send=%u ms max_queue=%u ms max_handler=%u ms",
+             reason, n->delta_count, n->max_gap_ms, atomic_exchange(&n->max_send_ms, 0),
+             n->max_queue_ms, n->max_handler_ms);
+    n->max_queue_ms = n->max_handler_ms = 0;
+    n->delta_count = n->max_gap_ms = 0;
+}
+
 static void interrupt_turn(net_t *n, bool cancel)
 {
     qr_audio_interrupt(n->audio);
-    n->session.active = false;
+    n->buf->session.active = false;
     if (cancel) {
         // Only control messages use RX. The client serializes complete sends
         // with TX. Mute before touching the network, even on a stalled socket.
@@ -318,20 +349,26 @@ static void audio_delta(net_t *n, const char *delta, int64_t arrival_us)
     ++n->delta_count;
     n->last_delta_us = arrival_us;
     if (!qr_audio_write(n->audio, n->buf->decoded, bytes / sizeof(int16_t))) {
-        ESP_LOGW(TAG, "Playback buffer full, canceling response");
+        ++n->overflows;
         interrupt_turn(n, true);
+        n->turn_end = "buffer_full";
     }
 }
 
 static void handle_packet(net_t *n, const packet_t *packet)
 {
     qr_event_t event;
-    qr_action_t action = qr_session_receive(&n->session, packet->data, packet->length, &event);
+    qr_session_t *session = &n->buf->session;
+    if (session->phase == QR_WAIT_UPDATED && packet->arrival_us < n->update_us) {
+        fail(n, NET_FRAME);
+        return;
+    }
+    qr_action_t action = qr_session_receive(session, packet->data, packet->length, &event);
     switch (action) {
     case QR_UPDATE:
         n->update_us = esp_timer_get_time();
         if (send_text(n, n->buf->update, strlen(n->buf->update))) {
-            qr_session_update_sent(&n->session);
+            qr_session_update_sent(session);
         }
         break;
     case QR_ENABLE:
@@ -340,10 +377,10 @@ static void handle_packet(net_t *n, const packet_t *packet)
             break;
         }
         n->ready_us = esp_timer_get_time();
-        qr_audio_set_ready(n->audio, true);
+        qr_audio_set_ready(n->audio, true, session->output_hz);
         xTaskNotifyGive(n->tx);
         qr_status_set("ready", "Session updated. Listening");
-        ESP_LOGI(TAG, "Session ready, 16 kHz input / 24 kHz output");
+        ESP_LOGI(TAG, "Session ready, 16000 Hz input / %u Hz output", session->output_hz);
         break;
     case QR_BEGIN:
         n->last_delta_us = 0;
@@ -353,20 +390,46 @@ static void handle_packet(net_t *n, const packet_t *packet)
     case QR_AUDIO:
         audio_delta(n, event.value, packet->arrival_us);
         break;
+    case QR_SPEECH_END:
+        n->dialog.last_activity_us = esp_timer_get_time();
+        break;
+    case QR_SLEEP:
+        n->ended_by_tool = true;
+        n->dialog.awake = false;
+        fail(n, NET_SLEEP);
+        break;
+    case QR_VOICE_ERROR:
+        fail(n, NET_VOICE);
+        break;
+    case QR_TOOLS:
+        if (!session->audio_finished) {
+            qr_audio_finish(n->audio);
+            n->turn_end = "tool";
+        }
+        if (atomic_load(&n->fault) == NET_OK &&
+            !qr_dispatch_tools(session, qr_light_set, send_text, n)) {
+            fail(n, NET_TX);
+        }
+        break;
     case QR_FINISH:
         qr_audio_finish(n->audio);
-        ESP_LOGI(TAG, "audio deltas=%" PRIu32 ", max audio delta gap=%" PRIu32 " ms",
-                 n->delta_count, n->max_gap_ms);
+        n->turn_end = "complete";
         break;
     case QR_MUTE:
-    case QR_CANCEL:
-        interrupt_turn(n, action == QR_CANCEL);
+    case QR_BARGE: {
+        bool barge = action == QR_BARGE || (session->speaking && qr_audio_playing(n->audio));
+        interrupt_turn(n, false);
+        if (barge) {
+            ++n->barges;
+            n->turn_end = "vad_interrupt";
+        } else if (!session->speaking) {
+            n->turn_end = "server_cancel";
+        }
         break;
+    }
     case QR_USER_TEXT:
     case QR_ASSISTANT_TEXT:
-        if (!strstr(event.value, n->cfg->api_key)) {
-            ESP_LOGI(TAG, "%s: %.512s", action == QR_USER_TEXT ? "user" : "assistant", event.value);
-        }
+        // Transcripts may contain private data. Never echo them to UART.
         break;
     case QR_TRANSCRIPTION_ERROR:
         ESP_LOGW(TAG, "Input transcription failed");
@@ -399,10 +462,17 @@ static bool sta_up(void)
 static void run_session(net_t *n)
 {
     atomic_store(&n->fault, NET_OK);
-    n->session = (qr_session_t){0};
+    qr_session_reset(&n->buf->session, n->cfg->model, n->cfg->voiceprint_url[0] != '\0');
     n->fragment = (qr_fragment_t){0};
     n->incoming = NULL;
     n->ready_us = 0;
+    n->ended_by_tool = false;
+    n->turn_end = NULL;
+    n->barges = n->overflows = 0;
+    n->max_queue_ms = n->max_handler_ms = 0;
+    n->delta_count = n->max_gap_ms = 0;
+    atomic_store(&n->max_send_ms, 0);
+    qr_tls_reset_observations(); // also covers failures before the TLS bind
     xQueueReset(n->packets);
     xQueueReset(n->free_slots);
     for (int i = 0; i < RX_SLOTS; ++i) {
@@ -410,17 +480,36 @@ static void run_session(net_t *n)
         xQueueSend(n->free_slots, &slot, 0);
     }
     qr_status_set("connecting", "Opening a verified WSS session");
+    qr_wifi_lease_t lease = {0};
+    bool no_sleep = qr_wifi_begin(&lease);
     int64_t deadline = esp_timer_get_time() + HANDSHAKE_TIMEOUT_MS * 1000;
     if (!start_client(n)) {
         fail(n, NET_ALLOC);
     }
     while (atomic_load(&n->fault) == NET_OK) {
         packet_t packet;
-        if (!n->ready_us && esp_timer_get_time() >= deadline) {
-            fail(n, NET_HANDSHAKE);
-        } else if (xQueueReceive(n->packets, &packet, pdMS_TO_TICKS(POLL_MS)) == pdTRUE) {
+        bool received = xQueueReceive(n->packets, &packet, pdMS_TO_TICKS(POLL_MS)) == pdTRUE;
+        int64_t start = esp_timer_get_time();
+        net_fault_t expired = qr_receive_deadline(&n->dialog, start, n->buf->session.speaking,
+                                                  qr_audio_playing(n->audio), n->ready_us ? 0 : deadline);
+        if (expired != NET_OK) {
+            fail(n, expired);
+        }
+        if (received) {
             if (atomic_load(&n->fault) == NET_OK) {
+                unsigned queued = (unsigned)((start - packet.arrival_us + 999) / 1000);
+                if (queued > n->max_queue_ms) {
+                    n->max_queue_ms = queued;
+                }
                 handle_packet(n, &packet);
+                unsigned cost = (unsigned)((esp_timer_get_time() - start + 999) / 1000);
+                if (cost > n->max_handler_ms) {
+                    n->max_handler_ms = cost;
+                }
+                if (n->turn_end) {
+                    report_turn(n, n->turn_end);
+                    n->turn_end = NULL;
+                }
             }
             xQueueSend(n->free_slots, &packet.data, 0);
         } else if (!sta_up()) {
@@ -428,8 +517,16 @@ static void run_session(net_t *n)
         }
     }
     atomic_store(&qr_link.stopped, true);
-    qr_audio_set_ready(n->audio, false);
-    qr_status_set("error", reasons[atomic_load(&n->fault)]);
+    qr_audio_set_ready(n->audio, false, 0);
+    if (n->buf->session.voiceprint && (n->buf->session.phase == QR_WAIT_UPDATED ||
+                                        n->buf->session.phase == QR_BLOCKED)) {
+        n->voice_error = true;
+        n->dialog.awake = false;
+        qr_status_set("error", reasons[NET_VOICE]);
+    }
+    if (n->dialog.awake) {
+        qr_status_set("error", reasons[atomic_load(&n->fault)]);
+    }
     // One TX worker lives for the entire service. Only QR_ENABLE wakes it,
     // so a failed handshake has no in-flight TX and produces no idle token.
     if (n->ready_us) {
@@ -439,6 +536,19 @@ static void run_session(net_t *n)
         esp_websocket_client_destroy(n->client);
         n->client = NULL;
     }
+    if (!qr_wifi_end(&lease)) {
+        vTaskDelay(1);
+        if (!qr_wifi_end(&lease)) {
+            ESP_LOGW(TAG, "Wi-Fi power policy restore failed");
+        }
+    }
+    net_fault_t fault = atomic_load(&n->fault);
+    const char *reason = fault == NET_SLEEP ? (n->ended_by_tool ? "end_tool" : "idle_timeout") :
+                         reasons[fault];
+    ESP_LOGI(TAG, "session closed: %s; vad_interrupts=%u buffer_full=%u tx_timeout=%d rx_timeout=%d"
+             " ps_none=%d nodelay=%d", reason, n->barges, n->overflows,
+             atomic_load(&qr_link.tx_timeout), atomic_load(&qr_link.rx_timeout), no_sleep, qr_link.nodelay);
+    report_turn(n, "close");
     if (n->ws) {
         esp_transport_destroy(n->ws);
         n->ws = NULL;
@@ -456,20 +566,40 @@ static void run_session(net_t *n)
 static void rx_worker(void *arg)
 {
     net_t *n = arg;
-    qr_retry_t retry = {0};
     for (;;) {
-        bool connected = sta_up();
-        if (!connected || time(NULL) < 1704067200) { // 2024-01-01 UTC
-            qr_status_set("standby", connected ? "Waiting for clock synchronization" : "Waiting for Wi-Fi");
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            continue;
+        qr_audio_set_ready(n->audio, false, 0);
+        qr_audio_arm_wake(n->audio);
+        if (!n->voice_error) {
+            qr_status_set("sleeping", "Say 达妮娅 to start");
         }
-        run_session(n);
-        bool stable = n->ready_us && esp_timer_get_time() - n->ready_us >= STABLE_SEC * 1000000LL;
-        net_fault_t fault = atomic_load(&n->fault);
-        unsigned delay_sec = qr_retry_delay(&retry, fault, stable);
-        ESP_LOGW(TAG, "%s. Retry in %u s", reasons[fault], delay_sec);
-        vTaskDelay(pdMS_TO_TICKS(delay_sec * 1000));
+        while (!qr_audio_take_wake(n->audio)) {
+            vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+        }
+        n->voice_error = false;
+        qr_dialog_wake(&n->dialog, esp_timer_get_time());
+        qr_retry_t retry = {0};
+        int64_t retry_at = 0;
+        while (qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
+            if (esp_timer_get_time() < retry_at) {
+                vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+                continue;
+            }
+            bool connected = sta_up();
+            if (!connected || time(NULL) < 1704067200) { // 2024-01-01 UTC
+                qr_status_set("standby", connected ? "Waiting for clock synchronization" : "Waiting for Wi-Fi");
+                retry_at = esp_timer_get_time() + 1000000;
+                continue;
+            }
+            run_session(n);
+            if (!qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
+                break;
+            }
+            bool stable = n->ready_us && esp_timer_get_time() - n->ready_us >= STABLE_SEC * 1000000LL;
+            net_fault_t fault = atomic_load(&n->fault);
+            unsigned delay_sec = qr_retry_delay(&retry, fault, stable);
+            ESP_LOGW(TAG, "%s. Retry in %u s if awake", reasons[fault], delay_sec);
+            retry_at = esp_timer_get_time() + delay_sec * 1000000LL;
+        }
     }
 }
 
@@ -489,13 +619,15 @@ esp_err_t qr_net_start(const qr_config_t *cfg, qr_audio_handle_t audio)
     n->cfg = cfg;
     n->audio = audio;
     atomic_init(&n->fault, NET_OK);
+    atomic_init(&n->max_send_ms, 0);
     n->buf = heap_caps_calloc(1, sizeof(*n->buf), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     n->packets = xQueueCreate(RX_SLOTS, sizeof(packet_t));
     n->free_slots = xQueueCreate(RX_SLOTS, sizeof(char *));
     n->tx_idle = xSemaphoreCreateBinary();
     qr_link.io = xSemaphoreCreateMutex();
     if (qr_link.io && n->buf && n->packets && n->free_slots && n->tx_idle &&
-        qr_session_update(n->buf->update, sizeof(n->buf->update), cfg->model, cfg->voice, cfg->vad_mode) &&
+        qr_session_update(n->buf->update, sizeof(n->buf->update), cfg->model, cfg->voice, cfg->vad_mode,
+                          cfg->voiceprint_url) &&
         xTaskCreate(uplink, "qwen_tx", TX_STACK, n, TX_PRIORITY, &n->tx) == pdPASS) {
         if (xTaskCreate(rx_worker, "qwen_rx", RX_STACK, n, RX_PRIORITY, NULL) == pdPASS) {
             return ESP_OK;

@@ -34,23 +34,52 @@ bool qr_pcm_write(qr_pcm_ring_t *ring, const int16_t *src, size_t n);
 size_t qr_pcm_read(qr_pcm_ring_t *ring, int16_t *dst, size_t n);
 void qr_pcm_clear(qr_pcm_ring_t *ring);
 
+// The epoch invalidates inference already in progress at an audio discontinuity.
+typedef struct {
+    qr_pcm_ring_t ring;
+    uint32_t epoch;
+    bool armed;
+    bool pending;
+} qr_wake_queue_t;
+
+void qr_wake_reset(qr_wake_queue_t *q, bool armed);
+void qr_wake_push(qr_wake_queue_t *q, const int16_t *stereo, size_t frames);
+bool qr_wake_latch(qr_wake_queue_t *q, uint32_t epoch);
+
+enum { QR_CUE_SAMPLES = 16000 * 80 / 1000 };
+void qr_ready_cue(int16_t *mono, size_t count, size_t offset);
+
 // Capacity and every push/pop must be in whole frames. Returns false on invalid alignment.
 bool qr_frame_push(qr_pcm_ring_t *ring, const int16_t *frame, size_t n, uint32_t *dropped);
 
 enum {
     QR_CLOUD_RATE = 24000,
-    // Buffer 80 playback blocks at start and after starvation. Finished replies bypass this gate.
+    QR_NATIVE_RATE = 16000,
+    QR_NATIVE_BLOCK = QR_NATIVE_RATE * 16 / 1000,
+    QR_CLOUD_BLOCK = QR_CLOUD_RATE * 16 / 1000,
+    QR_UPLINK_FRAMES = 40, // 1280 ms, drop the oldest frame on longer stalls.
+    QR_PLAYBACK_SECONDS = 16,
+    // Keep startup and the first restart unchanged. Finished replies bypass both gates.
     QR_PREBUFFER_SAMPLES = QR_CLOUD_RATE * 1280 / 1000,
+    QR_REBUFFER_SAMPLES = QR_CLOUD_RATE * 2160 / 1000,
 };
 
 typedef struct {
     qr_pcm_ring_t ring;
     size_t prebuffer;
+    size_t block;
+    size_t rebuffer;
+    size_t drain; // Already completed audio preceding a new response.
+    uint8_t stalls;
+    uint8_t wait_blocks;
+    bool draining;
     bool playing;
     bool finished;
     uint32_t underflows;
 } qr_jitter_t;
 
+// Configure a fresh session, preserving storage. Reject unsupported sample rates.
+bool qr_jitter_configure(qr_jitter_t *jitter, unsigned output_hz);
 bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n);
 size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end);
 void qr_jitter_reset(qr_jitter_t *jitter);
@@ -64,6 +93,32 @@ typedef struct {
 // Output space must hold ceil(2*n/3) samples. The filter retains history across chunks.
 size_t qr_resample_24_to_16(qr_resampler_t *state, const int16_t *src, size_t n, int16_t *dst,
                             unsigned gain_percent);
+
+// Normalized biquads at 16 kHz. Each row is b0, b1, b2, a1, a2 (a0 = 1).
+typedef struct {
+    const char *voice;
+    float sos[5][5];
+} qr_voice_profile_t;
+
+typedef struct {
+    float delay[5][2];
+} qr_voice_state_t;
+
+// NULL selects bit-exact bypass. State belongs to a single playback stream.
+const qr_voice_profile_t *qr_voice_select(const char *voice);
+void qr_voice_reset(qr_voice_state_t *state);
+void qr_voice_filter(const qr_voice_profile_t *profile, qr_voice_state_t *state, int16_t *mono, size_t samples);
+
+typedef struct {
+    qr_resampler_t filter;
+    qr_voice_state_t eq;
+    bool flush;
+    bool active;
+} qr_playback_dsp_t;
+
+// src is a writable 16 ms staging block, dst holds QR_NATIVE_BLOCK samples.
+void qr_render_block(qr_playback_dsp_t *state, const qr_voice_profile_t *profile, int16_t *src, size_t block,
+                     size_t count, bool end, int16_t *dst, unsigned gain_percent);
 
 // Write delayed reference into the right slot, leaving ES8311 microphone samples in the left.
 void qr_ref_read(qr_pcm_ring_t *ref, int16_t *mr, size_t frames);

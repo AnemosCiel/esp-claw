@@ -15,6 +15,89 @@ static unsigned checks;
     } \
 } while (0)
 
+static void check_voice_filter(void)
+{
+    // A geometric impulse response verifies feedback and intermediate headroom.
+    static const qr_voice_profile_t test = {
+        .voice = "test",
+        .sos = {
+            {1, 0, 0, -0.5f, 0},
+            {2, 0, 0, 0, 0},
+            {2, 0, 0, 0, 0},
+            {0.5f, 0, 0, 0, 0},
+            {1, 0, 0, 0, 0},
+        },
+    };
+    qr_voice_state_t state = {0};
+    int16_t impulse[] = {1000, 0, 0, 0};
+    const int16_t expected[] = {2000, 1000, 500, 250};
+    qr_voice_filter(&test, &state, impulse, COUNT(impulse));
+    CHECK(!memcmp(impulse, expected, sizeof(expected)));
+
+    const char *bypass[] = {NULL, "", "Tina", "Serena ", "serena", "xuxiaoqiao_v3.10", "custom"};
+    const int16_t raw[] = {INT16_MIN, -1, 0, 1, INT16_MAX};
+    qr_voice_state_t saved = state;
+    for (size_t i = 0; i < COUNT(bypass); ++i) {
+        const qr_voice_profile_t *profile = qr_voice_select(bypass[i]);
+        CHECK(!profile);
+        int16_t pcm[COUNT(raw)];
+        memcpy(pcm, raw, sizeof(raw));
+        qr_voice_filter(profile, &state, pcm, COUNT(pcm));
+        CHECK(!memcmp(pcm, raw, sizeof(raw)) && !memcmp(&saved, &state, sizeof(saved)));
+    }
+    qr_voice_reset(&state);
+    int16_t peaks[] = {0, 15000, INT16_MAX, INT16_MIN};
+    qr_voice_filter(&test, &state, peaks, COUNT(peaks));
+    CHECK(peaks[0] == 0 && peaks[1] == 30000 && peaks[2] == INT16_MAX);
+    qr_voice_reset(&state);
+    int16_t negative[] = {INT16_MIN, 0};
+    qr_voice_filter(&test, &state, negative, COUNT(negative));
+    CHECK(negative[0] == INT16_MIN && negative[1] == INT16_MIN);
+}
+
+static void check_voice_profiles(void)
+{
+    const char *voices[] = {"Serena", "xuxiaoqiao_v3.1"};
+    const size_t chunks[] = {1, 3, 127, 256, 383};
+    int16_t src[1024], full[COUNT(src)], split[COUNT(src)];
+    uint32_t seed = 9;
+    for (size_t i = 0; i < COUNT(src); ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        src[i] = (int16_t)(seed >> 16);
+    }
+    for (size_t i = 0; i < COUNT(voices); ++i) {
+        const qr_voice_profile_t *profile = qr_voice_select(voices[i]);
+        CHECK(profile && !strcmp(profile->voice, voices[i]));
+        qr_voice_state_t state = {0};
+        memcpy(full, src, sizeof(src));
+        qr_voice_filter(profile, &state, full, COUNT(full));
+        CHECK(memcmp(full, src, sizeof(src)));
+        for (size_t k = 0; k < COUNT(chunks); ++k) {
+            qr_voice_reset(&state);
+            memcpy(split, src, sizeof(src));
+            for (size_t pos = 0; pos < COUNT(split); pos += chunks[k]) {
+                size_t left = COUNT(split) - pos;
+                qr_voice_filter(profile, &state, split + pos, chunks[k] < left ? chunks[k] : left);
+            }
+            CHECK(!memcmp(full, split, sizeof(full)));
+        }
+        qr_voice_reset(&state);
+        memset(split, 0, sizeof(split));
+        qr_voice_filter(profile, &state, split, COUNT(split));
+        const int16_t silence[COUNT(split)] = {0};
+        CHECK(!memcmp(split, silence, sizeof(split)));
+        split[0] = 8192;
+        qr_voice_filter(profile, &state, split, COUNT(split));
+        CHECK(split[0] != 0 && memcmp(split + 1, silence + 1, sizeof(split) - sizeof(split[0])));
+        // One 16 ms drain block must suffice even after a full-scale impulse.
+        qr_voice_reset(&state);
+        memset(split, 0, sizeof(split));
+        split[0] = INT16_MAX;
+        qr_voice_filter(profile, &state, split, COUNT(split));
+        CHECK(!memcmp(split + 256, silence + 256, sizeof(split) - 256 * sizeof(split[0])));
+    }
+}
+
 static void check_stream_resampling(void)
 {
     int16_t src[24000], expected[16000], actual[16001];
@@ -226,6 +309,52 @@ static void check_reference(void)
     CHECK(!qr_above_threshold(extrema, 0, 0));
 }
 
+static void check_wake_queue(void)
+{
+    int16_t storage[7], out[5];
+    const int16_t stereo[] = {1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8};
+    qr_wake_queue_t q = {.ring = {.pcm = storage, .capacity = COUNT(storage)}};
+    qr_wake_reset(&q, true);
+    uint32_t first = q.epoch;
+    qr_wake_push(&q, stereo, 3);
+    qr_wake_push(&q, stereo + 6, 3);
+    CHECK(q.ring.count == 6 && qr_pcm_read(&q.ring, out, 5) == 5);
+    CHECK(out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 4 && out[4] == 5);
+    qr_wake_push(&q, stereo + 12, 2);
+    CHECK(qr_pcm_read(&q.ring, out, 3) == 3 && out[0] == 6 && out[1] == 7 && out[2] == 8);
+    qr_wake_push(&q, stereo, 6);
+    qr_wake_push(&q, stereo + 4, 2);
+    CHECK(q.ring.count == 2 && !qr_wake_latch(&q, first));
+    CHECK(qr_pcm_read(&q.ring, out, 2) == 2 && out[0] == 3 && out[1] == 4);
+    qr_wake_push(&q, stereo, 8);
+    CHECK(!q.ring.count && q.armed);
+    uint32_t epoch = q.epoch;
+    qr_wake_push(&q, stereo, 3);
+    CHECK(qr_wake_latch(&q, epoch) && q.pending && !q.armed && !q.ring.count);
+    qr_wake_push(&q, stereo, 3);
+    CHECK(!qr_wake_latch(&q, epoch) && !q.ring.count && q.pending);
+    qr_wake_reset(&q, false);
+    CHECK(!q.pending && !qr_wake_latch(&q, q.epoch));
+    qr_wake_reset(&q, true);
+    CHECK(!qr_wake_latch(&q, epoch) && qr_wake_latch(&q, q.epoch));
+}
+
+static void check_ready_cue(void)
+{
+    int16_t all[QR_CUE_SAMPLES + 2], blocks[QR_CUE_SAMPLES];
+    qr_ready_cue(all, COUNT(all), 0);
+    for (size_t i = 0; i < COUNT(blocks); i += 256) {
+        qr_ready_cue(blocks + i, 256, i);
+    }
+    CHECK(!memcmp(all, blocks, sizeof(blocks)));
+    CHECK(!all[0] && !all[QR_CUE_SAMPLES - 1] && !all[QR_CUE_SAMPLES] && !all[QR_CUE_SAMPLES + 1]);
+    CHECK(all[4] > 0 && all[4] < all[260] && all[260] == 1024);
+    CHECK(all[QR_CUE_SAMPLES - 4] < 0 && all[QR_CUE_SAMPLES - 4] > -32);
+    for (size_t i = 0; i < COUNT(blocks); ++i) {
+        CHECK(abs(all[i]) <= 1024);
+    }
+}
+
 static void check_audio_health(void)
 {
     qr_audio_health_t health = {0};
@@ -269,8 +398,306 @@ static void check_audio_health(void)
     CHECK(!atomic_load(&health.faults));
 }
 
+// Deterministic timing stress, not a recording. Each packet carries its absolute
+// sample position so a repeated, skipped or reordered block fails the replay.
+static const unsigned gaps_ms[] = {418, 648, 658, 1072};
+enum trace { RECOVER, SLOW, FAST };
+
+// A zero rate uses the former fixed gates at 24 kHz for a side-by-side baseline.
+static unsigned replay_down(enum trace trace, unsigned seconds, size_t rebuffer, unsigned phase, unsigned rate)
+{
+    static const unsigned duration[] = {32, 64, 160, 320, 96, 192, 128, 224};
+    static int16_t storage[QR_CLOUD_RATE * QR_PLAYBACK_SECONDS], delta[320 * 24], block[384];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = QR_CLOUD_RATE * seconds},
+                     .prebuffer = QR_PREBUFFER_SAMPLES, .rebuffer = rebuffer};
+    if (rate) {
+        CHECK(qr_jitter_configure(&j, rate));
+    }
+    const size_t per_ms = rate ? rate / 1000 : 24;
+    const size_t tick = per_ms * 16;
+    CHECK(j.ring.capacity <= COUNT(storage));
+    unsigned packet = 0, due = 0, nominal = 0, silent = 0, first = 0;
+    unsigned gap = 0, longest = 0;
+    size_t sent = 0, played = 0, peak = 0;
+    bool end = false;
+    for (unsigned ms = 0; ms < 90000 && !end; ms += 16) {
+        while (packet < 240 && due <= ms) {
+            unsigned length = duration[packet % COUNT(duration)];
+            size_t samples = packet == 239 ? 113 : length * per_ms;
+            for (size_t i = 0; i < samples; ++i) {
+                delta[i] = (int16_t)((sent + i) % 30001);
+            }
+            if (!qr_jitter_push(&j, delta, samples)) {
+                CHECK(trace == FAST && j.ring.count + samples > j.ring.capacity);
+                printf("down fast %us overflow at %ums\n", seconds, ms);
+                return UINT_MAX;
+            }
+            sent += samples;
+            if (j.ring.count > peak) {
+                peak = j.ring.count;
+            }
+            nominal += length;
+            ++packet;
+            if (trace == FAST) {
+                due = nominal * 2 / 3;
+            } else if (packet % 8 == 0) {
+                due += gaps_ms[(phase + packet / 8 - 1) % COUNT(gaps_ms)];
+            } else if (trace == RECOVER) {
+                // Several delayed deltas can arrive in one playback tick.
+                due = nominal > due ? nominal : due;
+            } else {
+                due += length;
+            }
+            j.finished = packet == 240;
+        }
+        size_t got = qr_jitter_pull(&j, block, tick, &end);
+        if (got) {
+            if (!played) {
+                first = ms;
+            }
+            gap = 0;
+        } else if (played) {
+            silent += 16;
+            gap += 16;
+            if (gap > longest) {
+                longest = gap;
+            }
+        }
+        CHECK(!got || got == (end ? 113 : tick));
+        for (size_t i = 0; i < got; ++i) {
+            if (block[i] != (int16_t)((played + i) % 30001)) {
+                CHECK(false);
+            }
+        }
+        played += got;
+    }
+    CHECK(end && sent == played && packet == 240 && !j.ring.count);
+    if (trace == RECOVER) {
+        CHECK(first == 1424 && !silent);
+    } else if (trace == SLOW) {
+        static const unsigned first_ms[] = {1456, 1680, 1696, 2096};
+        CHECK(first == first_ms[phase] && longest <= (rate ? 2416u : 3000u) && silent <= 13400);
+    }
+    printf("down trace=%d phase=%u hz=%u resume=%zums first=%ums peak=%zums stalls=%u silence=%ums worst=%ums\n",
+           trace, phase, rate, (j.rebuffer ? j.rebuffer : j.prebuffer) / per_ms, first, peak / per_ms,
+           (unsigned)j.underflows, silent, longest);
+    return j.underflows;
+}
+
+static unsigned replay_up(unsigned frames, bool severe)
+{
+    static int16_t storage[512 * QR_UPLINK_FRAMES], frame[512];
+    qr_pcm_ring_t q = {.pcm = storage, .capacity = frames * COUNT(frame)};
+    CHECK(q.capacity <= COUNT(storage));
+    uint32_t dropped = 0;
+    unsigned produced = 0, read = 0, peak = 0;
+    for (unsigned ms = 0; ms < 32768; ms += 16) {
+        if (!(ms % 32)) {
+            frame[0] = frame[511] = (int16_t)produced++;
+            CHECK(qr_frame_push(&q, frame, COUNT(frame), &dropped));
+            if (q.count / COUNT(frame) > peak) {
+                peak = q.count / COUNT(frame);
+            }
+        }
+        unsigned stall = severe ? 2080 : gaps_ms[(ms / 4096) % COUNT(gaps_ms)];
+        if (ms % 4096 < stall) {
+            continue;
+        }
+        // A sender recovering from a stall can take a 64 ms pair per tick.
+        for (unsigned i = 0; i < 2 && q.count; ++i) {
+            CHECK(qr_pcm_read(&q, frame, COUNT(frame)) == COUNT(frame));
+            CHECK(frame[0] == (int16_t)(read + dropped) && frame[511] == frame[0]);
+            ++read;
+        }
+    }
+    CHECK(read + dropped == produced && !q.count);
+    // Disconnect during a backlog. A later session must observe only its own PCM.
+    CHECK(qr_frame_push(&q, frame, COUNT(frame), &dropped));
+    qr_pcm_clear(&q);
+    frame[0] = -1;
+    CHECK(qr_frame_push(&q, frame, COUNT(frame), &dropped));
+    CHECK(qr_pcm_read(&q, frame, COUNT(frame)) == COUNT(frame) && frame[0] == -1 && !q.count);
+    printf("up frames=%u severe=%d peak=%u drops=%u/%u\n", frames, severe, peak, (unsigned)dropped, produced);
+    return dropped;
+}
+
+static void check_turn_boundaries(void)
+{
+    int16_t storage[24], in[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9}, out[4];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}, .prebuffer = 8, .rebuffer = 12};
+    bool end;
+    for (unsigned i = 1; i <= 2; ++i) {
+        CHECK(qr_jitter_push(&j, in, 8));
+        CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
+        CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
+        CHECK(!qr_jitter_pull(&j, out, 4, &end) && j.underflows == i && !end);
+    }
+    CHECK(qr_jitter_push(&j, in, 9));
+    CHECK(!qr_jitter_pull(&j, out, 4, &end) && !end);
+    CHECK(qr_jitter_push(&j, in, 3));
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end);
+    CHECK(!qr_jitter_pull(&j, out, 4, &end) && j.underflows == 3 && !end);
+    CHECK(qr_jitter_push(&j, in, 9));
+    // A tool finishes the first stream and adds a follow-up before playback runs.
+    j.finished = true;
+    j.underflows = 0;
+    CHECK(!qr_jitter_push(&j, in, 16) && j.finished);
+    CHECK(qr_jitter_push(&j, in + 1, 2));
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end && out[0] == 1);
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && !end && out[3] == 8);
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 1 && end && out[0] == 9);
+    CHECK(!qr_jitter_pull(&j, out, 4, &end) && !end && !j.underflows);
+    CHECK(qr_jitter_push(&j, in + 3, 6));
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && out[0] == 2 && !end);
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 4 && out[3] == 9 && !end);
+    // Exactly aligned finish must still signal a filter flush before new PCM.
+    j.finished = true;
+    CHECK(qr_jitter_push(&j, in, 1));
+    CHECK(!qr_jitter_pull(&j, out, 4, &end) && end && !j.underflows);
+    j.finished = true;
+    CHECK(qr_jitter_push(&j, in, 8));
+    qr_jitter_reset(&j); // VAD cancellation discards both the tail and its successor.
+    CHECK(!j.draining && !j.stalls && !j.ring.count && !j.finished);
+    CHECK(qr_jitter_push(&j, in + 7, 2));
+    j.finished = true;
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 2 && end && out[0] == 8 && out[1] == 9);
+    CHECK(!qr_jitter_pull(&j, out, 4, &end) && !end && !j.underflows);
+    // Two complete short turns queued before the next tick must both bypass startup.
+    CHECK(qr_jitter_push(&j, in, 1));
+    j.finished = true;
+    CHECK(qr_jitter_push(&j, in + 1, 1));
+    j.finished = true;
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 1 && end && out[0] == 1);
+    CHECK(qr_jitter_pull(&j, out, 4, &end) == 1 && end && out[0] == 2);
+    CHECK(!j.ring.count && !j.underflows && !j.finished);
+}
+
+static void check_rate_gates(unsigned rate)
+{
+    static int16_t storage[QR_REBUFFER_SAMPLES], pcm[QR_REBUFFER_SAMPLES], out[QR_CLOUD_BLOCK];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}};
+    CHECK(!qr_jitter_configure(&j, 0) && !qr_jitter_configure(&j, 22050));
+    CHECK(qr_jitter_configure(&j, rate));
+    const size_t block = rate * 16 / 1000;
+    CHECK(j.block == block && j.prebuffer == 80 * block && j.rebuffer == 135 * block);
+    bool end;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        CHECK(qr_jitter_push(&j, pcm, 80 * block - 1));
+        CHECK(!qr_jitter_pull(&j, out, block, &end) && !end);
+        CHECK(qr_jitter_push(&j, pcm, 1));
+        for (unsigned k = 0; k < 80; ++k) {
+            CHECK(qr_jitter_pull(&j, out, block, &end) == block && !end);
+        }
+        CHECK(!qr_jitter_pull(&j, out, block, &end) && j.wait_blocks == 1);
+    }
+    CHECK(qr_jitter_push(&j, pcm, 100 * block - 1));
+    for (unsigned k = 1; k < 32; ++k) {
+        CHECK(!qr_jitter_pull(&j, out, block, &end));
+    }
+    CHECK(qr_jitter_push(&j, pcm, 1) && j.wait_blocks == 32);
+    for (unsigned k = 0; k < 100; ++k) {
+        CHECK(qr_jitter_pull(&j, out, block, &end) == block && !end);
+    }
+    for (unsigned k = 0; k < 33; ++k) {
+        CHECK(!qr_jitter_pull(&j, out, block, &end));
+    }
+    CHECK(qr_jitter_push(&j, pcm, 100 * block));
+    for (unsigned k = 33; k < 140; ++k) {
+        CHECK(!qr_jitter_pull(&j, out, block, &end));
+    }
+    CHECK(j.wait_blocks == 140 && qr_jitter_pull(&j, out, block, &end) == block);
+    CHECK(!j.wait_blocks && j.underflows == 3);
+    j.finished = true;
+    CHECK(qr_jitter_push(&j, pcm, 1) && j.draining);
+    CHECK(qr_jitter_configure(&j, rate == QR_NATIVE_RATE ? QR_CLOUD_RATE : QR_NATIVE_RATE));
+    CHECK(!j.draining && !j.finished && !j.playing && !j.stalls && !j.wait_blocks &&
+          !j.ring.count && !j.underflows && j.block != block);
+    CHECK(qr_jitter_push(&j, pcm, 1));
+    j.finished = true;
+    CHECK(qr_jitter_pull(&j, out, j.block, &end) == 1 && end);
+}
+
+static void check_render(unsigned rate, const qr_voice_profile_t *profile)
+{
+    const size_t block = rate * 16 / 1000;
+    int16_t src[QR_CLOUD_BLOCK], dst[QR_NATIVE_BLOCK + 1], expected[QR_NATIVE_BLOCK];
+    int16_t ref[QR_NATIVE_BLOCK], mr[QR_NATIVE_BLOCK * 2] = {0};
+    qr_pcm_ring_t q = {.pcm = ref, .capacity = COUNT(ref)};
+    const size_t tails[] = {1, block - 1, block};
+    for (size_t t = 0; t < COUNT(tails); ++t) {
+        qr_playback_dsp_t s = {0};
+        qr_resampler_t fir = {0};
+        qr_voice_state_t eq = {0};
+        for (unsigned k = 0; k < 3; ++k) {
+            size_t count = k == 0 ? block : (k == 1 ? tails[t] : 0);
+            unsigned gain = k == 0 ? 100 : 35;
+            for (size_t i = 0; i < block; ++i) {
+                src[i] = (int16_t)((int)((i * 1531u) % 65536u) - 32768);
+            }
+            dst[QR_NATIVE_BLOCK] = 1234;
+            qr_render_block(&s, profile, src, block, count, k == 1, dst, gain);
+            CHECK(dst[QR_NATIVE_BLOCK] == 1234 && s.active == (k == 0));
+            CHECK(s.flush == (k == 1 && (profile || (rate == QR_CLOUD_RATE && t != 0))));
+            for (size_t i = count; i < block; ++i) {
+                CHECK(!src[i]);
+            }
+            if (rate == QR_CLOUD_RATE) {
+                CHECK(qr_resample_24_to_16(&fir, src, block, expected, gain) == COUNT(expected));
+            } else {
+                for (size_t i = 0; i < block; ++i) {
+                    expected[i] = (int32_t)src[i] * (int32_t)gain / 100;
+                }
+                CHECK(!memcmp(&s.filter, &fir, sizeof(fir)));
+            }
+            qr_voice_filter(profile, &eq, expected, COUNT(expected));
+            if (k && !s.flush) {
+                qr_voice_reset(&eq);
+            }
+            CHECK(!memcmp(expected, dst, sizeof(expected)));
+            qr_ref_write(&q, dst, COUNT(expected), q.capacity);
+            qr_ref_read(&q, mr, COUNT(expected));
+            for (size_t i = 0; i < COUNT(expected); ++i) {
+                CHECK(mr[2 * i + 1] == expected[i] && !mr[2 * i]);
+            }
+        }
+        CHECK(!memcmp(&s.eq, &eq, sizeof(eq)));
+        // A missing tick drains the filter now, never requests another flush tick.
+        qr_render_block(&s, profile, src, block, block, false, dst, 35);
+        qr_render_block(&s, profile, src, block, 0, false, dst, 35);
+        CHECK(!s.active && !s.flush);
+    }
+}
+
 int main(void)
 {
+    check_turn_boundaries();
+    CHECK(replay_up(8, false) == 118);
+    CHECK(replay_up(QR_UPLINK_FRAMES, false) == 0);
+    CHECK(replay_up(QR_UPLINK_FRAMES, true) == 208);
+    CHECK(replay_down(RECOVER, 12, 0, 0, 0) == 0);
+    CHECK(replay_down(FAST, 12, 0, 0, 0) == UINT_MAX);
+    for (unsigned phase = 0; phase < COUNT(gaps_ms); ++phase) {
+        CHECK(replay_down(SLOW, 12, 0, phase, 0) == 7);
+        CHECK(replay_down(SLOW, QR_PLAYBACK_SECONDS, QR_REBUFFER_SAMPLES, phase, 0) == 5);
+    }
+    const unsigned rates[] = {QR_NATIVE_RATE, QR_CLOUD_RATE};
+    for (size_t i = 0; i < COUNT(rates); ++i) {
+        check_rate_gates(rates[i]);
+        check_render(rates[i], NULL);
+        check_render(rates[i], qr_voice_select("Serena"));
+        check_render(rates[i], qr_voice_select("xuxiaoqiao_v3.1"));
+        CHECK(replay_down(RECOVER, QR_PLAYBACK_SECONDS, 0, 0, rates[i]) == 0);
+        CHECK(replay_down(FAST, QR_PLAYBACK_SECONDS, 0, 0, rates[i]) == 0);
+        for (unsigned phase = 0; phase < COUNT(gaps_ms); ++phase) {
+            CHECK(replay_down(SLOW, QR_PLAYBACK_SECONDS, 0, phase, rates[i]) <= 6);
+        }
+    }
+    check_voice_filter();
+    check_voice_profiles();
+    check_wake_queue();
+    check_ready_cue();
     check_audio_health();
     check_stream_resampling();
     check_gain_and_filter();

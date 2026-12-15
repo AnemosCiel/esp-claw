@@ -29,7 +29,8 @@ static struct {
 void qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len)
 {
     portENTER_CRITICAL(&s_service.lock);
-    qr_audio_handle_t audio = strcmp(s_service.state, "ready") == 0 ? s_service.audio : NULL;
+    bool sleeping = strcmp(s_service.state, "sleeping") == 0;
+    qr_audio_handle_t audio = (sleeping || strcmp(s_service.state, "ready") == 0) ? s_service.audio : NULL;
     if (state && state_len) {
         strlcpy(state, s_service.state, state_len);
     }
@@ -45,7 +46,9 @@ void qr_status_get(char *state, size_t state_len, char *reason, size_t reason_le
             strlcpy(state, "error", state_len);
         }
         if (reason && reason_len) {
-            strlcpy(reason, "Audio I/O or AEC failure. Check ES8311 and I2S. Restart if it persists", reason_len);
+            strlcpy(reason, sleeping ? "Offline wake audio failure. Check microphone, ES8311 and I2S"
+                                     : "Audio I/O or AEC failure. Check ES8311 and I2S. Restart if it persists",
+                    reason_len);
         }
     }
 }
@@ -60,9 +63,10 @@ void qr_status_set(const char *state, const char *reason)
 
 static void free_config(qr_config_t *cfg)
 {
-    volatile char *key = cfg->api_key;
-    for (size_t i = 0; i < sizeof(cfg->api_key); ++i) {
-        key[i] = 0;
+    // Signed enrollment links can also contain private credentials.
+    volatile unsigned char *bytes = (volatile unsigned char *)cfg;
+    for (size_t i = 0; i < sizeof(*cfg); ++i) {
+        bytes[i] = 0;
     }
     free(cfg);
 }
@@ -88,11 +92,17 @@ esp_err_t qwen_realtime_start(void)
     } else if (qr_config_needs_workspace(cfg)) {
         qr_status_set("error", "Use the workspace-specific MaaS WSS endpoint for Qwen 3.8");
     } else {
-        qr_status_set("standby", "Starting ES8311 and AEC");
+        qr_status_set("standby", "Starting offline wake model, ES8311 and AEC");
         qr_audio_handle_t audio = NULL;
-        err = qr_audio_start(&audio);
+        err = qr_audio_start(&audio, cfg->voice);
         if (err != ESP_OK) {
-            qr_status_set("error", "ES8311 or AEC initialization failed");
+            const char *reason = "Offline wake model, ES8311 or AEC initialization failed. Check the device log";
+            if (err == ESP_ERR_NO_MEM) {
+                reason = "Insufficient memory for offline wake model, ES8311 or AEC. Check PSRAM";
+            } else if (err == ESP_ERR_INVALID_CRC) {
+                reason = "Offline wake model decompression failed. Check the firmware image";
+            }
+            qr_status_set("error", reason);
         } else {
             err = qr_net_start(cfg, audio);
             if (err == ESP_OK) {

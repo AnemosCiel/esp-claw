@@ -3,10 +3,26 @@ if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME)
     idf_component_register(
         SRC_DIRS "." "audio" "net" "config"
         INCLUDE_DIRS "include" "config"
-        PRIV_INCLUDE_DIRS "audio" "net" "../../boards/espressif/esp32_s31_coreboard1"
-        PRIV_REQUIRES nvs_flash esp_timer esp_event esp_netif mbedtls tcp_transport
-                      esp_driver_i2c esp_driver_i2s esp_driver_gpio
+        PRIV_INCLUDE_DIRS "." "audio" "net" "../../boards/espressif/esp32_s31_coreboard1"
+        PRIV_REQUIRES nvs_flash esp_timer esp_event esp_netif esp_wifi mbedtls tcp_transport
+                      esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_rmt esp_board_manager
     )
 else()
     idf_component_register()
+endif()
+
+if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    # Keep the existing OTA layout. ESP-SR's default model partition is not used.
+    idf_component_get_property(sr_dir espressif__esp-sr COMPONENT_DIR)
+    idf_build_get_property(python PYTHON)
+    set(wake_bin "${CMAKE_CURRENT_BINARY_DIR}/qr_mn7.z")
+    set(pack_script "${CMAKE_CURRENT_SOURCE_DIR}/audio/pack_wake.py")
+    file(GLOB wake_files CONFIGURE_DEPENDS
+        "${sr_dir}/model/multinet_model/mn7_cn/*"
+        "${sr_dir}/model/multinet_model/fst/*")
+    add_custom_command(OUTPUT "${wake_bin}"
+        COMMAND "${python}" -B "${pack_script}" "${sr_dir}" "${wake_bin}"
+        DEPENDS "${pack_script}" "${sr_dir}/model/pack_model.py" "${sr_dir}/LICENSE" ${wake_files}
+        VERBATIM)
+    target_add_binary_data(${COMPONENT_LIB} "${wake_bin}" BINARY)
 endif()

@@ -8,14 +8,16 @@
 #include "qr_protocol.h"
 
 #define CHECK(condition) do { \
-    ++checks; \
+    if (!soak_session) ++checks; \
     if (!(condition)) { \
+        if (soak_session) fprintf(stderr, "soak session=%u turn=%u\n", soak_session, soak_turn); \
         fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
         exit(EXIT_FAILURE); \
     } \
 } while (0)
 
 static unsigned checks;
+static unsigned soak_session, soak_turn;
 static char message[QR_MESSAGE_MAX + 1];
 static char source[QR_MESSAGE_MAX + 1];
 
@@ -91,6 +93,8 @@ static void xSemaphoreGive(SemaphoreHandle_t lock)
 
 static int64_t esp_timer_get_time(void) { return now_us; }
 static bool qr_nonblock(int fd) { return fd == 7; }
+static bool no_nodelay;
+static bool qr_nodelay(int fd) { return fd == 7 && !no_nodelay; }
 static int esp_transport_get_socket(esp_transport_handle_t t) { return t == &tls ? 7 : -1; }
 static void *esp_transport_get_context_data(esp_transport_handle_t t) { return t->context; }
 static int esp_transport_set_context_data(esp_transport_handle_t t, void *ctx)
@@ -148,6 +152,57 @@ static int esp_transport_write(esp_transport_handle_t t, const char *buf, int le
 }
 
 #include "qr_transport.h"
+
+typedef enum { WIFI_PS_NONE, WIFI_PS_MIN_MODEM, WIFI_PS_MAX_MODEM } wifi_ps_type_t;
+static wifi_ps_type_t wifi_policy;
+static bool fail_wifi_read, fail_wifi_write;
+static unsigned wifi_writes;
+static int esp_wifi_get_ps(wifi_ps_type_t *out)
+{
+    *out = wifi_policy;
+    return fail_wifi_read ? -1 : ESP_OK;
+}
+static int esp_wifi_set_ps(wifi_ps_type_t mode)
+{
+    ++wifi_writes;
+    if (fail_wifi_write) {
+        return -1;
+    }
+    wifi_policy = mode;
+    return ESP_OK;
+}
+#include "qr_latency.h"
+
+static void latency(void)
+{
+    qr_wifi_lease_t lease = {0};
+    CHECK(qr_wifi_begin(&lease) && !lease.changed);
+    CHECK(qr_wifi_end(&lease) && !wifi_writes);
+    wifi_policy = WIFI_PS_MIN_MODEM;
+    CHECK(qr_wifi_begin(&lease) && lease.changed && wifi_policy == WIFI_PS_NONE);
+    CHECK(qr_wifi_end(&lease) && wifi_policy == WIFI_PS_MIN_MODEM && wifi_writes == 2);
+    CHECK(qr_wifi_end(&lease) && wifi_writes == 2);
+    CHECK(qr_wifi_begin(&lease));
+    wifi_policy = WIFI_PS_MAX_MODEM; // a different owner changed the policy
+    CHECK(qr_wifi_end(&lease) && wifi_policy == WIFI_PS_MAX_MODEM && wifi_writes == 3);
+    fail_wifi_read = true;
+    CHECK(!qr_wifi_begin(&lease) && qr_wifi_end(&lease) && wifi_writes == 3);
+    fail_wifi_read = false;
+    fail_wifi_write = true;
+    CHECK(!qr_wifi_begin(&lease) && qr_wifi_end(&lease) && wifi_policy == WIFI_PS_MAX_MODEM);
+    fail_wifi_write = false;
+    CHECK(qr_wifi_begin(&lease));
+    fail_wifi_write = true;
+    CHECK(!qr_wifi_end(&lease) && lease.changed);
+    fail_wifi_write = false;
+    CHECK(qr_wifi_end(&lease) && !lease.changed && wifi_policy == WIFI_PS_MAX_MODEM);
+    atomic_uint peak = 0;
+    qr_record_peak(&peak, 3001);
+    qr_record_peak(&peak, 2000);
+    CHECK(atomic_exchange(&peak, 0) == 4);
+    qr_record_peak(&peak, 1500000);
+    CHECK(atomic_load(&peak) == 1500);
+}
 
 #ifdef _WIN32
 static DWORD WINAPI tx_worker(void *arg)
@@ -226,23 +281,30 @@ static void transport(void)
     CHECK(qr_tls_bind(&session_fault));
     CHECK(gate.context == tls.context);
     CHECK(gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(qr_link.nodelay);
     CHECK(gate.connect(&gate, "redirect", 443, 8000) < 0);
     CHECK(qr_link.redirected && connects == 1 && writes == 0);
     CHECK(gate.close(&gate) == 0);
     CHECK(gate.context == &native_context && gate.write(&gate, "x", 1, 1500) < 0);
 
     CHECK(qr_tls_bind(&session_fault));
+    no_nodelay = true;
     CHECK(!qr_link.redirected && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(!qr_link.nodelay);
+    no_nodelay = false;
     CHECK(gate.poll_read(&gate, 1000) == 0); // healthy idle
+    CHECK(!atomic_load(&qr_link.rx_timeout));
     CHECK(!qr_link.deadline_us);
     available = 4096;
     int64_t start = now_us;
     CHECK(gate.read(&gate, message, 4096, 8000) == 4096);
     CHECK(gate.read(&gate, message, 4096, 8000) < 0); // stalled payload, never zero
     CHECK(now_us - start == 8000000);
+    CHECK(atomic_load(&qr_link.rx_timeout));
     CHECK(gate.close(&gate) == 0 && gate.read(&gate, message, 1, 8000) < 0);
 
     CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(!atomic_load(&qr_link.rx_timeout));
     next_chunk_ms = 200;
     start = now_us;
     qr_fragment_t f = {0};
@@ -352,9 +414,11 @@ static void write_retries(void)
     tx.accepted = 0;
     CHECK(gate.write(&gate, tx.base, 7, 1500) < 0);
     CHECK(tx.calls == 2 && tx.accepted == 1 && now_us - start == 1500000);
+    CHECK(atomic_load(&qr_link.tx_timeout));
     CHECK(atomic_load(&qr_link.stopped) && !atomic_load(&qr_link.tx_pending));
 
     begin_write("ping");
+    CHECK(!atomic_load(&qr_link.tx_timeout));
     tx.result[0] = 4;
     CHECK(gate.poll_write(&gate, 1500) == 1);
     CHECK(gate.write(&gate, tx.base, 4, 1500) == 4);
@@ -386,12 +450,45 @@ static void write_retries(void)
     tx.result[0] = -123;
     CHECK(gate.write(&gate, tx.base, tx.length, 1500) < 0);
     CHECK(tx.calls == 1 && !tx.waits && !atomic_load(&qr_link.tx_pending));
+    CHECK(!atomic_load(&qr_link.tx_timeout));
     begin_write("late");
     tx.result[0] = 4;
     tx.cost_ms = 1501;
     CHECK(gate.write(&gate, tx.base, tx.length, 1500) < 0 && tx.calls == 1);
     CHECK(gate.close(&gate) == 0 && !atomic_load(&io));
     tx.base = NULL;
+}
+
+static void slow_reconnect(void)
+{
+    qr_retry_t retry = {0};
+    qr_dialog_t dialog = {0};
+    int64_t wake = now_us;
+    qr_dialog_wake(&dialog, wake);
+    available = next_chunk_ms = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(qr_dialog_poll(&dialog, now_us, false, false));
+        CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
+        CHECK(!qr_link.deadline_us && !qr_link.tx_deadline_us);
+        CHECK(!atomic_load(&qr_link.rx_timeout) && !atomic_load(&qr_link.tx_timeout));
+        CHECK(gate.read(&gate, message, 4096, 8000) < 0);
+        CHECK(atomic_load(&qr_link.rx_timeout) && gate.close(&gate) == 0);
+        if (i < 2) {
+            now_us += qr_retry_delay(&retry, NET_LINK, false) * 1000000LL;
+        }
+    }
+    // 8 + 2 + 8 + 4 + 8 seconds. A late event cannot extend the wake.
+    CHECK(now_us - wake == 30000000);
+    CHECK(qr_receive_deadline(&dialog, now_us, false, false, 0) == NET_SLEEP);
+    CHECK(!qr_dialog_poll(&dialog, now_us + 1, true, true));
+    qr_dialog_wake(&dialog, now_us);
+    CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(!atomic_load(&qr_link.rx_timeout) && !qr_link.deadline_us);
+    int64_t deadline = now_us + 20000000;
+    CHECK(qr_receive_deadline(&dialog, deadline - 1, false, false, deadline) == NET_OK);
+    CHECK(qr_receive_deadline(&dialog, deadline, false, false, deadline) == NET_HANDSHAKE);
+    CHECK(qr_receive_deadline(&dialog, deadline, false, false, 0) == NET_OK);
+    CHECK(gate.close(&gate) == 0);
 }
 
 static void fragments(void)
@@ -443,11 +540,11 @@ static void update(void)
 {
     const char *advanced = "qwen3.8-omni-flash-realtime";
     const char *standard = "qwen3.5-omni-flash-realtime";
-    CHECK(!qr_session_update(message, 10, advanced, "Tina", "semantic_vad"));
-    CHECK(!qr_session_update(message, sizeof(message), advanced, "Tina\"", "semantic_vad"));
-    CHECK(!qr_session_update(message, sizeof(message), advanced, "Tina", "manual"));
-    CHECK(!qr_session_update(message, sizeof(message), NULL, "Tina", "server_vad"));
-    CHECK(qr_session_update(message, sizeof(message), advanced, "Tina", "semantic_vad"));
+    CHECK(!qr_session_update(message, 10, advanced, "Tina", "semantic_vad", ""));
+    CHECK(!qr_session_update(message, sizeof(message), advanced, "Tina\"", "semantic_vad", ""));
+    CHECK(!qr_session_update(message, sizeof(message), advanced, "Tina", "manual", ""));
+    CHECK(!qr_session_update(message, sizeof(message), NULL, "Tina", "server_vad", ""));
+    CHECK(qr_session_update(message, sizeof(message), advanced, "Tina", "semantic_vad", ""));
     cJSON *root = cJSON_Parse(message);
     ASSERT_STR(root, "type", "session.update");
     cJSON *session = ITEM(root, "session");
@@ -470,11 +567,22 @@ static void update(void)
     ASSERT_STR(out, "type", "pcm");
     CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == 24000);
     cJSON_Delete(root);
-    CHECK(qr_session_update(message, sizeof(message), standard, "Tina", "server_vad"));
+    CHECK(qr_session_update(message, QR_UPDATE_CAP, standard, "Tina", "server_vad", ""));
     root = cJSON_Parse(message);
     session = ITEM(root, "session");
     ASSERT_STR(session, "voice", "Tina");
     ASSERT_STR(ITEM(session, "turn_detection"), "type", "server_vad");
+    CHECK(cJSON_GetNumberValue(ITEM(ITEM(session, "turn_detection"), "silence_duration_ms")) == 650);
+    CHECK(!ITEM(ITEM(session, "turn_detection"), "idle_timeout_ms"));
+    CHECK(strstr(cJSON_GetStringValue(ITEM(session, "instructions")), "达妮娅"));
+    cJSON *tools = ITEM(session, "tools");
+    CHECK(cJSON_GetArraySize(tools) == 2);
+    ASSERT_STR(cJSON_GetArrayItem(tools, 0), "type", "function");
+    ASSERT_STR(ITEM(cJSON_GetArrayItem(tools, 0), "function"), "name", "end_conversation");
+    cJSON *light = ITEM(cJSON_GetArrayItem(tools, 1), "function");
+    ASSERT_STR(light, "name", "set_light");
+    CHECK(cJSON_GetArraySize(ITEM(ITEM(light, "parameters"), "required")) == 3);
+    CHECK(cJSON_GetArraySize(ITEM(ITEM(light, "parameters"), "properties")) == 3);
     modes = ITEM(session, "modalities");
     CHECK(cJSON_GetArraySize(modes) == 2 && !strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(modes, 1)), "audio"));
     audio = ITEM(session, "audio");
@@ -484,9 +592,9 @@ static void update(void)
     ASSERT_STR(in, "type", "pcm");
     CHECK(cJSON_GetNumberValue(ITEM(in, "sample_rate")) == 16000);
     ASSERT_STR(out, "type", "pcm");
-    CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == 24000);
+    CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == 16000);
     cJSON_Delete(root);
-    CHECK(qr_session_update(message, sizeof(message), standard, "test_voice-1", "server_vad"));
+    CHECK(qr_session_update(message, sizeof(message), standard, "test_voice-1", "server_vad", ""));
 }
 
 static void receive(qr_session_t *s, const char *json, qr_action_t action, const char *value)
@@ -495,6 +603,54 @@ static void receive(qr_session_t *s, const char *json, qr_action_t action, const
     CHECK(qr_session_receive(s, json, strlen(json), &e) == action);
     CHECK(!value || (e.value && !strcmp(e.value, value)));
     qr_event_free(&e);
+}
+
+static void output_rates(void)
+{
+    const char *models[] = {"qwen3.5-omni-flash-realtime", "qwen3.5-omni-plus-realtime",
+                            "qwen3.8-omni-flash-realtime", "qwen3.5-omni-flash-realtime-other"};
+    const char *echo16 = "{\"type\":\"session.updated\",\"session\":{\"output_audio_format\":\"pcm\","
+                         "\"audio\":{\"output\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000}}}}}";
+    const char *echo24 = "{\"type\":\"session.updated\",\"session\":{\"audio\":{\"output\":{"
+                         "\"format\":{\"sample_rate\":24000,\"channels\":1,\"sample_format\":\"s16le\"}}}}}";
+    qr_session_t s;
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); ++i) {
+        unsigned requested = i < 2 ? 16000 : 24000;
+        CHECK(qr_session_update(message, QR_UPDATE_CAP, models[i], "Tina", "server_vad", ""));
+        cJSON *root = cJSON_Parse(message);
+        cJSON *out = ITEM(ITEM(ITEM(ITEM(root, "session"), "audio"), "output"), "format");
+        CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == requested);
+        cJSON_Delete(root);
+        qr_session_reset(&s, models[i], false);
+        s.phase = QR_WAIT_UPDATED;
+        receive(&s, i < 2 ? echo24 : echo16, QR_ENABLE, NULL);
+        CHECK(s.output_hz == (i < 2 ? 24000u : 16000u));
+        receive(&s, i < 2 ? echo16 : echo24, QR_INVALID, NULL);
+        CHECK(s.output_hz != requested);
+        qr_session_reset(&s, models[i], false);
+        receive(&s, "{\"type\":\"session.created\"}", QR_UPDATE, NULL);
+        qr_session_update_sent(&s);
+        receive(&s, "{\"type\":\"session.updated\"}", QR_ENABLE, NULL);
+        CHECK(s.output_hz == requested);
+    }
+    const char *invalid[] = {"{\"type\":\"wav\"}", "{\"sample_rate\":16000.5}", "{\"sample_rate\":8000}",
+                             "{\"sample_rate\":\"16000\"}", "{\"sample_rate\":null}", "{\"channels\":2}",
+                             "{\"channel_layout\":\"stereo\"}", "{\"channels\":\"1\"}",
+                             "{\"sample_format\":\"f32le\"}", "{\"sample_rate\":16000,\"sample_rate\":24000}",
+                             "{\"type\":\"pcm\",\"type\":\"pcm\"}", "null", "[]"};
+    qr_session_reset(&s, models[0], false);
+    s.phase = QR_WAIT_UPDATED;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        snprintf(message, sizeof(message), "{\"type\":\"session.updated\",\"session\":{\"output_audio_format\":"
+                 "\"pcm\",\"audio\":{\"output\":{\"format\":%s}}}}", invalid[i]);
+        receive(&s, message, QR_INVALID, NULL);
+        CHECK(!s.updated && s.output_hz == 16000);
+    }
+    receive(&s, "{\"type\":\"session.updated\",\"session\":{\"output_audio_format\":\"wav\"}}", QR_INVALID, NULL);
+    receive(&s, "{\"type\":\"session.updated\",\"session\":{\"audio\":{},\"audio\":{}}}", QR_INVALID, NULL);
+    receive(&s, "{\"type\":\"session.updated\",\"session\":{\"audio\":{\"output\":null}}}", QR_INVALID, NULL);
+    receive(&s, "{\"type\":\"session.updated\",\"session\":{\"output_audio_format\":\"pcm\"}}", QR_ENABLE, NULL);
+    CHECK(s.output_hz == 16000);
 }
 
 static void protocol(void)
@@ -526,7 +682,7 @@ static void protocol(void)
     receive(&s, delta, QR_AUDIO, "AQA=");
     receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"r1\",\"delta\":\"AQ\"}", QR_INVALID, NULL);
     receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"r1\",\"delta\":\"AQA=\\u0000xx\"}", QR_INVALID, NULL);
-    receive(&s, barge, QR_CANCEL, NULL);
+    receive(&s, barge, QR_BARGE, NULL);
     receive(&s, barge, QR_MUTE, NULL);
     receive(&s, begin, QR_IGNORE, NULL);
     receive(&s, delta, QR_IGNORE, NULL);
@@ -543,15 +699,369 @@ static void protocol(void)
     receive(&s, "{\"type\":\"error\",\"error\":{\"code\":\"InvalidApiKey\"}}", QR_AUTH_ERROR, NULL);
     receive(&s, "{\"type\":\"error\",\"error\":{\"code\":\"Throttling\"}}", QR_LIMIT_ERROR, NULL);
     receive(&s, "{\"type\":\"error\",\"error\":{\"event_id\":\"qr_cancel_33\"}}", QR_IGNORE, NULL);
+    receive(&s, "{\"type\":\"error\",\"error\":{\"code\":\"response_cancel_not_active\"}}", QR_IGNORE, NULL);
+    receive(&s, "{\"type\":\"error\",\"error\":{\"event_id\":\"qr_cancel_34\",\"code\":\"Throttling\"}}",
+            QR_LIMIT_ERROR, NULL);
     receive(&s, "{\"type\":\"error\"}", QR_SERVER_ERROR, NULL);
     receive(&s, "{\"type\":\"error\"} trailing", QR_INVALID, NULL);
     receive(&s, "{\"type\":\"error\"", QR_INVALID, NULL);
     receive(&s, "{\"type\":\"error\",\"x\":[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]}", QR_INVALID, NULL);
-    receive(&s, begin, QR_BEGIN, NULL);
-    receive(&s, done, QR_FINISH, NULL);
+    receive(&s, begin, QR_IGNORE, NULL); // old response.created replayed after r2
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"fresh\"}}", QR_BEGIN, NULL);
+    receive(&s, "{\"type\":\"response.done\",\"response\":{\"id\":\"fresh\",\"status\":\"completed\"}}",
+            QR_FINISH, NULL);
     receive(&s, barge, QR_MUTE, NULL);
     receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"r3\"}}", QR_BEGIN, NULL);
     receive(&s, "{\"type\":\"response.done\",\"response\":{\"id\":\"r3\",\"status\":\"cancelled\"}}", QR_MUTE, NULL);
+}
+
+static void inactivity(void)
+{
+    qr_dialog_t d = {0};
+    int64_t t = 8000000000LL;
+    CHECK(!qr_dialog_poll(&d, t, true, true));
+    qr_dialog_wake(&d, t);
+    // Retries, pings and silent mic uploads are never activity.
+    for (int i = 0; i < 30; ++i) {
+        CHECK(qr_dialog_poll(&d, t + i * 1000000LL, false, false));
+    }
+    CHECK(qr_dialog_poll(&d, t + 29999999, false, false));
+    CHECK(!qr_dialog_poll(&d, t + 30000000, false, false));
+    CHECK(!qr_dialog_poll(&d, t + 30000001, true, true));
+    qr_dialog_wake(&d, t);
+    for (int i = 0; i < 6; ++i) {
+        t += 20000000;
+        CHECK(qr_dialog_poll(&d, t, i < 3, i >= 3));
+    }
+    CHECK(qr_dialog_poll(&d, t + 29999999, false, false));
+    CHECK(!qr_dialog_poll(&d, t + 30000000, false, false));
+    qr_dialog_wake(&d, t);
+    d.awake = false;
+    CHECK(!qr_dialog_poll(&d, t + 10000, false, true));
+    qr_dialog_wake(&d, t);
+    CHECK(qr_dialog_poll(&d, t, true, false));
+    CHECK(qr_dialog_poll(&d, t + 119999999, true, false));
+    CHECK(!qr_dialog_poll(&d, t + 120000000, true, false));
+    qr_dialog_wake(&d, t);
+    CHECK(qr_dialog_poll(&d, t, true, false));
+    CHECK(qr_dialog_poll(&d, t + 25000000, false, false));
+    CHECK(qr_dialog_poll(&d, t + 28000000, true, false));
+    CHECK(qr_dialog_poll(&d, t + 125000000, true, false));
+    CHECK(!qr_dialog_poll(&d, t + 125000001, false, false));
+}
+
+static int light_calls, output_calls, resume_calls;
+static bool light_failure, send_failure;
+static uint8_t last_red, last_green, last_blue;
+static char result[64], result_id[QR_ID_CAP];
+
+static bool fake_light(uint8_t r, uint8_t g, uint8_t b)
+{
+    ++light_calls;
+    last_red = r;
+    last_green = g;
+    last_blue = b;
+    return !light_failure;
+}
+
+static bool fake_send(void *ctx, const char *text, size_t size)
+{
+    CHECK(ctx == &light_calls && strlen(text) == size);
+    cJSON *root = cJSON_Parse(text);
+    CHECK(root);
+    if (ITEM(root, "item")) {
+        ASSERT_STR(root, "type", "conversation.item.create");
+        cJSON *item = ITEM(root, "item");
+        ASSERT_STR(item, "type", "function_call_output");
+        snprintf(result, sizeof(result), "%s", cJSON_GetStringValue(ITEM(item, "output")));
+        snprintf(result_id, sizeof(result_id), "%s", cJSON_GetStringValue(ITEM(item, "call_id")));
+        ++output_calls;
+    } else {
+        ASSERT_STR(root, "type", "response.create");
+        ++resume_calls;
+    }
+    cJSON_Delete(root);
+    return !send_failure;
+}
+
+static const char *speech = "{\"type\":\"input_audio_buffer.speech_started\"}";
+static const char *quiet = "{\"type\":\"input_audio_buffer.speech_stopped\"}";
+
+static void new_turn(qr_session_t *s, const char *id)
+{
+    receive(s, speech, s->active ? QR_BARGE : QR_MUTE, NULL);
+    CHECK(s->speaking);
+    receive(s, quiet, QR_SPEECH_END, NULL);
+    CHECK(!s->speaking);
+    snprintf(message, sizeof(message), "{\"type\":\"response.created\",\"response\":{\"id\":\"%s\"}}", id);
+    receive(s, message, QR_BEGIN, NULL);
+}
+
+static void call_event(qr_session_t *s, const char *response, const char *id,
+                       const char *name, const char *args, qr_action_t action)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "type", "response.function_call_arguments.done");
+    cJSON_AddStringToObject(root, "response_id", response);
+    cJSON_AddStringToObject(root, "call_id", id);
+    cJSON_AddStringToObject(root, "name", name);
+    cJSON_AddStringToObject(root, "arguments", args);
+    char *text = cJSON_PrintUnformatted(root);
+    receive(s, text, action, NULL);
+    cJSON_free(text);
+    cJSON_Delete(root);
+}
+
+static void finish_turn(qr_session_t *s, const char *status, qr_action_t action)
+{
+    snprintf(message, sizeof(message), "{\"type\":\"response.done\",\"response\":{"
+             "\"id\":\"%s\",\"status\":\"%s\"}}", s->response_id, status);
+    receive(s, message, action, NULL);
+}
+
+static bool dispatch(qr_session_t *s)
+{
+    return qr_dispatch_tools(s, fake_light, fake_send, &light_calls);
+}
+
+static void tool_flow(void)
+{
+    qr_session_t s = {.phase = QR_READY};
+    const char *color = " { \"blue\": 0, \"green\":17 ,\"red\":255 } ";
+    new_turn(&s, "a");
+    receive(&s, "{\"type\":\"response.audio.done\",\"response_id\":\"a\"}", QR_FINISH, NULL);
+    call_event(&s, "a", "one", "set_light", color, QR_IGNORE);
+    call_event(&s, "a", "one", "set_light", color, QR_IGNORE);
+    CHECK(!dispatch(&s) && !light_calls);
+    receive(&s, "{\"type\":\"response.done\",\"response\":{\"id\":\"a\",\"status\":\"completed\","
+            "\"output\":[{\"type\":\"function_call\",\"name\":\"set_light\",\"call_id\":\"one\","
+            "\"arguments\":\"{\\\"red\\\":255,\\\"green\\\":17,\\\"blue\\\":0}\"}]}}", QR_TOOLS, NULL);
+    CHECK(dispatch(&s) && !dispatch(&s));
+    CHECK(light_calls == 1 && output_calls == 1 && resume_calls == 1);
+    CHECK(last_red == 255 && last_green == 17 && !last_blue);
+    CHECK(!strcmp(result, "{\"ok\":true}") && !strcmp(result_id, "one"));
+    finish_turn(&s, "completed", QR_IGNORE);
+    // A continuation without a new VAD turn cannot autonomously control the board.
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"b\"}}", QR_BEGIN, NULL);
+    call_event(&s, "b", "bad", "end_conversation", "{}", QR_IGNORE);
+    finish_turn(&s, "completed", QR_FINISH);
+    CHECK(!dispatch(&s));
+    new_turn(&s, "c");
+    call_event(&s, "c", "one", "set_light", color, QR_IGNORE);
+    finish_turn(&s, "completed", QR_TOOLS);
+    CHECK(dispatch(&s) && light_calls == 1 && strcmp(result, "{\"ok\":true}"));
+    new_turn(&s, "d");
+    call_event(&s, "d", "old", "end_conversation", "{}", QR_IGNORE);
+    new_turn(&s, "e");
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"d\"}}", QR_IGNORE, NULL);
+    call_event(&s, "d", "late", "end_conversation", "{}", QR_IGNORE);
+    receive(&s, "{\"type\":\"response.done\",\"response\":{\"id\":\"d\",\"status\":\"completed\"}}",
+            QR_IGNORE, NULL);
+    call_event(&s, "e", "two", "set_light", color, QR_IGNORE);
+    call_event(&s, "e", "three", "set_light", "{\"blue\":0,\"red\":0,\"green\":0}", QR_IGNORE);
+    finish_turn(&s, "completed", QR_TOOLS);
+    light_failure = true;
+    CHECK(dispatch(&s) && light_calls == 3 && output_calls == 4 && resume_calls == 3);
+    CHECK(!last_red && !last_green && !last_blue && strstr(result, "light unavailable"));
+    light_failure = false;
+    new_turn(&s, "f");
+    call_event(&s, "f", "four", "set_light", color, QR_IGNORE);
+    finish_turn(&s, "cancelled", QR_MUTE);
+    CHECK(!dispatch(&s));
+    new_turn(&s, "g");
+    call_event(&s, "g", "five", "set_light", color, QR_IGNORE);
+    finish_turn(&s, "failed", QR_SERVER_ERROR);
+    CHECK(!dispatch(&s));
+    new_turn(&s, "h");
+    call_event(&s, "h", "six", "set_light", color, QR_IGNORE);
+    finish_turn(&s, "completed", QR_TOOLS);
+    send_failure = true;
+    CHECK(!dispatch(&s) && light_calls == 4 && resume_calls == 3);
+    send_failure = false;
+    CHECK(!dispatch(&s));
+    new_turn(&s, "i");
+    call_event(&s, "i", "seven", "set_light", color, QR_IGNORE);
+    call_event(&s, "i", "stop", "end_conversation", " { } ", QR_IGNORE);
+    finish_turn(&s, "completed", QR_SLEEP);
+    CHECK(!dispatch(&s) && light_calls == 4);
+    new_turn(&s, "j");
+    receive(&s, "{\"type\":\"response.done\",\"response\":{\"id\":\"j\",\"status\":\"completed\","
+            "\"output\":[{\"type\":\"function_call\",\"name\":\"end_conversation\","
+            "\"call_id\":\"stop2\",\"arguments\":\"{}\"}]}}", QR_SLEEP, NULL);
+}
+
+static void tool_errors(void)
+{
+    qr_session_t s = {.phase = QR_READY};
+    const char *bad[] = {
+        "{}", "{\"red\":0,\"blue\":0}", "{\"red\":256,\"green\":0,\"blue\":0}",
+        "{\"red\":-1,\"green\":0,\"blue\":0}", "{\"red\":0.5,\"green\":0,\"blue\":0}",
+        "{\"red\":1e-999,\"green\":0,\"blue\":0}", "{\"red\":01,\"green\":0,\"blue\":0}",
+        "{\"red\":true,\"green\":0,\"blue\":0}", "{\"red\":\"0\",\"green\":0,\"blue\":0}",
+        "{\"red\":0,\"green\":0,\"blue\":0}junk", "{\"red\":0,\"red\":1,\"green\":0,\"blue\":0}",
+        "{\"red\":0,\"green\":0,\"blue\":0,\"pin\":2}", "{\"red\":0,\"green\":0,\"blue\":0",
+    };
+    int before = light_calls;
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        char id[24];
+        snprintf(id, sizeof(id), "bad_%u", i);
+        new_turn(&s, id);
+        call_event(&s, id, id, "set_light", bad[i], QR_IGNORE);
+        finish_turn(&s, "completed", QR_TOOLS);
+        CHECK(dispatch(&s) && strcmp(result, "{\"ok\":true}"));
+    }
+    new_turn(&s, "invalid");
+    call_event(&s, "invalid", "stop", "end_conversation", "{\"pin\":3}", QR_IGNORE);
+    call_event(&s, "invalid", "unknown", "set_gpio", "{}", QR_IGNORE);
+    memset(source, ' ', 600);
+    strcpy(source + 600, "{}");
+    call_event(&s, "invalid", "large", "end_conversation", source, QR_IGNORE);
+    finish_turn(&s, "completed", QR_TOOLS);
+    CHECK(dispatch(&s) && strcmp(result, "{\"ok\":true}") && light_calls == before);
+    new_turn(&s, "dup");
+    call_event(&s, "dup", "conflict", "end_conversation", "{}", QR_IGNORE);
+    call_event(&s, "dup", "conflict", "set_light", "{}", QR_IGNORE);
+    finish_turn(&s, "completed", QR_TOOLS);
+    CHECK(dispatch(&s) && strcmp(result, "{\"ok\":true}") && light_calls == before);
+    new_turn(&s, "overflow");
+    call_event(&s, "overflow", "a\"b", "end_conversation", "{}", QR_INVALID);
+    for (unsigned i = 0; i <= QR_CALL_LIMIT; ++i) {
+        char id[24];
+        snprintf(id, sizeof(id), "over_%u", i);
+        call_event(&s, "overflow", id, "end_conversation", "{}", i < QR_CALL_LIMIT ? QR_IGNORE : QR_INVALID);
+    }
+    CHECK(!dispatch(&s));
+}
+
+static void voice_update(void)
+{
+    const char *model = "qwen-audio-3.1-realtime-flash";
+    const char *vad = "smart_turn_v2";
+    const char *voice = "longwan_v3.1";
+    char url[1025] = "https://media.example.com/enroll.wav?sig=example%20only&expires=";
+    CHECK(!qr_session_update(message, QR_UPDATE_CAP, model, voice, vad, ""));
+    CHECK(!qr_session_update(message, QR_UPDATE_CAP, model, voice, "server_vad", url));
+    CHECK(!qr_session_update(message, QR_UPDATE_CAP, "qwen3.5-omni-flash-realtime", voice, vad, url));
+    CHECK(!qr_session_update(message, QR_UPDATE_CAP, model, voice, vad, "http://example.com/a"));
+    CHECK(qr_session_update(message, QR_UPDATE_CAP, model, voice, vad, url));
+    cJSON *root = cJSON_Parse(message);
+    cJSON *session = ITEM(root, "session");
+    ASSERT_STR(session, "voice", voice);
+    ASSERT_STR(session, "input_audio_format", "pcm");
+    ASSERT_STR(session, "output_audio_format", "pcm");
+    CHECK(!ITEM(session, "audio") && !ITEM(session, "input_audio_transcription"));
+    CHECK(cJSON_GetNumberValue(ITEM(session, "speech_rate")) == 0.96);
+    CHECK(cJSON_IsTrue(ITEM(session, "enable_speech_emotion")));
+    CHECK(cJSON_GetArraySize(ITEM(session, "tools")) == 2);
+    cJSON *detection = ITEM(session, "turn_detection");
+    ASSERT_STR(detection, "type", vad);
+    CHECK(!ITEM(detection, "silence_duration_ms"));
+    cJSON *urls = ITEM(detection, "voiceprint_audio_urls");
+    CHECK(cJSON_GetArraySize(urls) == 1 && !strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(urls, 0)), url));
+    cJSON_Delete(root);
+    char custom[129];
+    memset(custom, 'v', sizeof(custom));
+    custom[127] = '\0';
+    memset(url + strlen(url), 'a', 1023 - strlen(url));
+    url[1023] = '\0';
+    CHECK(qr_session_update(message, QR_UPDATE_CAP, model, custom, vad, url));
+    size_t size = strlen(message);
+    CHECK(size < 4096 && strstr(message, url) && strstr(message, custom));
+    CHECK(!qr_session_update(message, size, model, custom, vad, url));
+    CHECK(qr_session_update(message, size + 1, model, custom, vad, url));
+    custom[127] = 'v';
+    custom[128] = '\0';
+    CHECK(!qr_session_update(message, QR_UPDATE_CAP, model, custom, vad, url));
+    url[1023] = 'a';
+    url[1024] = '\0';
+    CHECK(!qr_session_update(message, QR_UPDATE_CAP, model, voice, vad, url));
+    printf("voiceprint update max-length fixture: %zu/%d bytes\n", size, QR_UPDATE_CAP);
+}
+
+static void voice_gate(void)
+{
+    const char *start = "{\"type\":\"voiceprint_audio_list.in_progress\",\"item_id\":\"vp_a\"}";
+    const char *ok = "{\"type\":\"voiceprint_audio_list.completed\",\"item_id\":\"vp_a\"}";
+    const char *fail = "{\"type\":\"voiceprint_audio_list.failed\",\"item_id\":\"vp_a\",\"reason\":\"private\"}";
+    const char *updated = "{\"type\":\"session.updated\"}";
+    const char *begin = "{\"type\":\"response.created\",\"response\":{\"id\":\"a\"}}";
+    const char *onset = "{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"u_1\"}";
+    const char *stop = "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"u_1\"}";
+    qr_session_t s;
+    qr_session_reset(&s, "qwen-audio-3.1-realtime-flash", true);
+    receive(&s, "{\"type\":\"session.created\"}", QR_UPDATE, NULL);
+    qr_session_update_sent(&s);
+    receive(&s, start, QR_IGNORE, NULL);
+    receive(&s, updated, QR_IGNORE, NULL);
+    receive(&s, begin, QR_IGNORE, NULL);
+    receive(&s, onset, QR_IGNORE, NULL);
+    receive(&s, stop, QR_IGNORE, NULL);
+    call_event(&s, "a", "cmd", "end_conversation", "{}", QR_IGNORE);
+    CHECK(!s.active && !s.speaking && !s.user_turn && !dispatch(&s) && s.phase == QR_WAIT_UPDATED);
+    receive(&s, ok, QR_ENABLE, NULL);
+    CHECK(s.output_hz == 24000);
+    receive(&s, ok, QR_IGNORE, NULL);
+    receive(&s, updated, QR_IGNORE, NULL);
+    receive(&s, "{\"type\":\"conversation.item.ambient_audio_transcription.completed\","
+            "\"transcript\":\"关机\"}", QR_IGNORE, NULL);
+    receive(&s, begin, QR_IGNORE, NULL);
+    qr_dialog_t d;
+    qr_dialog_wake(&d, 0);
+    receive(&s, onset, QR_MUTE, NULL);
+    CHECK(qr_dialog_poll(&d, 31000000, s.speaking, false));
+    receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"u_1\","
+            "\"reason\":\"turn_invalid\"}", QR_IGNORE, NULL);
+    CHECK(!s.speaking && !s.user_turn && !qr_dialog_poll(&d, 31000001, s.speaking, false));
+    receive(&s, begin, QR_IGNORE, NULL);
+    receive(&s, onset, QR_MUTE, NULL);
+    receive(&s, stop, QR_SPEECH_END, NULL);
+    receive(&s, begin, QR_BEGIN, NULL);
+    int before = light_calls;
+    call_event(&s, "a", "lamp", "set_light", "{\"blue\":2,\"red\":1,\"green\":3}", QR_IGNORE);
+    finish_turn(&s, "completed", QR_TOOLS);
+    CHECK(dispatch(&s) && light_calls == before + 1 && !strcmp(result, "{\"ok\":true}"));
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"reply\"}}", QR_BEGIN, NULL);
+    receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"reply\",\"delta\":\"AQA=\"}",
+            QR_AUDIO, "AQA=");
+    finish_turn(&s, "completed", QR_FINISH);
+    receive(&s, onset, QR_MUTE, NULL);
+    receive(&s, stop, QR_SPEECH_END, NULL);
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"last\"}}", QR_BEGIN, NULL);
+    call_event(&s, "last", "sleep", "end_conversation", "{}", QR_IGNORE);
+    finish_turn(&s, "completed", QR_SLEEP);
+
+    s = (qr_session_t){.phase = QR_WAIT_UPDATED, .voiceprint = true};
+    receive(&s, start, QR_IGNORE, NULL);
+    receive(&s, ok, QR_IGNORE, NULL);
+    CHECK(s.phase == QR_WAIT_UPDATED);
+    receive(&s, updated, QR_ENABLE, NULL);
+    receive(&s, fail, QR_VOICE_ERROR, NULL);
+    receive(&s, ok, QR_IGNORE, NULL);
+    CHECK(s.phase == QR_BLOCKED);
+    s = (qr_session_t){.phase = QR_WAIT_UPDATED, .voiceprint = true};
+    receive(&s, updated, QR_IGNORE, NULL);
+    receive(&s, ok, QR_VOICE_ERROR, NULL);
+    receive(&s, start, QR_IGNORE, NULL);
+    receive(&s, ok, QR_IGNORE, NULL);
+    CHECK(s.phase == QR_BLOCKED);
+    s = (qr_session_t){.phase = QR_WAIT_UPDATED, .voiceprint = true};
+    receive(&s, start, QR_IGNORE, NULL);
+    receive(&s, updated, QR_IGNORE, NULL);
+    receive(&s, "{\"type\":\"voiceprint_audio_list.completed\",\"item_id\":\"vp_b\"}", QR_VOICE_ERROR, NULL);
+    CHECK(s.phase == QR_BLOCKED);
+    s = (qr_session_t){.phase = QR_WAIT_UPDATED, .voiceprint = true};
+    receive(&s, start, QR_IGNORE, NULL);
+    receive(&s, fail, QR_VOICE_ERROR, NULL);
+    receive(&s, updated, QR_IGNORE, NULL);
+    CHECK(s.phase == QR_BLOCKED);
+    s = (qr_session_t){.phase = QR_WAIT_UPDATED, .voiceprint = true};
+    receive(&s, updated, QR_IGNORE, NULL);
+    receive(&s, start, QR_IGNORE, NULL);
+    receive(&s, ok, QR_ENABLE, NULL);
+    receive(&s, onset, QR_MUTE, NULL);
+    receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"wrong\"}",
+            QR_VOICE_ERROR, NULL);
+    CHECK(s.phase == QR_BLOCKED);
 }
 
 static void large_event(void)
@@ -575,15 +1085,134 @@ static void large_event(void)
     qr_event_free(&e);
 }
 
+static size_t json_allocs, json_frees;
+
+static void *tracked_alloc(size_t bytes)
+{
+    void *p = malloc(bytes);
+    if (p) {
+        ++json_allocs;
+    }
+    return p;
+}
+
+static void tracked_free(void *p)
+{
+    if (p) {
+        ++json_frees;
+    }
+    free(p);
+}
+
+static void soak(void)
+{
+    // Count this as one scenario. Keep per-event failure locations and
+    // one-based turn indices, but don't inflate the suite's check count.
+    cJSON_Hooks hooks = {.malloc_fn = tracked_alloc, .free_fn = tracked_free};
+    cJSON_InitHooks(&hooks);
+    qr_session_t s;
+    qr_dialog_t d;
+    int lamps = light_calls, outputs = output_calls, resumes = resume_calls;
+    int64_t t = 0;
+    for (soak_session = 1; soak_session <= 100; ++soak_session) {
+        bool voice = soak_session % 2 == 0;
+        bool end = (soak_session - 1) % 4 < 2;
+        soak_turn = 0;
+        qr_dialog_wake(&d, t);
+        qr_session_reset(&s, voice ? "qwen-audio-3.1-realtime-flash" : "qwen3.5-omni-flash-realtime", voice);
+        receive(&s, "{\"type\":\"session.created\"}", QR_UPDATE, NULL);
+        qr_session_update_sent(&s);
+        if (voice) {
+            receive(&s, "{\"type\":\"voiceprint_audio_list.in_progress\",\"item_id\":\"vp\"}", QR_IGNORE, NULL);
+        }
+        receive(&s, "{\"type\":\"session.updated\"}", voice ? QR_IGNORE : QR_ENABLE, NULL);
+        if (voice) {
+            receive(&s, "{\"type\":\"voiceprint_audio_list.completed\",\"item_id\":\"vp\"}", QR_ENABLE, NULL);
+        }
+        CHECK(s.output_hz == (voice ? 24000u : 16000u));
+        for (soak_turn = 1; soak_turn <= 100; ++soak_turn) {
+            const char *start = "{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"u\"}";
+            t += 3000000;
+            CHECK(qr_dialog_poll(&d, t, false, false));
+            if (voice && soak_turn % 5 == 4) {
+                int64_t last = d.last_activity_us;
+                receive(&s, start, QR_MUTE, NULL);
+                receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"u\","
+                        "\"reason\":\"non_target_speaker\"}", QR_IGNORE, NULL);
+                receive(&s, "{\"type\":\"conversation.item.ambient_audio_transcription.completed\","
+                        "\"transcript\":\"stop\"}", QR_IGNORE, NULL);
+                receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"ambient\"}}", QR_IGNORE, NULL);
+                CHECK(!s.active && !s.user_turn && d.last_activity_us == last);
+            }
+            receive(&s, start, QR_MUTE, NULL);
+            CHECK(qr_dialog_poll(&d, t, s.speaking, false));
+            t += 1000000;
+            receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"u\"}", QR_SPEECH_END, NULL);
+            d.last_activity_us = t;
+            char id[24];
+            snprintf(id, sizeof(id), "r%u", soak_turn);
+            snprintf(message, sizeof(message), "{\"type\":\"response.created\",\"response\":{\"id\":\"%s\"}}", id);
+            receive(&s, message, QR_BEGIN, NULL);
+            snprintf(message, sizeof(message), "{\"type\":\"response.audio.delta\",\"response_id\":\"r%u\","
+                     "\"delta\":\"AQA=\"}", soak_turn - 1);
+            receive(&s, message, QR_IGNORE, NULL);
+            if (soak_turn == 100 && end) {
+                call_event(&s, id, "end", "end_conversation", "{}", QR_IGNORE);
+                finish_turn(&s, "completed", QR_SLEEP);
+                d.awake = false;
+            } else if (soak_turn % 5 == 3) {
+                call_event(&s, id, id, "end_conversation", "{}", QR_IGNORE);
+                finish_turn(&s, "cancelled", QR_MUTE);
+            } else if (soak_turn % 5 == 1 || soak_turn % 5 == 2) {
+                call_event(&s, id, id, "set_light", "{\"red\":1,\"green\":2,\"blue\":3}", QR_IGNORE);
+                finish_turn(&s, "completed", QR_TOOLS);
+                CHECK(dispatch(&s) && !dispatch(&s) && !strcmp(result_id, id));
+                snprintf(message, sizeof(message), "{\"type\":\"response.created\",\"response\":{\"id\":\"f%u\"}}",
+                         soak_turn);
+                receive(&s, message, QR_BEGIN, NULL);
+                CHECK(!s.tools_allowed);
+                finish_turn(&s, "completed", QR_FINISH);
+            } else {
+                snprintf(message, sizeof(message), "{\"type\":\"response.audio.delta\",\"response_id\":\"%s\","
+                         "\"delta\":\"AQA=\"}", id);
+                receive(&s, message, QR_AUDIO, "AQA=");
+                finish_turn(&s, "completed", QR_FINISH);
+                CHECK(qr_dialog_poll(&d, t, false, true));
+            }
+            CHECK(!s.active && !s.awaiting_reply && !dispatch(&s) && json_allocs == json_frees);
+        }
+        CHECK(light_calls - lamps == (int)soak_session * 40);
+        if (!end) {
+            CHECK(qr_dialog_poll(&d, t + 29999999, false, false));
+        }
+        t += end ? 1 : 30000000;
+        CHECK(!qr_dialog_poll(&d, t, false, false));
+    }
+    soak_session = 0;
+    cJSON_InitHooks(NULL);
+    CHECK(output_calls - outputs == 4000 && resume_calls - resumes == 4000 && json_allocs == json_frees);
+    printf("soak: 100 sessions x 100 turns, 4000 lights, 2000 cancellations, 1000 ambient rejections, "
+           "50 tool ends, 50 idle ends, cJSON alloc/free %zu/%zu PASS\n", json_allocs, json_frees);
+}
+
 int main(void)
 {
+    latency();
     transport();
     dns_recovery();
     write_retries();
+    slow_reconnect();
     fragments();
     update();
+    output_rates();
     protocol();
+    inactivity();
+    tool_flow();
+    tool_errors();
+    voice_update();
+    voice_gate();
     large_event();
+    soak();
     printf("net: %u/%u checks PASS\n", checks, checks);
     return 0;
 }

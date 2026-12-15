@@ -134,13 +134,13 @@ export type QwenSettings = {
   ws_url: string;
   model: string;
   voice: string;
-  vad_mode: 'semantic_vad' | 'server_vad';
+  vad_mode: 'semantic_vad' | 'server_vad' | 'smart_turn_v2';
 };
 
-export type QwenResponse = QwenSettings & { recovery_required: boolean };
+export type QwenResponse = QwenSettings & { recovery_required: boolean; has_voiceprint?: boolean };
 
 export type StatusInfo = {
-  qwen_state?: 'disabled' | 'unconfigured' | 'connecting' | 'ready' | 'error' | 'standby';
+  qwen_state?: 'disabled' | 'unconfigured' | 'connecting' | 'ready' | 'error' | 'standby' | 'sleeping';
   qwen_reason?: string;
   qwen_https?: boolean;
   boot_id: string;
@@ -260,13 +260,19 @@ export function fetchQwenSettings() {
   );
 }
 
-export function saveQwenSettings(settings: QwenSettings, clearKey: boolean) {
+export function saveQwenSettings(
+  settings: QwenSettings, clearKey: boolean, voiceprintUrl = '', clearVoiceprint = false,
+) {
   return request<QwenResponse>(
     qwenEndpoint(),
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...settings, clear_api_key: clearKey }),
+      body: JSON.stringify({
+        ...settings, clear_api_key: clearKey,
+        ...(voiceprintUrl && { voiceprint_url: voiceprintUrl }),
+        ...(clearVoiceprint && { clear_voiceprint: true }),
+      }),
       signal: AbortSignal.timeout(10000),
       redirect: 'error',
     },

@@ -5,7 +5,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { QR_MESSAGE_MAX = 64 * 1024 };
+enum { QR_MESSAGE_MAX = 64 * 1024, QR_UPDATE_CAP = 4096, QR_CALL_LIMIT = 4, QR_ID_CAP = 96 };
+
+// Owned by RX across WSS reconnects. Nothing except a local wake can reopen it.
+typedef struct {
+    int64_t last_activity_us;
+    int64_t speech_deadline_us;
+    bool awake;
+} qr_dialog_t;
+
+void qr_dialog_wake(qr_dialog_t *dialog, int64_t now_us);
+bool qr_dialog_poll(qr_dialog_t *dialog, int64_t now_us, bool speaking, bool playing);
 
 typedef struct {
     size_t used;
@@ -24,16 +34,40 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
                                    int offset, int total, const char *data, int count);
 
 typedef struct {
-    enum { QR_WAIT_CREATED, QR_SEND_UPDATE, QR_WAIT_UPDATED, QR_READY } phase;
+    char id[QR_ID_CAP];
+    enum { QR_REJECT, QR_LIGHT, QR_END } kind;
+    uint8_t red, green, blue;
+} qr_call_t;
+
+typedef struct {
+    enum { QR_WAIT_CREATED, QR_SEND_UPDATE, QR_WAIT_UPDATED, QR_READY, QR_BLOCKED } phase;
+    bool voiceprint;
+    unsigned output_hz;
+    bool updated;
+    bool registered;
+    bool awaiting_reply;
+    char registration_id[QR_ID_CAP];
+    char speech_id[QR_ID_CAP];
     bool active;
     bool audio_finished;
-    char response_id[96];
+    bool speaking;
+    bool user_turn;
+    bool tools_allowed;
+    char response_id[QR_ID_CAP];
+    char recent_responses[8][QR_ID_CAP];
+    unsigned next_response;
+    qr_call_t calls[QR_CALL_LIMIT];
+    unsigned call_count;
+    // Preserve IDs across turns but never across a new authenticated session.
+    char seen[32][QR_ID_CAP];
+    unsigned next_id;
 } qr_session_t;
 
 typedef enum {
     QR_IGNORE, QR_INVALID, QR_UPDATE, QR_ENABLE, QR_BEGIN, QR_AUDIO, QR_FINISH,
-    QR_MUTE, QR_CANCEL, QR_USER_TEXT, QR_ASSISTANT_TEXT, QR_SERVER_ERROR,
-    QR_AUTH_ERROR, QR_LIMIT_ERROR, QR_TRANSCRIPTION_ERROR,
+    QR_MUTE, QR_BARGE, QR_USER_TEXT, QR_ASSISTANT_TEXT, QR_SERVER_ERROR,
+    QR_AUTH_ERROR, QR_LIMIT_ERROR, QR_TRANSCRIPTION_ERROR, QR_SPEECH_END, QR_TOOLS, QR_SLEEP,
+    QR_VOICE_ERROR,
 } qr_action_t;
 
 typedef struct {
@@ -44,5 +78,11 @@ typedef struct {
 /* All non-NULL values in the event are borrowed until qr_event_free(). */
 qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event);
 void qr_event_free(qr_event_t *event);
-bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad);
+bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
+                       const char *voiceprint_url);
 void qr_session_update_sent(qr_session_t *s);
+void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint);
+
+/* Consume a QR_TOOLS batch exactly once. A QR_SLEEP never waits for a network reply. */
+bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t),
+                       bool (*send)(void *, const char *, size_t), void *ctx);

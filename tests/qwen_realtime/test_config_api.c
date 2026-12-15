@@ -22,7 +22,7 @@ static httpd_req_t req;
 static qr_config_t pending, stored;
 static bool opened, has_record;
 static unsigned commits, checks;
-static enum { NO_FAULT, SHORT_BLOB, LONG_BLOB, READ_ERROR, WRITE_ERROR, COMMIT_ERROR } fault;
+static enum { NO_FAULT, SHORT_BLOB, LONG_BLOB, V1_BLOB, V1_SHORT, V1_EXTRA, READ_ERROR, WRITE_ERROR, COMMIT_ERROR } fault;
 static app_config_t app = {.llm_api_key = "dummy-for-test"};
 static unsigned wifi_saves;
 
@@ -151,6 +151,9 @@ esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *data, size_t 
     if (fault == LONG_BLOB) {
         return ESP_ERR_NVS_INVALID_LENGTH;
     }
+    if (fault == V1_BLOB || fault == V1_SHORT || fault == V1_EXTRA) {
+        *size = fault == V1_BLOB ? 953 : fault == V1_SHORT ? 952 : 954;
+    }
     memcpy(data, &stored, *size);
     if (fault == SHORT_BLOB) {
         --*size;
@@ -196,6 +199,7 @@ static void request(int method, const char *body, const char *type, int expected
         exit(1);
     }
     assert(!strstr(req.reply, "dummy-for-test"));
+    assert(!strstr(req.reply, "private-signature") && !strstr(req.reply, "bucket.example.org"));
     ++checks;
 }
 
@@ -244,6 +248,113 @@ static void test_wifi(void)
     assert(wifi_saves == 4 && !strcmp(app.wifi_password, "dummy-for-test") && !has_record);
 }
 
+#define PRIVATE_URL "https://bucket.example.org/owner.wav?sig=private-signature%2F123&expires=1"
+#define OWNER_FIELDS "\"enabled\":true,\"voice\":\"\",\"model\":\"" QR_VOICEPRINT_MODEL "\"," \
+                     "\"vad_mode\":\"" QR_VOICEPRINT_VAD "\","
+#define OWNER_FORM(EXTRA) "{" OWNER_FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false" EXTRA "}"
+#define URL_FIELD ",\"voiceprint_url\":\"" PRIVATE_URL "\""
+
+static void test_voiceprint(void)
+{
+    unsigned before = commits;
+    /* The current record explicitly chose Tina; only an exact V1 factory
+     * combination may map to Serena. The record must stay untouched. */
+    GET(200);
+    assert(strstr(req.reply, "\"voice\":\"Tina\""));
+    strcpy(stored.voice + 64, "server_vad");
+    fault = V1_BLOB;
+    GET(200);
+    assert(strstr(req.reply, "\"voice\":\"Serena\"") && !strcmp(stored.voice, "Tina"));
+    strcpy(stored.voice + 64, "semantic_vad");
+    GET(200);
+    assert(strstr(req.reply, "\"voice\":\"Tina\""));
+    strcpy(stored.voice + 64, "server_vad");
+    strcpy(stored.ws_url, "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=" QR_DEFAULT_MODEL);
+    GET(200);
+    assert(strstr(req.reply, "\"voice\":\"Tina\""));
+    strcpy(stored.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=custom");
+    strcpy(stored.model, "custom");
+    GET(200);
+    assert(strstr(req.reply, "\"voice\":\"Tina\""));
+    strcpy(stored.ws_url, QR_DEFAULT_WS_URL);
+    strcpy(stored.model, QR_DEFAULT_MODEL);
+    strcpy(stored.voice, "Cherry");
+    GET(200);
+    assert(strstr(req.reply, "\"voice\":\"Cherry\"") && commits == before);
+    /* A byte-for-byte V1 layout, including a non-default voice and VAD.
+     * Poison bytes beyond the actual record to catch accidental overreads. */
+    memset(stored.voice, 0, sizeof(stored.voice));
+    strcpy(stored.voice, "Cherry");
+    strcpy(stored.voice + 64, "semantic_vad");
+    memset((char *)&stored + 953, 0xAD, sizeof(stored) - 953);
+    fault = V1_BLOB;
+    GET(200);
+    assert(strstr(req.reply, "\"has_voiceprint\":false") && strstr(req.reply, "\"voice\":\"Cherry\""));
+    assert(strstr(req.reply, "semantic_vad") && strstr(req.reply, "sk-****") && commits == before);
+    fault = V1_SHORT;
+    GET(200);
+    assert(strstr(req.reply, "\"recovery_required\":true"));
+    fault = V1_EXTRA;
+    GET(200);
+    assert(strstr(req.reply, "\"recovery_required\":true"));
+    fault = V1_BLOB;
+    memset(stored.voice, 'x', 64);
+    GET(200);
+    assert(strstr(req.reply, "\"recovery_required\":true") && !strstr(req.reply, "sk-****"));
+    stored.voice[63] = 0;
+    GET(200);
+    assert(strstr(req.reply, stored.voice) && strstr(req.reply, "semantic_vad"));
+    memset(stored.voice + 64, 'x', 24);
+    GET(200);
+    assert(strstr(req.reply, "\"recovery_required\":true") && commits == before);
+    strcpy(stored.voice + 64, "semantic_vad");
+    POST(OWNER_FORM(""), 400);
+    POST(OWNER_FORM(URL_FIELD), 200);
+    fault = NO_FAULT;
+    assert(commits == before + 1 && !strcmp(stored.api_key, "dummy-for-test"));
+    assert(!strcmp(stored.voiceprint_url, PRIVATE_URL) && !strcmp(stored.voice, QR_VOICEPRINT_VOICE));
+    assert(strstr(req.reply, "\"has_voiceprint\":true") && !strstr(req.reply, "voiceprint_url"));
+    GET(200);
+    assert(strstr(req.reply, "\"has_voiceprint\":true") && !strstr(req.reply, "voiceprint_url"));
+    POST(OWNER_FORM(""), 200);
+    POST(OWNER_FORM(",\"voiceprint_url\":\"\",\"clear_voiceprint\":false"), 200);
+    assert(!strcmp(stored.voiceprint_url, PRIVATE_URL));
+    POST(OWNER_FORM(URL_FIELD URL_FIELD), 400);
+    POST(OWNER_FORM(",\"voiceprint_url\":true"), 400);
+    POST(OWNER_FORM(",\"clear_voiceprint\":\"true\""), 400);
+    POST(OWNER_FORM(",\"clear_voiceprint\":true"), 400);
+    POST(OWNER_FORM(URL_FIELD ",\"clear_voiceprint\":true"), 400);
+    POST(OWNER_FORM(",\"voiceprint_url\":\"https://bucket.example.org/audio\\u0000bad\""), 400);
+    POST(OWNER_FORM(",\"voiceprint_url\":\"https://bucket.example.org/audio\\r\\n\""), 400);
+    POST("{" OWNER_FIELDS "\"ws_url\":\"wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime\","
+         "\"api_key\":\"replacement\",\"clear_api_key\":false}", 400);
+    POST(FORM("", "false"), 400);
+    assert(commits == before + 3 && !strcmp(stored.voiceprint_url, PRIVATE_URL));
+    char body[3073], url[1025];
+    memset(url, 'a', sizeof(url));
+    memcpy(url, PRIVATE_URL, strlen(PRIVATE_URL));
+    url[1024] = 0;
+    snprintf(body, sizeof(body), OWNER_FORM(",\"voiceprint_url\":\"%s\""), url);
+    POST(body, 400);
+    url[1023] = 0;
+    snprintf(body, sizeof(body), OWNER_FORM(",\"voiceprint_url\":\"%s\""), url);
+    memset(body + strlen(body), ' ', sizeof(body) - 1 - strlen(body));
+    body[sizeof(body) - 1] = 0;
+    POST(body, 200);
+    assert(!strcmp(stored.voiceprint_url, url));
+    stored.voiceprint_url[1023] = 'x';
+    GET(200);
+    assert(strstr(req.reply, "\"recovery_required\":true") && !strstr(req.reply, "sk-****"));
+    stored.voiceprint_url[1023] = 0;
+    fault = COMMIT_ERROR;
+    POST("{" FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false,\"clear_voiceprint\":true}", 500);
+    assert(!strcmp(stored.voiceprint_url, url));
+    fault = NO_FAULT;
+    POST("{" FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false,\"clear_voiceprint\":true}", 200);
+    assert(strstr(req.reply, "\"has_voiceprint\":false") && !strcmp(stored.api_key, "dummy-for-test"));
+    assert(!memcmp(stored.voiceprint_url, (char[1024]){0}, 1024));
+}
+
 int main(void)
 {
     assert(http_server_register_qwen_routes(NULL) == ESP_ERR_INVALID_ARG);
@@ -255,7 +366,7 @@ int main(void)
     ++checks;
     GET(200);
     assert(strstr(req.reply, "\"enabled\":false") && !strstr(req.reply, "****"));
-    assert(strstr(req.reply, QR_DEFAULT_WS_URL) && strstr(req.reply, "\"voice\":\"Tina\"") &&
+    assert(strstr(req.reply, QR_DEFAULT_WS_URL) && strstr(req.reply, "\"voice\":\"Serena\"") &&
            strstr(req.reply, "\"vad_mode\":\"server_vad\""));
     test_wifi();
     POST(FORM("dummy-for-test", "false"), 200);
@@ -292,7 +403,7 @@ int main(void)
         request(HTTP_POST, FORM("dummy-for-test", "false"), invalid_types[i], 400);
         assert(req.pos == 0 && commits == 2);
     }
-    char oversized[2050];
+    char oversized[3074];
     memset(oversized, ' ', sizeof(oversized) - 1);
     oversized[sizeof(oversized) - 1] = '\0';
     POST(oversized, 400);
@@ -335,6 +446,7 @@ int main(void)
         request(HTTP_POST, FORM("", "false"), valid_types[i], 200);
         assert(commits == 6 + i && !strcmp(stored.api_key, "dummy-for-test"));
     }
+    test_voiceprint();
     printf("Qwen HTTP/NVS: %u/%u checks PASS, %u commits\n", checks, checks, commits);
     return 0;
 }

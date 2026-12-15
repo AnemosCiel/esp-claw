@@ -1,6 +1,8 @@
 # S31 阶段 1 资源记录
 
-## 干净代码全量验证
+[乐鑫官方板卡说明的 Part Number 表](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp32-s31-function-coreboard-1/user_guide.html#hardware-reference)列出 ESP32-S31-Function-CoreBoard-1 使用 ESP32-S31-WROOM-3，标称 Flash 16 MB、PSRAM 16 MB。标称容量不能用作本固件运行时的空闲水位或连续可分配空间。
+
+## 历史版资源与验证
 
 2026-12-15 干净代码 `e57d693850ef1c4ea149434ca1eb9659e891592a`（树 `4eb717e01bfe944c08faa8cd11a0c2d7fbb0602c`）的 full 28/28 步通过，耗时 352.672 秒；ESP-IDF 6.1.1、目标 `esp32s31`，Host 1396/1396、UI 51/51。由空 build、sdkconfig 和生成板码重建，复用 managed_components；证据 `.ci/qa-clean-tx.json`。文档提交后重跑 full，交付以 `.ci/last-report.json` 中 PASS、`git_dirty=false` 且匹配当前 HEAD 的包为准。
 
@@ -12,7 +14,7 @@
 | LP SRAM | 60 / 32,768 B |
 | 静态 PSRAM 段 | 无 |
 
-## 动态资源预算
+## 历史版动态资源预算
 
 以下为显式分配预算，不是运行水位；另有 ESP-SR、驱动、RTOS 控制块、TLS、WebSocket、JSON、传输与解码等开销，需实板测量峰值。
 
@@ -22,3 +24,51 @@
 - 内部显式任务栈：音频 10,240 B、网络 19,456 B、HTTP 8,192 B、HTTPS 12,288 B；PCM 暂存 3,328 + 6N B；I2S DMA 数据 12,288 B。
 
 代码依据：`application/edge_agent/components/qwen_realtime/audio/qr_audio.c:374`、`application/edge_agent/components/qwen_realtime/audio/qr_audio_board.c:81`、`application/edge_agent/components/qwen_realtime/net/qr_net.c:503`、`application/edge_agent/components/http_server/http_server_core.c:78`、`application/edge_agent/components/http_server/http_server_qwen_tls.c:193`。运行动态峰值待实板测量。
+
+## 候选版预算（尚未现场测量）
+
+首轮 `.ci/qa-daniya-fast-2.json` 为 dirty fast 报告，不能用于最终干净 full 验收。以下尺寸依据 `audio/qr_audio.c` 的 `initialize`、`allocate_playback` 和 `audio/qr_audio_dsp.h`，不能和上方历史版预算直接相加。
+
+| 项目 | 候选版分配或策略 |
+| --- | --- |
+| ESP-SR MultiNet7 中文 | 仅 `da ni ya`，模型解压后 2,671,675 B，另需推理工作区 |
+| 唤醒环 / 上行环 | 16 kHz 单声道 PCM16，分别 500 ms（16,000 B）、40 × 32 ms（40,960 B），上行满时丢最旧帧 |
+| 播放环 | 按 24 kHz 分配 768,000 B，空间不足回退 576,000 B。24 kHz 对应 16 / 12 秒，16 kHz 对应 24 / 18 秒 |
+| 默认参考环 | 2 × (1,280 + N + 256) B，N 为 AEC 帧长 |
+| 音频任务栈 | 播放 4,096 B，麦克风 6,144 B，唤醒 12,288 B |
+| 音色均衡 | Serena、徐小俏各 25 个单精度系数。离线参考 F0 中位数为 258.4 Hz，两个候选分别为 251.8 和 251.3 Hz |
+
+本次候选 ELF 的 GDB 记录见 `.ci/qa-daniya-final-elf-sizeof.txt`。下列字节数只计显式分配，不含分配器对齐与管理开销。
+
+- `buffers_t` 占 PSRAM 849,828 B，已包含 `qr_session_t` 的 4,576 B。大播放环分配前后检查的 1 MiB 连续 PSRAM 是网络预留条件，不另计一次。
+- 当 AEC 帧长 N = 256 时，参考环占 3,584 B。列出的 PSRAM 合计为 849,828 + 2,671,675 + 16,000 + 40,960 + 3,584 + 768,000 = **4,350,047 B**，小播放环下为 **4,158,047 B**。实际 N 每增加一个采样，参考环增加 2 B。
+- 内部 RAM 的 `struct qr_audio` 为 304 B。PCM 暂存区另计 3,328 + 6N + 2W B，其中 W 为 MultiNet7 运行时帧长。固定项为 512 个上行、384 个下行、256 个单声道和 512 个立体声槽位的 PCM16 样本。N 和 W 分别以 AEC 和 MultiNet7 启动日志为准。
+- 音频三任务栈合计 22,528 B。网络收发及 WebSocket 任务栈合计 19,456 B。双向 I2S DMA 数据为 2 × 6 × 256 × 2 × 2 = 12,288 B，不含描述符。
+
+以上未计入模型与 AEC 工作区、TLS、解压临时内存、队列、任务控制块及其他服务。仍需上板测量模型初始化、TLS 建连、连续对话及重连时的最小空闲堆、最大连续块和各任务栈余量。
+
+## 下行采样率与恢复策略
+
+Qwen 3.5 Omni Flash / Plus 请求 16 kHz 下行，Qwen Audio 3.1 默认按 24 kHz 接收。会话有有效格式回显时按回显值处理。播放以 16 ms 为一块，16 kHz 每块 256 个采样，24 kHz 每块 384 个采样，最终送至 16 kHz DAC。
+
+`qr_jitter_pull` 首播和首次欠载恢复均需 1280 ms 音频。再次欠载时，前 512 ms 内若已积累 1600 ms 则恢复，之后目标为 2160 ms。等待达到 2240 ms 后门槛降回 1280 ms。数据不足仍须等待，2240 ms 并非实际停顿上限。收到完成事件的短回复可直接播放。
+
+## 合成重放结果
+
+以下均为离线测试，不能替代真实 WSS、无线链路、音频设备和人耳验收。1072 ms 来自旧版实板的历史最大写入间隔，实验仅将其用作合成输入之一。
+
+- `tests/qwen_realtime/test_audio.c` 与 `.ci/test_audio.log` 中，32.768 秒上行由 8 帧扩至 40 帧后，丢弃从 118/1024 降到 0/1024，周期性阻塞 2080 ms 时仍丢 208/1024。1.5 倍速下行约 36 秒时，峰值积压 12,992 ms，24 kHz 旧 12 秒环溢出，新 16 秒环未溢出。
+- 持续慢网四种起始相位下，固定 1280 ms 基线每组停顿 7 次，最长 1904–2096 ms。中间方案固定恢复 2160 ms，停顿 5 次但最长 2944 ms。最终策略在 16 / 24 kHz 均为每组 6 次，最长分别为 2256、2256、2416、2256 ms。各组首播时间与基线相同，总静音时间仍约 12.7–13.3 秒。
+- `.ci/audio-recovery-lab/final.txt` 另以 500 个留组种子 × 2 个音色 × 5 种网络对照。慢网中从固定 2160 ms 到最终策略（`burst`），每轮最长停顿的 P95 由 3297 ms 降至 2256 ms（3.30→2.26 秒），平均停顿次数由 3.47 升至 3.79。正常网络两者平均首播均为 1120 ms，未出现停顿。
+
+### 同带宽下的采样率对照
+
+`.ci/audio-recovery-lab/bandwidth.txt` 对每组使用 500 个配对种子、32 秒音频和 16 ms 时钟。假设服务端按音频进度的 0.94 倍时间生成并附加 0–48 ms 抖动，估算 Base64、JSON、WebSocket、TLS 和 TCP/IPv4 开销。16 / 24 kHz 平均负载分别约 44.43 / 65.89 KiB/s。
+
+| 模拟下行 | 16 kHz 出现停顿的轮数 | 24 kHz 出现停顿的轮数 |
+| --- | --- | --- |
+| 50 KiB/s 稳定 | 0/500 | 500/500 |
+| 50 KiB/s，另含 418、648、658、1072 ms 各一次中断 | 9/500 | 500/500 |
+| 32 KiB/s 稳定 | 500/500 | 500/500 |
+
+较低采样率可减少传输量，但在此假设下 32 KiB/s 对两种格式均不足。实际云端分包、协商结果、无线重传与并发上行会影响表现。

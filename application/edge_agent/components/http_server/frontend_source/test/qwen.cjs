@@ -51,11 +51,124 @@ async function testApiGuard() {
   }
 }
 
-async function test(supported, secure = false, available = true, scenario = 'advanced') {
+async function testRecording(w, main, mode, link, text) {
+  // Only synthetic decoded PCM and mocked browser APIs. Never open a real file.
+  const objects = new Map();
+  let created = 0, opened = 0, closed = 0, paused = 0, next;
+  w.URL.createObjectURL = (blob) => {
+    const url = 'blob:mock/' + ++created;
+    objects.set(url, blob);
+    return url;
+  };
+  w.URL.revokeObjectURL = (url) => objects.delete(url);
+  w.HTMLMediaElement.prototype.pause = () => ++paused;
+  w.HTMLMediaElement.prototype.load = () => {};
+  w.AudioContext = class {
+    constructor(options) {
+      check(options.sampleRate === 16000, 'Request Web Audio resampling at 16 kHz');
+      ++opened;
+    }
+    async decodeAudioData(bytes) {
+      if (!bytes.byteLength || !next) throw new Error('simulated decode failure');
+      return next;
+    }
+    async close() { ++closed; }
+  };
+  const mono = (values) => ({
+    length: values.length, numberOfChannels: 1, sampleRate: 16000, getChannelData: () => values,
+  });
+  const chooseFile = async (decoded, size = 128) => {
+    next = decoded;
+    const input = main.querySelector('input[type=file]');
+    const file = { size, arrayBuffer: async () => new ArrayBuffer(8) };
+    Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+    input.dispatchEvent(new w.Event('change', { bubbles: true }));
+    await sleep(5);
+  };
+  const panel = () => main.querySelector('details details');
+  const download = () => main.querySelector('a[download]');
+  await until(panel, 'Local recording tool available');
+  panel().open = true;
+  check(panel().textContent.includes(text('不使用麦克风', 'No microphone')) &&
+    panel().textContent.includes(text('自行托管', 'Host the downloaded file yourself')), 'Local processing guidance');
+  for (const size of [0, 8 * 1024 * 1024 + 1]) {
+    await chooseFile(null, size);
+    check(!opened && panel().querySelector('[role=status]').textContent.includes('8 MiB'), 'File size limit');
+  }
+  for (const [buffer, reason] of [
+    [null, text('无法解码', 'could not decode')],
+    [mono([]), '60'],
+    [{ ...mono([]), length: 960001 }, '60'],
+    [mono([0, 0.0001]), text('静音', 'silent')],
+    [mono([Infinity]), text('无法解码', 'could not decode')],
+  ]) {
+    await chooseFile(buffer);
+    check(!download() && panel().querySelector('[role=status]').textContent.includes(reason) &&
+      opened === closed, 'Reject invalid audio and close decoder');
+  }
+  await chooseFile({ ...mono([0, 0, 0, 0]), numberOfChannels: 2,
+    getChannelData: (i) => i ? [1.5, -1.5, 0, 1] : [1, -1, 1, -1] });
+  const first = download().href;
+  const blob = objects.get(first);
+  check(main.querySelector('audio').src === first && blob.type === 'audio/wav' &&
+    !link().value && opened === closed, 'Preview/download share a local blob, no enrollment');
+  const bytes = await new Promise((resolve, reject) => {
+    const reader = new w.FileReader();
+    reader.onload = () => resolve(Buffer.from(reader.result));
+    reader.onerror = reject;
+    reader.readAsArrayBuffer(blob);
+  });
+  check(bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.readUInt32LE(4) === 44 &&
+    bytes.toString('ascii', 8, 16) === 'WAVEfmt ' && bytes.readUInt32LE(16) === 16 &&
+    bytes.readUInt16LE(20) === 1 && bytes.readUInt16LE(22) === 1 &&
+    bytes.readUInt32LE(24) === 16000 && bytes.readUInt32LE(28) === 32000 &&
+    bytes.readUInt16LE(32) === 2 && bytes.readUInt16LE(34) === 16 &&
+    bytes.toString('ascii', 36, 40) === 'data' && bytes.readUInt32LE(40) === 8, 'Mono PCM16 WAV header');
+  assert.deepEqual([44, 46, 48, 50].map((offset) => bytes.readInt16LE(offset)), [32767, -32768, 16384, 0]);
+  let finish;
+  await chooseFile(new Promise((resolve) => { finish = resolve; }));
+  check(!objects.has(first) && !download() && paused && opened === closed + 1, 'Release previous preview');
+  await chooseFile(mono([0.25]));
+  const replacement = download().href;
+  finish(mono([1]));
+  await sleep(5);
+  check(download().href === replacement && opened === closed && objects.size === 1, 'Ignore stale decode');
+  panel().open = false;
+  await until(() => !objects.size, 'Release preview when collapsed');
+  panel().open = true;
+  await chooseFile(mono([1]));
+  mode().click();
+  check(!objects.size && !panel() && opened === closed, 'Release preview on mode change');
+  mode().click();
+  panel().open = true;
+  await chooseFile(new Promise((resolve) => { finish = resolve; }));
+  main.querySelector('details').open = false;
+  await until(() => !panel() && opened === closed, 'Unmount closes pending decoder');
+  finish(mono([1]));
+  await sleep(5);
+  check(!objects.size && !link().value, 'Unmount ignores late decode');
+  main.querySelector('details').open = true;
+  await until(panel, 'Remount the recording tool');
+  panel().open = true;
+  const prior = opened;
+  w.OfflineAudioContext = class {
+    constructor(channels, length, rate) {
+      check(channels === 1 && length === 1 && rate === 16000, 'Offline 16 kHz decode context');
+    }
+    async decodeAudioData() { return mono([0.25, -0.25]); }
+  };
+  await chooseFile(null);
+  check(download() && opened === prior, 'Prefer offline conversion without opening a playback device');
+  panel().open = false;
+  await until(() => !objects.size, 'Release offline preview');
+}
+
+async function test(supported, secure = false, available = true, scenario = 'advanced', lang = 'zh-cn') {
+  const text = (zh, en) => lang === 'en' ? en : zh;
   const provision = ['new', 'retry', 'wifi'].includes(scenario);
   const dom = new JSDOM(html, {
     url: secure
-      ? 'https://esp-claw.local/?lang=zh-cn#start'
+      ? 'https://esp-claw.local/?lang=' + lang + '#start'
       : 'http://esp-claw.local:8080/?lang=zh-cn#' + (['status', 'start'].includes(scenario) ? scenario : 'qwen'),
     runScripts: 'outside-only',
     pretendToBeVisual: true,
@@ -98,10 +211,11 @@ async function test(supported, secure = false, available = true, scenario = 'adv
   let settings = {
     enabled: false,
     api_key: '',
+    has_voiceprint: false,
     recovery_required: true,
     ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime',
     model: 'qwen3.8-omni-flash-realtime',
-    voice: 'Tina',
+    voice: ['personal', 'legacy', 'oldServer'].includes(scenario) ? 'Tina' : 'Serena',
     vad_mode: 'semantic_vad',
   };
   if (scenario !== 'advanced' && scenario !== 'legacy') {
@@ -111,6 +225,17 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     settings.vad_mode = 'server_vad';
   }
   let failWifi = scenario === 'retry';
+  if (scenario === 'oldServer') {
+    delete settings.has_voiceprint;
+    status.qwen_state = 'error';
+    status.qwen_reason = 'Audio I/O or AEC initialization failed';
+  }
+  if (scenario === 'personal') {
+    settings.api_key = 'sk-****';
+    settings.enabled = true;
+    status.qwen_state = 'sleeping';
+    status.qwen_reason = 'Say 达妮娅 to start';
+  }
   let failVoice = scenario === 'retry';
   const wifiPosts = [];
   const calls = [];
@@ -133,9 +258,11 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         const obj = JSON.parse(init.body);
         posts.push({ obj, init });
         if (failVoice) return new Response('Invalid key', { status: 400 });
-        const { clear_api_key, ...fields } = obj;
+        const { clear_api_key, clear_voiceprint, voiceprint_url, ...fields } = obj;
         settings = {
           ...fields,
+          ws_url: obj.ws_url.split('?')[0] + '?model=' + obj.model,
+          has_voiceprint: clear_voiceprint ? false : !!voiceprint_url || settings.has_voiceprint,
           api_key: clear_api_key ? '' : obj.api_key ? 'sk-****' : settings.api_key,
           recovery_required: false,
         };
@@ -175,7 +302,9 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       return;
     }
     await until(
-      () => d.querySelector('main')?.textContent.includes('未配置 API Key'),
+      () => d.querySelector('main')?.textContent.includes(scenario === 'personal'
+        ? text('等待唤醒 · 达妮娅', 'Waiting for wake word · 达妮娅')
+        : scenario === 'oldServer' ? status.qwen_reason : '未配置 API Key'),
       'Qwen status not visible',
     );
     if (!secure || !available) {
@@ -230,6 +359,112 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     const button = (label) =>
       [...d.querySelectorAll('button')].find((el) => el.textContent.includes(label));
     const key = () => field('DashScope API Key');
+    if (scenario === 'oldServer') {
+      const mode = [...main.querySelectorAll('label')]
+        .find((l) => l.textContent.startsWith(text('只回应我', 'Only respond to me')));
+      check(mode.querySelector('input').disabled && main.textContent.includes(text('旧版固件', 'Older firmware')),
+        'No speaker filtering with older firmware');
+      check(field(text('音色', 'Voice')).value === 'Tina' && !key().disabled,
+        'Older firmware preserves normal settings and shows diagnostics');
+      return;
+    }
+    if (scenario === 'personal') {
+      main.querySelector('details').open = true;
+      const toggle = (name) =>
+        [...main.querySelectorAll('label')].find((l) => l.textContent.startsWith(name)).querySelector('input');
+      const mode = () => toggle(text('只回应我', 'Only respond to me'));
+      const link = () => field(text('本人录音 HTTPS', 'Recording HTTPS'));
+      const preset = () => field(text('常用音色', 'Preset voices'));
+      const voice = () => field(text('音色', 'Voice'));
+      const model = () => field(text('模型', 'Model'));
+      const vad = () => field(text('语音活动检测', 'Voice activity detection'));
+      const start = () => button(text('保存、启用语音并重启', 'Save, enable voice and restart'));
+      const saveButton = () => button(text('保存本页', 'Save Tab'));
+      const choose = (id) => {
+        preset().value = id;
+        preset().dispatchEvent(new w.Event('change', { bubbles: true }));
+      };
+      const save = async () => {
+        saveButton().click();
+        await until(() => d.querySelector('[role=dialog]'), 'Missing restart dialog in ' + lang);
+        button(text('取消', 'Cancel')).click();
+      };
+      check(['达妮娅', '30', '关机', '就聊到这吧', text('提示音', 'chime'), text('蓝色', 'light blue')]
+        .every((s) => main.textContent.includes(s)), 'Wake, cue, light and sleep guidance ' + lang);
+      check(!start().disabled && preset().value === 'Tina', 'Existing key and Tina preserved');
+      check(main.textContent.includes(text('当前音色保持原样', 'This voice plays unchanged')), 'Bypass notice');
+      for (const id of ['Serena', 'Mia']) {
+        choose(id);
+        check(voice().value === id, 'Omni preset ' + id);
+        if (id === 'Serena') {
+          check(preset().selectedOptions[0].textContent.includes(text('达妮娅调音', 'Daniya EQ')) &&
+            main.textContent.includes(text('百炼生成女声', 'Model Studio generates the female voice')),
+            'Serena uses cloud speech and board EQ');
+        }
+      }
+      mode().click();
+      check(model().disabled && model().value === 'qwen-audio-3.1-realtime-flash' &&
+        vad().disabled && vad().value === 'smart_turn_v2', 'Speaker model and VAD locked');
+      check(link().type === 'password' && !link().value && start().disabled, 'Private link required');
+      await testRecording(w, main, mode, link, text);
+      check(!posts.length && !wifiPosts.length && start().disabled, 'Preparing audio never posts to device');
+      check(main.textContent.includes('16 kHz') && main.textContent.includes(text('云端筛选', 'cloud filtering')),
+        'Privacy and format guidance');
+      for (const invalid of ['http://cdn.example.com/me.wav', 'https://127.0.0.1/a',
+        'https://device.local/a', 'https://a@cdn.example.com/a', 'https://cdn.example.com/',
+        'https://cdn.example.com:444/a', 'https://cdn.example.com/a#private',
+        'https://cdn.example.com/%0a', 'https://cdn.example.com/' + 'x'.repeat(1024)]) {
+        input(link(), invalid);
+        saveButton().click();
+        check(start().disabled && !posts.length, 'Reject bad reference');
+      }
+      const secret = 'https://cdn.example.com:443/me.wav?sig=demo%2Babc&expiry=10';
+      input(link(), secret);
+      check(!start().disabled && voice().value === 'xuxiaoqiao_v3.1' &&
+        preset().selectedOptions[0].textContent.includes(text('徐小俏 · 达妮娅调音', 'Xu Xiaoqiao · Daniya EQ')),
+        'Audio default and signed URL');
+      choose('longwan_v3.1');
+      check(voice().value === 'longwan_v3.1', 'Longwan remains selectable');
+      choose('longanlingxi_v3.1');
+      check(voice().value === 'longanlingxi_v3.1', 'Audio preset');
+      choose('xuxiaoqiao_v3.1');
+      mode().click();
+      check(voice().value === 'Mia' && !model().disabled, 'Restore unsaved Omni voice');
+      mode().click();
+      check(link().value === secret && voice().value === 'xuxiaoqiao_v3.1', 'Restore Audio draft');
+      await save();
+      check(posts.length === 1 && posts[0].obj.voiceprint_url === secret && !posts[0].obj.api_key &&
+        posts[0].obj.voice === 'xuxiaoqiao_v3.1' && !posts[0].obj.clear_voiceprint, 'Enroll');
+      check(!link().value && !d.documentElement.outerHTML.includes('demo%2Babc') &&
+        !JSON.stringify(w.localStorage).includes('demo%2Babc'), 'No link replay or persistence in browser');
+      input(voice(), 'a'.repeat(128));
+      check(start().disabled, 'Limit voice ID to 127 ASCII characters');
+      input(voice(), 'a'.repeat(127));
+      status.qwen_state = 'error';
+      status.qwen_reason = 'Voiceprint verification unavailable. Check the enrollment recording and wake again';
+      await save();
+      check(main.textContent.includes(text('声纹验证暂不可用', 'Voiceprint verification unavailable')) &&
+        main.textContent.includes(text('百炼能否读取录音', 'Model Studio can read it')),
+        'Localized voiceprint recovery steps');
+      check(!('voiceprint_url' in posts[1].obj) && !posts[1].obj.clear_voiceprint, 'Keep saved link');
+      input(field(text('业务空间 ID', 'Workspace ID')), 'ws-other');
+      input(key(), 'new-test-only');
+      check(start().disabled, 'Changing host also requires a new reference');
+      input(link(), secret);
+      check(!start().disabled, 'Replacement unlocks save');
+      button(text('放弃修改', 'Discard')).click();
+      check(!link().value && !key().value && mode().checked && saveButton().disabled, 'Discard edits');
+      mode().click();
+      saveButton().click();
+      check(start().disabled && posts.length === 2, 'Removal requires explicit confirmation');
+      toggle(text('确认清除已保存的本人录音链接', 'Confirm removal')).click();
+      await save();
+      check(posts.length === 3 && posts[2].obj.clear_voiceprint && !posts[2].obj.voiceprint_url &&
+        posts[2].obj.voice === 'Serena' && posts[2].obj.model === 'qwen3.5-omni-flash-realtime' &&
+        posts[2].obj.vad_mode === 'server_vad', 'Clear saved link and restore regular mode');
+      check(requests.every((r) => r.target.origin === w.location.origin), 'No browser fetch of recording');
+      return;
+    }
     if (scenario !== 'advanced') {
       const start = () => button('保存、启用语音并重启');
       check(start().disabled && !main.querySelector('details').open, 'Key required, advanced collapsed');
@@ -255,7 +490,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
           return;
         }
       }
-      input(key(), 'only-test-placeholder');
+      input(key(), 'demo-val');
       check(!start().disabled, 'Quick setup available');
       if (scenario === 'retry') {
         start().click();
@@ -281,9 +516,9 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         check(d.body.textContent.includes('热点可能暂时断开'), 'Reconnect guidance');
       } else check(!wifiPosts.length, 'Existing Wi-Fi stays unchanged');
       assert.deepEqual(posts.at(-1).obj, {
-        enabled: true, api_key: 'only-test-placeholder', clear_api_key: false,
+        enabled: true, api_key: 'demo-val', clear_api_key: false,
         ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-flash-realtime',
-        model: 'qwen3.5-omni-flash-realtime', voice: 'Tina', vad_mode: 'server_vad',
+        model: 'qwen3.5-omni-flash-realtime', voice: 'Serena', vad_mode: 'server_vad',
       });
       check(key().value === '' && !main.textContent.includes('已就绪'), 'No secret or false ready');
       return;
@@ -301,7 +536,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     check(main.textContent.includes('未配置 API Key'), 'Initial status');
     check(main.textContent.includes('Qwen 3.8'), 'Workspace hint');
     check(main.textContent.includes('保存的配置损坏'), 'Corrupt settings recovery');
-    check(field('音色').value === 'Tina', 'Default voice');
+    check(field('音色').value === 'Serena', 'Default voice');
     check(key().type === 'password', 'Password field');
     check(field('语音活动检测').value === 'semantic_vad', 'Default VAD');
     check(button('保存本页').disabled, 'No changes');
@@ -312,13 +547,13 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         'wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime',
       'Workspace URL generation',
     );
-    input(key(), 'only-test-placeholder');
+    input(key(), 'demo-val');
     check(!button('保存本页').disabled, 'Changed settings');
     await save();
     check(
       posts.length === 1 &&
         posts[0].obj.enabled &&
-        posts[0].obj.api_key === 'only-test-placeholder',
+        posts[0].obj.api_key === 'demo-val',
       'Enabled and supplied key',
     );
     check(posts[0].init.redirect === 'error', 'No redirect');
@@ -328,9 +563,9 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       'POST excludes recovery metadata',
     );
     check(key().value === '' && key().placeholder === 'sk-****', 'Mask is placeholder only');
-    check(!d.documentElement.outerHTML.includes('only-test-placeholder'), 'No key in markup');
+    check(!d.documentElement.outerHTML.includes('demo-val'), 'No key in markup');
     check(
-      !JSON.stringify(w.localStorage).includes('only-test-placeholder'),
+      !JSON.stringify(w.localStorage).includes('demo-val'),
       'No key in localStorage',
     );
     check(!main.textContent.includes('保存的配置损坏'), 'Recovery finished');
@@ -357,7 +592,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       'Explicit key deletion',
     );
     check(key().placeholder === '', 'No saved key after deletion');
-    input(key(), 'only-test-placeholder');
+    input(key(), 'demo-val');
     status.qwen_https = false;
     button('保存本页').click();
     await until(
@@ -410,6 +645,10 @@ testApiGuard()
   .then(() => test(true, true, true, 'wifi'))
   .then(() => test(true, true, true, 'connected'))
   .then(() => test(true, true, true, 'legacy'))
+  .then(() => test(true, true, true, 'oldServer', 'zh-cn'))
+  .then(() => test(true, true, true, 'oldServer', 'en'))
+  .then(() => test(true, true, true, 'personal', 'zh-cn'))
+  .then(() => test(true, true, true, 'personal', 'en'))
   .then(() => {
     console.log('Qwen UI: %d/%d checks PASS', checks, checks);
   })

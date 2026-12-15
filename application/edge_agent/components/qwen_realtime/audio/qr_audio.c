@@ -13,28 +13,49 @@
 #include "freertos/task.h"
 #include "qr_audio_board.h"
 #include "qr_audio_dsp.h"
+#include "qr_wake.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "qr_audio";
 
 enum {
-    CLOUD_BLOCK = QR_DMA_FRAMES * 3 / 2,
-    PLAYBACK_CAPACITY = QR_CLOUD_RATE * 12,
+    PLAYBACK_CAPACITY = QR_CLOUD_RATE * QR_PLAYBACK_SECONDS,
+    PLAYBACK_FALLBACK = QR_CLOUD_RATE * 12,
+    NET_HEADROOM = 1024 * 1024,
     REFERENCE_DELAY = QR_CODEC_RATE * CONFIG_QR_AEC_DELAY_MS / 1000,
-    UPLINK_CAPACITY = QR_AUDIO_FRAME_SAMPLES * 8,
+    UPLINK_CAPACITY = QR_AUDIO_FRAME_SAMPLES * QR_UPLINK_FRAMES,
     AFE_MAX_CHUNK = 1024,
     DRAIN_BLOCKS = QR_DMA_DESCRIPTORS + 1,
     ECHO_HOLD_US = 160000,
     MIC_PRIORITY = 15,
     PLAY_PRIORITY = 16,
+    WAKE_PRIORITY = 5,
+    WAKE_CAPACITY = QR_CODEC_RATE / 2,
 };
 
-_Static_assert(QR_PREBUFFER_SAMPLES % CLOUD_BLOCK == 0 && (size_t)QR_PREBUFFER_SAMPLES <= PLAYBACK_CAPACITY,
+_Static_assert((unsigned)QR_DMA_FRAMES == QR_NATIVE_BLOCK && (unsigned)QR_CODEC_RATE == QR_NATIVE_RATE,
+               "DSP tick must equal one native I2S block");
+_Static_assert(QR_PREBUFFER_SAMPLES % QR_CLOUD_BLOCK == 0 && QR_REBUFFER_SAMPLES % QR_CLOUD_BLOCK == 0 &&
+               (size_t)QR_REBUFFER_SAMPLES <= PLAYBACK_FALLBACK,
                "Playback prebuffer must fit the ring and contain whole DMA blocks");
+_Static_assert(QR_CUE_SAMPLES % QR_DMA_FRAMES == 0, "Ready cue must contain whole DMA blocks");
+
+typedef struct {
+    uint32_t read_frames;
+    uint32_t dropped;
+    uint32_t deltas;
+    uint32_t underflows;
+    uint32_t overflows;
+    size_t uplink_peak;
+    size_t playback_peak_ms;
+    int64_t last_read_us;
+    int64_t max_read_gap_us;
+} turn_stats_t;
 
 struct qr_audio {
     qr_audio_board_t board;
     afe_aec_handle_t *aec;
+    const qr_voice_profile_t *profile;
     size_t feed_frames;
     int16_t *mr;       // Only the capture worker touches interleaved microphone/reference PCM.
     int16_t *clean;    // One aligned AEC output block, in internal RAM.
@@ -47,21 +68,25 @@ struct qr_audio {
     // Never hold it over I2S, AFE, network I/O or waits for another task.
     SemaphoreHandle_t lock;
     SemaphoreHandle_t available;
+    SemaphoreHandle_t wake_available;
+    qr_wake_handle_t wake;
+    qr_wake_queue_t standby;
+    size_t wake_chunk;
+    int16_t *wake_pcm;
+    bool cue_on_ready;
+    size_t cue_remaining;
+    int64_t cue_hold_until;
+    bool output_in_flight;
     qr_pcm_ring_t uplink;
     qr_pcm_ring_t ref;
     qr_jitter_t jitter;
     bool ready;
     uint32_t session;
     uint32_t playback_epoch;
-    uint32_t dropped;
-    uint32_t overflows;
+    turn_stats_t stats;
     unsigned mute_blocks;
     unsigned pa_tail;
     int64_t far_until;
-    int64_t last_delta_us;
-    int64_t max_gap_us;
-    int64_t last_uplink_read_us;
-    int64_t max_uplink_read_gap_us;
 
     qr_audio_health_t health;
     atomic_bool stopping;
@@ -100,10 +125,35 @@ static void interrupt_locked(qr_audio_handle_t a)
     ++a->playback_epoch;
     a->mute_blocks = DRAIN_BLOCKS;
     a->pa_tail = 0;
-    a->last_delta_us = 0;
+    a->cue_remaining = 0;
+    a->cue_hold_until = 0;
+    a->output_in_flight = false;
     qr_audio_board_amp(&a->board, false);
     qr_jitter_reset(&a->jitter);
     reset_reference(a);
+}
+
+// Snapshot under the same lock as queue operations. A finished stream can
+// only drain, so no subsequent underrun can be charged to its successor.
+static turn_stats_t take_stats_locked(qr_audio_handle_t a)
+{
+    turn_stats_t stats = a->stats;
+    stats.underflows = a->jitter.underflows;
+    a->jitter.underflows = 0;
+    a->stats = (turn_stats_t){0};
+    return stats;
+}
+
+static void log_stats(const char *reason, turn_stats_t stats)
+{
+    if (stats.read_frames || stats.dropped || stats.deltas || stats.overflows || stats.underflows) {
+        ESP_LOGI(TAG, "turn=%s up_frames=%" PRIu32 " up_dropped=%" PRIu32
+                 " up_peak=%zums up_read_gap=%" PRId64 "ms down_deltas=%" PRIu32
+                 " down_peak=%zums underflow=%" PRIu32 " overflow=%" PRIu32,
+                 reason, stats.read_frames, stats.dropped, stats.uplink_peak / (QR_CODEC_RATE / 1000),
+                 stats.max_read_gap_us / 1000, stats.deltas, stats.playback_peak_ms,
+                 stats.underflows, stats.overflows);
+    }
 }
 
 void qr_audio_interrupt(qr_audio_handle_t a)
@@ -112,28 +162,89 @@ void qr_audio_interrupt(qr_audio_handle_t a)
         return;
     }
     xSemaphoreTake(a->lock, portMAX_DELAY);
+    // Speech-start notifications before the first reply must not erase uplink losses.
+    turn_stats_t stats = {0};
+    if (a->stats.deltas || a->stats.overflows) {
+        stats = take_stats_locked(a);
+    }
     interrupt_locked(a);
     xSemaphoreGive(a->lock);
+    log_stats("interrupt", stats);
 }
 
-void qr_audio_set_ready(qr_audio_handle_t a, bool ready)
+bool qr_audio_playing(qr_audio_handle_t a)
+{
+    if (!a) {
+        return false;
+    }
+    xSemaphoreTake(a->lock, portMAX_DELAY);
+    bool playing = a->ready && (a->cue_remaining || a->output_in_flight || a->pa_tail ||
+                                esp_timer_get_time() < a->far_until);
+    xSemaphoreGive(a->lock);
+    return playing;
+}
+
+bool qr_audio_take_wake(qr_audio_handle_t a)
+{
+    if (!a) {
+        return false;
+    }
+    xSemaphoreTake(a->lock, portMAX_DELAY);
+    bool hit = a->standby.pending;
+    if (hit) {
+        a->standby.pending = false;
+        a->cue_on_ready = true;
+    }
+    xSemaphoreGive(a->lock);
+    return hit;
+}
+
+void qr_audio_arm_wake(qr_audio_handle_t a)
+{
+    if (a) {
+        xSemaphoreTake(a->lock, portMAX_DELAY);
+        if (!a->ready) {
+            ++a->session;
+            a->cue_on_ready = false;
+            qr_wake_reset(&a->standby, true);
+        }
+        xSemaphoreGive(a->lock);
+    }
+}
+
+void qr_audio_set_ready(qr_audio_handle_t a, bool ready, unsigned output_hz)
 {
     if (!a) {
         return;
     }
+    turn_stats_t stats = {0};
     xSemaphoreTake(a->lock, portMAX_DELAY);
-    if (a->ready != ready) {
+    if (ready && output_hz != QR_NATIVE_RATE && output_hz != QR_CLOUD_RATE) {
+        ready = false;
+    }
+    if (a->ready != ready || (ready && a->jitter.block != output_hz * 16 / 1000)) {
+        if (a->ready && ready) {
+            interrupt_locked(a);
+        }
         a->ready = ready;
         ++a->session;
-        a->last_uplink_read_us = 0;
+        stats = take_stats_locked(a);
         qr_pcm_clear(&a->uplink);
-        if (!ready) {
+        if (ready) {
+            qr_jitter_configure(&a->jitter, output_hz);
+            qr_wake_reset(&a->standby, false);
+            if (a->cue_on_ready) {
+                a->cue_remaining = QR_CUE_SAMPLES;
+                a->cue_on_ready = false;
+            }
+        } else {
             interrupt_locked(a);
         }
     }
     xSemaphoreGive(a->lock);
     if (!ready) {
         xSemaphoreGive(a->available);
+        log_stats("disconnect", stats);
     }
 }
 
@@ -144,17 +255,23 @@ bool qr_audio_read(qr_audio_handle_t a, int16_t *pcm, size_t samples, uint32_t t
     }
     TickType_t start = xTaskGetTickCount();
     TickType_t limit = pdMS_TO_TICKS(timeout_ms);
+    bool waiting = false;
+    uint32_t session = 0;
     for (;;) {
         xSemaphoreTake(a->lock, portMAX_DELAY);
-        bool ready = a->ready;
+        // A disconnect may be followed by a new session before a waiting TX task runs.
+        bool ready = a->ready && (!waiting || session == a->session);
+        session = a->session;
+        waiting = true;
         bool got = ready && a->uplink.count >= samples &&
                    qr_pcm_read(&a->uplink, pcm, samples) == samples;
         if (got) {
             int64_t now = esp_timer_get_time();
-            if (a->last_uplink_read_us && now - a->last_uplink_read_us > a->max_uplink_read_gap_us) {
-                a->max_uplink_read_gap_us = now - a->last_uplink_read_us;
+            ++a->stats.read_frames;
+            if (a->stats.last_read_us && now - a->stats.last_read_us > a->stats.max_read_gap_us) {
+                a->stats.max_read_gap_us = now - a->stats.last_read_us;
             }
-            a->last_uplink_read_us = now;
+            a->stats.last_read_us = now;
         }
         xSemaphoreGive(a->lock);
         if (got || !ready) {
@@ -172,16 +289,16 @@ bool qr_audio_write(qr_audio_handle_t a, const int16_t *pcm, size_t samples)
     if (!a || !pcm || !samples) {
         return false;
     }
-    int64_t now = esp_timer_get_time();
     xSemaphoreTake(a->lock, portMAX_DELAY);
     bool accepted = a->ready && qr_jitter_push(&a->jitter, pcm, samples);
     if (accepted) {
-        if (a->last_delta_us && now - a->last_delta_us > a->max_gap_us) {
-            a->max_gap_us = now - a->last_delta_us;
+        ++a->stats.deltas;
+        size_t queued_ms = a->jitter.ring.count * 16 / a->jitter.block;
+        if (queued_ms > a->stats.playback_peak_ms) {
+            a->stats.playback_peak_ms = queued_ms;
         }
-        a->last_delta_us = now;
     } else if (a->ready) {
-        ++a->overflows;
+        ++a->stats.overflows;
     }
     xSemaphoreGive(a->lock);
     return accepted;
@@ -193,17 +310,10 @@ void qr_audio_finish(qr_audio_handle_t a)
         return;
     }
     xSemaphoreTake(a->lock, portMAX_DELAY);
-    a->jitter.finished = true;
-    a->last_delta_us = 0;
-    uint32_t underflow = a->jitter.underflows;
-    uint32_t overflows = a->overflows;
-    uint32_t dropped = a->dropped;
-    int64_t gap = a->max_gap_us;
-    int64_t read_gap = a->max_uplink_read_gap_us;
+    a->jitter.finished = a->ready;
+    turn_stats_t stats = take_stats_locked(a);
     xSemaphoreGive(a->lock);
-    ESP_LOGI(TAG, "max audio delta gap=%" PRId64 "ms playback underflow=%" PRIu32
-             " overflow=%" PRIu32 " uplink dropped=%" PRIu32 " max uplink read gap=%" PRId64 "ms",
-             gap / 1000, underflow, overflows, dropped, read_gap / 1000);
+    log_stats("finish", stats);
 }
 
 static void worker_exit(qr_audio_handle_t a)
@@ -211,6 +321,42 @@ static void worker_exit(qr_audio_handle_t a)
     // Last use of a. The owner may free it as soon as all worker counts reach zero.
     atomic_fetch_sub(&a->workers, 1);
     vTaskDelete(NULL);
+}
+
+static void wake_task(void *arg)
+{
+    qr_audio_handle_t a = arg;
+    uint32_t last_epoch = 0;
+    unsigned consecutive = 0;
+    while (!atomic_load(&a->stopping)) {
+        xSemaphoreTake(a->lock, portMAX_DELAY);
+        uint32_t epoch = a->standby.epoch;
+        qr_pcm_ring_t *r = &a->standby.ring;
+        bool got = a->standby.armed && r->count >= a->wake_chunk &&
+                   qr_pcm_read(r, a->wake_pcm, a->wake_chunk) == a->wake_chunk;
+        xSemaphoreGive(a->lock);
+        if (!got) {
+            consecutive = 0;
+            xSemaphoreTake(a->wake_available, pdMS_TO_TICKS(100));
+            continue;
+        }
+        bool hit = qr_wake_detect(a->wake, a->wake_pcm, epoch != last_epoch);
+        last_epoch = epoch;
+        if (hit) {
+            xSemaphoreTake(a->lock, portMAX_DELAY);
+            bool latched = qr_wake_latch(&a->standby, epoch);
+            xSemaphoreGive(a->lock);
+            if (latched) {
+                ESP_LOGI(TAG, "offline wake detected");
+            }
+        }
+        if (++consecutive >= 8) {
+            // Yield even if a long scheduling stall left a continuous backlog.
+            consecutive = 0;
+            vTaskDelay(1);
+        }
+    }
+    worker_exit(a);
 }
 
 static void mic_task(void *arg)
@@ -230,11 +376,20 @@ static void mic_task(void *arg)
         record_health(a, QR_HEALTH_MIC, err);
         if (err != ESP_OK) {
             pending = 0;
+            xSemaphoreTake(a->lock, portMAX_DELAY);
+            if (a->standby.armed) {
+                qr_wake_reset(&a->standby, true);
+            }
+            xSemaphoreGive(a->lock);
             vTaskDelay(pdMS_TO_TICKS(20) + 1);
             continue;
         }
         xSemaphoreTake(a->lock, portMAX_DELAY);
         if (!a->ready || session != a->session) {
+            if (session == a->session && a->standby.armed && !a->mute_blocks) {
+                qr_wake_push(&a->standby, a->mr, a->feed_frames);
+                xSemaphoreGive(a->wake_available);
+            }
             xSemaphoreGive(a->lock);
             continue;
         }
@@ -258,6 +413,12 @@ static void mic_task(void *arg)
             xSemaphoreGive(a->lock);
             continue;
         }
+        // Keep AEC running during the ready cue, but never upload the cue itself.
+        if (a->cue_remaining || now < a->cue_hold_until) {
+            pending = 0;
+            xSemaphoreGive(a->lock);
+            continue;
+        }
         size_t src = 0;
         size_t count = a->feed_frames;
         while (src < count) {
@@ -275,7 +436,10 @@ static void mic_task(void *arg)
                     !qr_above_threshold(a->capture, pending, CONFIG_QR_AEC_RESIDUAL_THRESHOLD)) {
                     memset(a->capture, 0, pending * sizeof(int16_t));
                 }
-                if (qr_frame_push(&a->uplink, a->capture, pending, &a->dropped)) {
+                if (qr_frame_push(&a->uplink, a->capture, pending, &a->stats.dropped)) {
+                    if (a->uplink.count > a->stats.uplink_peak) {
+                        a->stats.uplink_peak = a->uplink.count;
+                    }
                     xSemaphoreGive(a->available);
                 }
                 pending = 0;
@@ -287,33 +451,41 @@ static void mic_task(void *arg)
 }
 
 typedef struct {
-    qr_resampler_t filter;
+    qr_playback_dsp_t dsp;
     uint32_t epoch;
-    bool flush;
-    bool active;
 } playback_t;
 
 static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
 {
     size_t count = 0;
+    size_t cue = 0;
     bool end = false;
     xSemaphoreTake(a->lock, portMAX_DELAY);
     if (p->epoch != a->playback_epoch) {
         memset(p, 0, sizeof(*p));
         p->epoch = a->playback_epoch;
     }
-    if (a->ready && !a->mute_blocks && !p->flush) {
-        count = qr_jitter_pull(&a->jitter, a->cloud, CLOUD_BLOCK, &end);
+    const size_t block = a->jitter.block;
+    if (a->ready && !a->mute_blocks && !p->dsp.flush) {
+        if (a->cue_remaining) {
+            cue = a->cue_remaining;
+            a->cue_remaining -= QR_DMA_FRAMES;
+            a->cue_hold_until = esp_timer_get_time() + (CONFIG_QR_AEC_DELAY_MS + 48) * 1000;
+        } else {
+            count = qr_jitter_pull(&a->jitter, a->cloud, block, &end);
+        }
     }
+    // Drain the EQ on starvation too, before resuming from a new prebuffer.
+    bool sound = cue || count || p->dsp.flush ||
+                 (p->dsp.active && (a->profile || (end && block == QR_CLOUD_BLOCK)));
+    a->output_in_flight = sound;
     xSemaphoreGive(a->lock);
 
-    bool sound = count || p->flush || (p->active && end);
-    if (sound) {
-        // One final block of zeros flushes a full or nearly full FIR tail.
-        memset(a->cloud + count, 0, (CLOUD_BLOCK - count) * sizeof(int16_t));
-        qr_resample_24_to_16(&p->filter, a->cloud, CLOUD_BLOCK, a->mono, CONFIG_QR_PLAYBACK_GAIN_PERCENT);
-        p->flush = end && CLOUD_BLOCK - count < QR_FIR_TAPS;
-        p->active = count && !end;
+    if (cue) {
+        qr_ready_cue(a->mono, QR_DMA_FRAMES, QR_CUE_SAMPLES - cue);
+    } else if (sound) {
+        qr_render_block(&p->dsp, a->profile, a->cloud, block, count, end, a->mono,
+                        CONFIG_QR_PLAYBACK_GAIN_PERCENT);
     } else {
         memset(a->mono, 0, QR_DMA_FRAMES * sizeof(int16_t));
     }
@@ -388,6 +560,25 @@ static bool allocate_ring(qr_pcm_ring_t *ring, size_t samples)
     return ring->pcm != NULL;
 }
 
+static bool allocate_playback(qr_pcm_ring_t *ring)
+{
+    // Audio starts before the large, contiguous WebSocket packet pool.
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    if (heap_caps_get_largest_free_block(caps) >= PLAYBACK_CAPACITY * sizeof(int16_t) + NET_HEADROOM &&
+        allocate_ring(ring, PLAYBACK_CAPACITY)) {
+        if (heap_caps_get_largest_free_block(caps) < NET_HEADROOM) {
+            heap_caps_free(ring->pcm);
+            ring->pcm = NULL;
+        }
+    }
+    if (!ring->pcm && !allocate_ring(ring, PLAYBACK_FALLBACK)) {
+        return false;
+    }
+    ESP_LOGI(TAG, "playback=%zu samples PSRAM largest free block=%zuB",
+             ring->capacity, heap_caps_get_largest_free_block(caps));
+    return true;
+}
+
 static bool launch(qr_audio_handle_t a, TaskFunction_t fn, const char *name, uint32_t stack, unsigned priority)
 {
     atomic_fetch_add(&a->workers, 1);
@@ -402,28 +593,34 @@ static esp_err_t initialize(qr_audio_handle_t a)
 {
     a->lock = xSemaphoreCreateMutex();
     a->available = xSemaphoreCreateBinary();
-    ESP_RETURN_ON_FALSE(a->lock && a->available, ESP_ERR_NO_MEM, TAG, "audio semaphores");
+    a->wake_available = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(a->lock && a->available && a->wake_available, ESP_ERR_NO_MEM, TAG, "audio semaphores");
+    ESP_RETURN_ON_ERROR(qr_wake_open(&a->wake, &a->wake_chunk), TAG, "offline wake");
+    a->wake_pcm = internal_pcm(a->wake_chunk);
+    ESP_RETURN_ON_FALSE(a->wake_pcm && allocate_ring(&a->standby.ring, WAKE_CAPACITY),
+                        ESP_ERR_NO_MEM, TAG, "wake buffers");
+    qr_wake_reset(&a->standby, true);
     ESP_RETURN_ON_ERROR(create_afe(a), TAG, "AFE");
     a->mr = internal_pcm(a->feed_frames * 2);
     a->clean = internal_pcm(a->feed_frames);
     a->capture = internal_pcm(QR_AUDIO_FRAME_SAMPLES);
-    a->cloud = internal_pcm(CLOUD_BLOCK);
+    a->cloud = internal_pcm(QR_CLOUD_BLOCK);
     a->mono = internal_pcm(QR_DMA_FRAMES);
     a->stereo = internal_pcm(QR_DMA_FRAMES * 2);
     ESP_RETURN_ON_FALSE(a->mr && a->clean && a->capture && a->cloud && a->mono && a->stereo &&
                         allocate_ring(&a->uplink, UPLINK_CAPACITY) &&
                         allocate_ring(&a->ref, REFERENCE_DELAY + a->feed_frames + QR_DMA_FRAMES) &&
-                        allocate_ring(&a->jitter.ring, PLAYBACK_CAPACITY), ESP_ERR_NO_MEM, TAG, "PCM buffers");
-    a->jitter.prebuffer = QR_PREBUFFER_SAMPLES;
+                        allocate_playback(&a->jitter.ring), ESP_ERR_NO_MEM, TAG, "PCM buffers");
     reset_reference(a);
     ESP_RETURN_ON_ERROR(qr_audio_board_open(&a->board, a->stereo), TAG, "board");
     a->mute_blocks = DRAIN_BLOCKS;
     ESP_RETURN_ON_FALSE(launch(a, playback_task, "qr_play", 4096, PLAY_PRIORITY) &&
-                        launch(a, mic_task, "qr_mic", 6144, MIC_PRIORITY), ESP_ERR_NO_MEM, TAG, "audio tasks");
+                        launch(a, mic_task, "qr_mic", 6144, MIC_PRIORITY) &&
+                        launch(a, wake_task, "qr_wake", 12288, WAKE_PRIORITY), ESP_ERR_NO_MEM, TAG, "audio tasks");
     return ESP_OK;
 }
 
-esp_err_t qr_audio_start(qr_audio_handle_t *out)
+esp_err_t qr_audio_start(qr_audio_handle_t *out, const char *voice)
 {
     if (!out) {
         return ESP_ERR_INVALID_ARG;
@@ -436,6 +633,7 @@ esp_err_t qr_audio_start(qr_audio_handle_t *out)
     atomic_init(&a->health.faults, 0);
     atomic_init(&a->workers, 0);
     atomic_init(&a->stopping, false);
+    a->profile = qr_voice_select(voice);
     esp_err_t err = initialize(a);
     if (err != ESP_OK) {
         qr_audio_stop(a);
@@ -451,13 +649,22 @@ void qr_audio_stop(qr_audio_handle_t a)
         return;
     }
     atomic_store(&a->stopping, true);
+    if (a->wake_available) {
+        xSemaphoreGive(a->wake_available);
+    }
     if (a->lock && a->available) {
-        qr_audio_set_ready(a, false);
+        qr_audio_set_ready(a, false, 0);
     }
     while (atomic_load(&a->workers)) {
         vTaskDelay(1);
     }
     qr_audio_board_close(&a->board);
+    qr_wake_close(a->wake);
+    heap_caps_free(a->standby.ring.pcm);
+    heap_caps_free(a->wake_pcm);
+    if (a->wake_available) {
+        vSemaphoreDelete(a->wake_available);
+    }
     if (a->aec) {
         afe_aec_destroy(a->aec);
     }

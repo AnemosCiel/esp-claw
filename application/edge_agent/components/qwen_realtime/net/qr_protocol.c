@@ -7,6 +7,31 @@
 
 enum { WS_CONT = 0, WS_TEXT = 1, WS_CONTROL = 8, JSON_DEPTH_LIMIT = 16 };
 
+void qr_dialog_wake(qr_dialog_t *d, int64_t now_us)
+{
+    *d = (qr_dialog_t){.awake = true, .last_activity_us = now_us};
+}
+
+bool qr_dialog_poll(qr_dialog_t *d, int64_t now_us, bool speaking, bool playing)
+{
+    if (d->awake && playing) {
+        d->last_activity_us = now_us;
+    }
+    // A smart-turn onset is tentative. Pause expiry during a long utterance,
+    // but only QR_SPEECH_END (a valid turn) commits its activity timestamp.
+    // A missing speech_stopped must not leave a live microphone indefinitely.
+    // Repeated onset events cannot extend this single-utterance watchdog.
+    if (!speaking) {
+        d->speech_deadline_us = 0;
+    } else if (!d->speech_deadline_us) {
+        d->speech_deadline_us = now_us + 120000000LL;
+    }
+    if (now_us >= d->speech_deadline_us && now_us - d->last_activity_us >= 30000000LL) {
+        d->awake = false;
+    }
+    return d->awake;
+}
+
 static qr_piece_result_t discard(qr_fragment_t *s)
 {
     *s = (qr_fragment_t){0};
@@ -57,10 +82,30 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
     return QR_COMPLETE;
 }
 
-bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad)
+static unsigned requested_output_hz(const char *model)
 {
-    if (!dst || !cap || !model || !*model || !voice || !*voice || !vad ||
-        (strcmp(vad, "server_vad") && strcmp(vad, "semantic_vad"))) {
+    return model && (!strcmp(model, "qwen3.5-omni-flash-realtime") ||
+                     !strcmp(model, "qwen3.5-omni-plus-realtime")) ? 16000 : 24000;
+}
+
+void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint)
+{
+    memset(s, 0, sizeof(*s));
+    s->voiceprint = voiceprint;
+    s->output_hz = requested_output_hz(model);
+}
+
+bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
+                       const char *voiceprint_url)
+{
+    if (!dst || !cap || !model || !*model || !voice || !*voice || strlen(voice) >= 128 ||
+        !vad || !voiceprint_url) {
+        return false;
+    }
+    bool voiceprint = *voiceprint_url != '\0';
+    if (voiceprint != (strcmp(model, "qwen-audio-3.1-realtime-flash") == 0) ||
+        (voiceprint ? strcmp(vad, "smart_turn_v2") :
+                      (strcmp(vad, "server_vad") && strcmp(vad, "semantic_vad")))) {
         return false;
     }
     // The web schema restricts voice IDs to these JSON-safe characters.
@@ -75,14 +120,57 @@ bool qr_session_update(char *dst, size_t cap, const char *model, const char *voi
     const bool omni38 = !strncmp(model, "qwen3.8-", sizeof("qwen3.8-") - 1);
     const char *layout = omni38 ? ",\"sample_format\":\"s16le\",\"channels\":1,"
                                   "\"packing\":\"interleaved\",\"channel_layout\":\"mono\"" : "";
+    static const char persona[] =
+        "你是《鸣潮》的达妮娅，拉海洛星炬学院虚质科学部的学生。"
+        "用温柔轻盈、略慵懒的年轻女声，自然地说中文。活泼俏皮，偶尔神秘，喜欢泡泡，偶尔称对方为漂泊者。"
+        "每次简短回答一两句，不朗读动作、旁白或工具名。"
+        "只在对方明确要求时使用工具。听到就聊到这吧、关机、休息吧、先这样吧等结束对话的意思，"
+        "直接调用end_conversation，不再说话。关灯只调用set_light，三个分量都为零。"
+        "调色时把要求转换为RGB，调用set_light并根据结果简短回应。";
+    static const char tools[] =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"end_conversation\","
+        "\"description\":\"结束当前对话并回到本地待唤醒状态，不关灯。\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"set_light\","
+        "\"description\":\"设置板载彩灯颜色，红绿蓝分量均为0至255的整数，全零关灯。\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"red\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
+        "\"green\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
+        "\"blue\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}},"
+        "\"required\":[\"red\",\"green\",\"blue\"]}}}]";
+    if (voiceprint) {
+        if (strncmp(voiceprint_url, "https://", 8) || !voiceprint_url[8] ||
+            strlen(voiceprint_url) >= 1024 || strpbrk(voiceprint_url, "\r\n\t ")) {
+            return false;
+        }
+        cJSON *url = cJSON_CreateStringReference(voiceprint_url);
+        char *encoded = url ? cJSON_PrintUnformatted(url) : NULL;
+        cJSON_Delete(url);
+        if (!encoded) {
+            return false;
+        }
+        int length = snprintf(dst, cap,
+                              "{\"type\":\"session.update\",\"session\":{"
+                              "\"modalities\":[\"audio\",\"text\"],\"voice\":\"%s\","
+                              "\"instructions\":\"%s\",\"tools\":%s,"
+                              "\"input_audio_format\":\"pcm\",\"output_audio_format\":\"pcm\","
+                              "\"speech_rate\":0.96,\"enable_speech_emotion\":true,"
+                              "\"turn_detection\":{\"type\":\"smart_turn_v2\","
+                              "\"voiceprint_audio_urls\":[%s]}}}", voice, persona, tools, encoded);
+        cJSON_free(encoded);
+        return length > 0 && (size_t)length < cap;
+    }
     int n = snprintf(dst, cap,
                      "{\"type\":\"session.update\",\"session\":{"
+                     "\"instructions\":\"%s\",\"tools\":%s,"
                      "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
                      "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000%s}},"
-                     "\"output\":{%s%s%s\"format\":{\"type\":\"pcm\",\"sample_rate\":24000}}},"
+                     "\"output\":{%s%s%s\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
                      "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},"
-                     "\"turn_detection\":{\"type\":\"%s\"}}}", voice, layout,
-                     omni38 ? "\"voice\":\"" : "", omni38 ? voice : "", omni38 ? "\"," : "", vad);
+                     "\"turn_detection\":{\"type\":\"%s\",\"silence_duration_ms\":650}}}",
+                     persona, tools, voice, layout,
+                     omni38 ? "\"voice\":\"" : "", omni38 ? voice : "", omni38 ? "\"," : "",
+                     requested_output_hz(model), vad);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -136,15 +224,225 @@ static bool equals(const char *a, const char *b)
     return a && !strcmp(a, b);
 }
 
+static const char *skip_space(const char *p)
+{
+    return p + strspn(p, " \t\r\n");
+}
+
+// Only the two advertised flat schemas are executable. Parse decimal octets
+// directly so rounding (including underflow to zero) cannot turn invalid JSON
+// numbers into valid colors. Unknown, duplicate and trailing fields all fail.
+static void parse_arguments(qr_call_t *call, const char *name, const char *args)
+{
+    if (!args || strlen(args) > 256) {
+        return;
+    }
+    const char *p = skip_space(args);
+    if (*p != '{') {
+        return;
+    }
+    p = skip_space(p + 1);
+    if (equals(name, "end_conversation")) {
+        if (*p == '}' && !*skip_space(p + 1)) {
+            call->kind = QR_END;
+        }
+        return;
+    }
+    if (!equals(name, "set_light")) {
+        return;
+    }
+    uint8_t *channels[] = {&call->red, &call->green, &call->blue};
+    static const char *const keys[] = {"\"red\"", "\"green\"", "\"blue\""};
+    unsigned mask = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned ch = 0;
+        while (ch < 3 && strncmp(p, keys[ch], strlen(keys[ch]))) {
+            ++ch;
+        }
+        if (ch == 3 || (mask & (1u << ch))) {
+            return;
+        }
+        mask |= 1u << ch;
+        p = skip_space(p + strlen(keys[ch]));
+        if (*p != ':') {
+            return;
+        }
+        p = skip_space(p + 1);
+        size_t digits = strspn(p, "0123456789");
+        if (!digits || digits > 3 || (digits > 1 && *p == '0')) {
+            return;
+        }
+        unsigned value = 0;
+        while (digits--) {
+            value = value * 10 + (unsigned)(*p++ - '0');
+        }
+        if (value > 255) {
+            return;
+        }
+        *channels[ch] = (uint8_t)value;
+        p = skip_space(p);
+        if (*p != (i == 2 ? '}' : ',')) {
+            return;
+        }
+        p = skip_space(p + 1);
+    }
+    if (!*p) {
+        call->kind = QR_LIGHT;
+    }
+}
+
+static bool unique_fields(const cJSON *obj)
+{
+    if (!cJSON_IsObject(obj) || cJSON_GetArraySize(obj) > 64) {
+        return false;
+    }
+    const cJSON *item;
+    cJSON_ArrayForEach(item, obj) {
+        if (cJSON_GetObjectItemCaseSensitive(obj, item->string) != item) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool optional_string(const cJSON *obj, const char *key, const char *expected)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return !item || equals(cJSON_GetStringValue(item), expected);
+}
+
+// Legacy acknowledgements omit part or all of the format. Only an explicit,
+// valid PCM echo can override our request, and never after playback starts.
+static bool accept_output(qr_session_t *s, const cJSON *root)
+{
+    const cJSON *obj = root;
+    const char *path[] = {"session", "audio", "output", "format"};
+    for (size_t i = 0; i < sizeof(path) / sizeof(path[0]); ++i) {
+        obj = cJSON_GetObjectItemCaseSensitive(obj, path[i]);
+        if (!obj) {
+            return true;
+        }
+        if (!unique_fields(obj)) {
+            return false;
+        }
+        if (i == 0 && !optional_string(obj, "output_audio_format", "pcm")) {
+            return false;
+        }
+    }
+    const cJSON *channels = cJSON_GetObjectItemCaseSensitive(obj, "channels");
+    if (!optional_string(obj, "type", "pcm") || !optional_string(obj, "sample_format", "s16le") ||
+        !optional_string(obj, "channel_layout", "mono") ||
+        (channels && (!cJSON_IsNumber(channels) || channels->valuedouble != 1))) {
+        return false;
+    }
+    const cJSON *rate = cJSON_GetObjectItemCaseSensitive(obj, "sample_rate");
+    if (rate) {
+        double hz = rate->valuedouble;
+        if (!cJSON_IsNumber(rate) || (hz != 16000 && hz != 24000) || (s->updated && hz != s->output_hz)) {
+            return false;
+        }
+        s->output_hz = (unsigned)hz;
+    }
+    return true;
+}
+
+static bool stage_call(qr_session_t *s, const cJSON *item)
+{
+    const char *id = field(item, "call_id");
+    if (!unique_fields(item) || !id || !*id || strlen(id) >= QR_ID_CAP ||
+        id[strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")]) {
+        return false;
+    }
+    qr_call_t call = {0};
+    strcpy(call.id, id);
+    if (!cJSON_GetObjectItemCaseSensitive(item, "status") || equals(field(item, "status"), "completed")) {
+        parse_arguments(&call, field(item, "name"), field(item, "arguments"));
+    }
+    for (unsigned i = 0; i < s->call_count; ++i) {
+        qr_call_t *old = &s->calls[i];
+        if (equals(id, old->id)) {
+            // The streamed event and final output may contain the same call.
+            if (old->kind != call.kind || old->red != call.red ||
+                old->green != call.green || old->blue != call.blue) {
+                old->kind = QR_REJECT;
+            }
+            return true;
+        }
+    }
+    if (s->call_count == QR_CALL_LIMIT) {
+        return false;
+    }
+    for (unsigned i = 0; i < sizeof(s->seen) / sizeof(s->seen[0]); ++i) {
+        if (equals(id, s->seen[i])) {
+            call.kind = QR_REJECT;
+            s->calls[s->call_count++] = call;
+            return true;
+        }
+    }
+    // Reserve even a cancelled or invalid call so a later response cannot
+    // reuse the ID with a different payload.
+    strcpy(s->seen[s->next_id], id);
+    s->next_id = (s->next_id + 1) % (sizeof(s->seen) / sizeof(s->seen[0]));
+    s->calls[s->call_count++] = call;
+    return true;
+}
+
+static qr_action_t completed_tools(qr_session_t *s, const cJSON *response)
+{
+    const cJSON *output = cJSON_GetObjectItemCaseSensitive(response, "output");
+    if (output && !cJSON_IsArray(output)) {
+        return QR_INVALID;
+    }
+    const cJSON *item;
+    cJSON_ArrayForEach(item, output) {
+        if (equals(field(item, "type"), "function_call") && !stage_call(s, item)) {
+            return QR_INVALID;
+        }
+    }
+    for (unsigned i = 0; i < s->call_count; ++i) {
+        if (s->calls[i].kind == QR_END) {
+            s->call_count = 0;
+            return QR_SLEEP; // stop takes precedence over other commands
+        }
+    }
+    return s->call_count ? QR_TOOLS : QR_IGNORE;
+}
+
+bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t),
+                       bool (*send)(void *, const char *, size_t), void *ctx)
+{
+    if (!s->call_count || s->active || !s->tools_allowed) {
+        return false;
+    }
+    s->tools_allowed = false;
+    unsigned count = s->call_count;
+    s->call_count = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const qr_call_t *call = &s->calls[i];
+        const char *result = "{\\\"ok\\\":false,\\\"error\\\":\\\"invalid or repeated request\\\"}";
+        if (call->kind == QR_LIGHT) {
+            result = light(call->red, call->green, call->blue) ? "{\\\"ok\\\":true}" :
+                     "{\\\"ok\\\":false,\\\"error\\\":\\\"light unavailable\\\"}";
+        }
+        char reply[320];
+        int n = snprintf(reply, sizeof(reply),
+                         "{\"type\":\"conversation.item.create\",\"item\":{"
+                         "\"type\":\"function_call_output\",\"call_id\":\"%s\",\"output\":\"%s\"}}",
+                         call->id, result);
+        if (n <= 0 || (size_t)n >= sizeof(reply) || !send(ctx, reply, (size_t)n)) {
+            return false;
+        }
+    }
+    static const char resume[] = "{\"type\":\"response.create\"}";
+    s->awaiting_reply = send(ctx, resume, sizeof(resume) - 1);
+    return s->awaiting_reply;
+}
+
 static qr_action_t server_error(const cJSON *root)
 {
     const cJSON *err = cJSON_GetObjectItemCaseSensitive(root, "error");
     const char *code = field(err, "code");
     const char *id = field(err, "event_id");
-    // VAD may have already canceled the response before the request arrived.
-    if ((id && !strncmp(id, "qr_cancel_", 10)) || equals(code, "response_cancel_not_active")) {
-        return QR_IGNORE;
-    }
     if (equals(code, "InvalidApiKey") || equals(code, "InvalidApiKeyError") ||
         equals(code, "invalid_api_key") || equals(code, "AccessDenied")) {
         return QR_AUTH_ERROR;
@@ -152,6 +450,10 @@ static qr_action_t server_error(const cJSON *root)
     if (equals(code, "Throttling") || equals(code, "RateLimitExceeded") ||
         equals(code, "QuotaExceeded") || equals(code, "insufficient_quota")) {
         return QR_LIMIT_ERROR;
+    }
+    // An overflow cancellation can cross the end of the same response.
+    if ((id && !strncmp(id, "qr_cancel_", 10)) || equals(code, "response_cancel_not_active")) {
+        return QR_IGNORE;
     }
     return QR_SERVER_ERROR; // Do not log arbitrary error strings or reflected headers.
 }
@@ -161,15 +463,27 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
     const cJSON *response = cJSON_GetObjectItemCaseSensitive(root, "response");
     const char *id = response ? field(response, "id") : field(root, "response_id");
     if (equals(type, "response.created")) {
-        if (!id || !*id || strlen(id) >= sizeof(s->response_id)) {
+        if (!unique_fields(response) || !id || !*id || strlen(id) >= sizeof(s->response_id)) {
             return QR_INVALID;
         }
-        if (equals(id, s->response_id)) {
+        if (s->voiceprint && !s->user_turn && !s->awaiting_reply) {
             return QR_IGNORE;
         }
+        const unsigned history = sizeof(s->recent_responses) / sizeof(s->recent_responses[0]);
+        for (unsigned i = 0; i < history; ++i) {
+            if (equals(id, s->recent_responses[i])) {
+                return QR_IGNORE;
+            }
+        }
+        strcpy(s->recent_responses[s->next_response], id);
+        s->next_response = (s->next_response + 1) % history;
         strcpy(s->response_id, id);
         s->active = true;
         s->audio_finished = false;
+        s->call_count = 0;
+        s->tools_allowed = s->user_turn;
+        s->awaiting_reply = false;
+        s->user_turn = false;
         return QR_BEGIN;
     }
     // Require the active response's ID. A canceled response can still produce
@@ -177,14 +491,29 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
     if (!s->active || !equals(id, s->response_id)) {
         return QR_IGNORE;
     }
+    if (equals(type, "response.function_call_arguments.done")) {
+        return !s->tools_allowed || stage_call(s, root) ? QR_IGNORE : QR_INVALID;
+    }
     if (equals(type, "response.done")) {
         s->active = false;
+        bool allowed = s->tools_allowed;
+        s->tools_allowed = false;
+        if (!unique_fields(response)) {
+            return QR_INVALID;
+        }
         const char *status = field(response, "status");
         if (equals(status, "failed")) {
             return QR_SERVER_ERROR;
         }
         if (equals(status, "canceled") || equals(status, "cancelled") || equals(status, "incomplete")) {
             return QR_MUTE;
+        }
+        if (allowed && equals(status, "completed")) {
+            qr_action_t action = completed_tools(s, response);
+            if (action != QR_IGNORE) {
+                s->tools_allowed = action == QR_TOOLS;
+                return action;
+            }
         }
         return s->audio_finished ? QR_IGNORE : QR_FINISH;
     }
@@ -209,6 +538,39 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
     return QR_IGNORE;
 }
 
+static qr_action_t block_voice(qr_session_t *s)
+{
+    s->phase = QR_BLOCKED;
+    s->speaking = s->active = s->tools_allowed = false;
+    s->call_count = 0;
+    return QR_VOICE_ERROR;
+}
+
+static qr_action_t registration(qr_session_t *s, const cJSON *root, const char *type)
+{
+    if (!s->voiceprint || s->phase == QR_BLOCKED) {
+        return QR_IGNORE;
+    }
+    const char *id = field(root, "item_id");
+    if (!id || !*id || strlen(id) >= sizeof(s->registration_id) ||
+        (s->phase != QR_WAIT_UPDATED && s->phase != QR_READY) ||
+        (s->registration_id[0] && !equals(id, s->registration_id))) {
+        return block_voice(s);
+    }
+    if (equals(type, "voiceprint_audio_list.in_progress")) {
+        strcpy(s->registration_id, id);
+    } else if (equals(type, "voiceprint_audio_list.completed") && s->registration_id[0]) {
+        s->registered = true;
+    } else {
+        return block_voice(s); // failed, unpaired completion or unknown state
+    }
+    if (s->phase == QR_WAIT_UPDATED && s->registered && s->updated) {
+        s->phase = QR_READY;
+        return QR_ENABLE;
+    }
+    return QR_IGNORE;
+}
+
 qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event)
 {
     *event = (qr_event_t){0};
@@ -224,17 +586,30 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         ++end;
     }
     const char *type = field(root, "type");
-    if (end != json + length || !type) {
+    if (end != json + length || !type || !unique_fields(root)) {
         return QR_INVALID;
     }
     if (equals(type, "error")) {
         return server_error(root);
     }
+    if (!strncmp(type, "voiceprint_audio_list.", sizeof("voiceprint_audio_list.") - 1)) {
+        return registration(s, root, type);
+    }
     if (s->phase == QR_WAIT_CREATED && equals(type, "session.created")) {
         s->phase = QR_SEND_UPDATE;
         return QR_UPDATE;
     }
-    if (s->phase == QR_WAIT_UPDATED && equals(type, "session.updated")) {
+    if ((s->phase == QR_WAIT_UPDATED || s->phase == QR_READY) && equals(type, "session.updated")) {
+        if (!accept_output(s, root)) {
+            return QR_INVALID;
+        }
+        if (s->updated) {
+            return QR_IGNORE;
+        }
+        s->updated = true;
+        if (s->voiceprint && !s->registered) {
+            return QR_IGNORE;
+        }
         s->phase = QR_READY;
         return QR_ENABLE;
     }
@@ -242,9 +617,34 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         return QR_IGNORE;
     }
     if (equals(type, "input_audio_buffer.speech_started")) {
-        bool cancel = s->active;
+        if (s->voiceprint) {
+            const char *id = field(root, "item_id");
+            if (!id || !*id || strlen(id) >= sizeof(s->speech_id)) {
+                return block_voice(s);
+            }
+            strcpy(s->speech_id, id);
+        }
+        // VAD owns turn transitions. A late response.cancel has no target
+        // response ID and could cancel the next turn or raise a server error.
+        bool interrupted = s->active;
         s->active = false;
-        return cancel ? QR_CANCEL : QR_MUTE;
+        s->speaking = true;
+        s->user_turn = false;
+        s->awaiting_reply = false;
+        s->tools_allowed = false;
+        s->call_count = 0;
+        return interrupted ? QR_BARGE : QR_MUTE;
+    }
+    if (equals(type, "input_audio_buffer.speech_stopped") && s->speaking) {
+        if (s->voiceprint && !equals(field(root, "item_id"), s->speech_id)) {
+            return block_voice(s);
+        }
+        s->speaking = false;
+        if (s->voiceprint && cJSON_GetObjectItemCaseSensitive(root, "reason")) {
+            return QR_IGNORE; // smart_turn_v2 retracted this provisional turn
+        }
+        s->user_turn = true;
+        return QR_SPEECH_END;
     }
     if (equals(type, "conversation.item.input_audio_transcription.completed")) {
         event->value = field(root, "transcript");

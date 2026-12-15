@@ -19,6 +19,7 @@ import { Switch } from '../components/ui/Switch';
 import { t } from '../i18n';
 import { appStatus, configGeneration, reloadStatus } from '../state/config';
 import { useDirtyTracker } from '../state/dirty';
+import { QwenRecording } from './QwenRecording';
 
 const stateLabels = {
   disabled: 'qwenDisabled',
@@ -27,7 +28,31 @@ const stateLabels = {
   ready: 'qwenReady',
   error: 'qwenError',
   standby: 'qwenStandby',
+  sleeping: 'qwenSleeping',
 } as const;
+
+const audioModel = 'qwen-audio-3.1-realtime-flash';
+const audioVoice = 'xuxiaoqiao_v3.1';
+const omniDefaults = {
+  model: 'qwen3.5-omni-flash-realtime', voice: 'Serena', vad_mode: 'server_vad',
+} as const;
+const validId = (value: string, limit: number) =>
+  value.length <= limit && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value);
+
+// Mirror the firmware's public DNS and signed HTTPS path rules. The browser
+// must never fetch, preview or resolve the user's enrollment URL.
+function validReference(url: string) {
+  if (url.length > 1023) return false;
+  const match = /^https:\/\/([a-zA-Z0-9.-]+)(?::443)?\/([^?].*)$/.exec(url);
+  if (!match?.[1] || !match[2] || match[1].length > 253) return false;
+  const labels = match[1].split('.');
+  const tld = labels.at(-1)!.toLowerCase();
+  return labels.length >= 2 && /^[a-z]{2,63}$/.test(tld) &&
+    !['localhost', 'local', 'lan', 'internal', 'home', 'arpa', 'invalid', 'test', 'onion'].includes(tld) &&
+    labels.every((label) => /^[a-zA-Z0-9-]{1,63}$/.test(label) && !label.startsWith('-') && !label.endsWith('-')) &&
+    /^[a-zA-Z0-9._~:/?@!$&()*+,;=%-]+$/.test(match[2]) &&
+    !/%(?![a-fA-F0-9]{2})|%[01]|%7[fF]/.test(match[2]);
+}
 
 type QwenProps = { onRestartRequest: (wifiChange?: boolean) => void };
 
@@ -40,11 +65,15 @@ export const QwenPage: Component<QwenProps> = (props) => {
       <div class="px-5 pt-4 space-y-3">
         <Banner kind={state() === 'ready' ? 'success' : state() === 'error' ? 'error' : 'info'}>
           <span class="font-semibold mr-3">{t('qwenRuntime')}</span>
-          {t(stateLabels[state()])}
-          <Show when={appStatus()?.qwen_reason}>
-            <div class="mt-1 text-xs break-words">{appStatus()?.qwen_reason}</div>
+          {t(stateLabels[state()] ?? 'qwenStandby')}
+          <Show when={state() !== 'sleeping' && appStatus()?.qwen_reason}>
+            <div class="mt-1 text-xs break-words">
+              {appStatus()?.qwen_reason?.startsWith('Voiceprint verification unavailable')
+                ? t('qwenVoiceprintUnavailable') : appStatus()?.qwen_reason}
+            </div>
           </Show>
         </Banner>
+        <p class="text-sm">{t('qwenWakeGuide')}</p>
         <Show
           when={appStatus()?.qwen_https === true}
           fallback={<Banner kind="error" message={t('qwenHttpsDown')} />}
@@ -93,6 +122,24 @@ const QwenForm: Component<QwenProps> = (props) => {
     !!ssid() && bytes(ssid()) <= 31 &&
     (!password() || (bytes(password()) >= 8 && bytes(password()) <= 63));
   const [clearKey, setClearKey] = createSignal(false);
+  const [personal, setPersonal] = createSignal(false);
+  const [advancedOpen, setAdvancedOpen] = createSignal(false);
+  const [reference, setReference] = createSignal('');
+  const [clearReference, setClearReference] = createSignal(false);
+  let normal: Pick<QwenSettings, 'model' | 'voice' | 'vad_mode'> = omniDefaults;
+  let personalVoice = audioVoice;
+  const legacy = () => typeof saved()?.has_voiceprint !== 'boolean';
+  const switchMode = (value: boolean) => batch(() => {
+    if (value) {
+      normal = { model: form.model, voice: form.voice, vad_mode: form.vad_mode };
+      setForm({ model: audioModel, voice: personalVoice, vad_mode: 'smart_turn_v2' });
+    } else {
+      personalVoice = form.voice;
+      setForm(normal);
+    }
+    setPersonal(value);
+    setClearReference(false);
+  });
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
   const [confirmOpen, setConfirmOpen] = createSignal(false);
@@ -101,6 +148,8 @@ const QwenForm: Component<QwenProps> = (props) => {
     if (!base) return false;
     return (
       clearKey() ||
+      personal() !== !!base.has_voiceprint ||
+      !!reference() ||
       !!form.api_key ||
       form.enabled !== base.enabled ||
       form.ws_url !== base.ws_url ||
@@ -129,13 +178,25 @@ const QwenForm: Component<QwenProps> = (props) => {
     form.ws_url.split('?')[0] !== saved()?.ws_url.split('?')[0];
 
   const missingWorkspace = () => form.model.startsWith('qwen3.8-') && !workspace();
+  const changingHost = () => form.ws_url.split('?')[0] !== saved()?.ws_url.split('?')[0];
+  const deletingReference = () => !!saved()?.has_voiceprint && !personal();
+  const referenceError = () => {
+    if (!personal()) return deletingReference() && !clearReference() && t('qwenConfirmClear');
+    if (reference()) return !validReference(reference()) && t('qwenInvalidReference');
+    if (!saved()?.has_voiceprint) return t('qwenReferenceRequired');
+    return changingHost() && t('qwenReferenceHost');
+  };
+  const validModel = () => validId(form.model, 95) && (form.model === audioModel) === personal();
+  const validVoice = () => validId(form.voice, 127);
+  const presets = () => personal()
+    ? [audioVoice, 'longwan_v3.1', 'longanlingxi_v3.1']
+    : [omniDefaults.voice, 'Tina', 'Mia'];
+  const validMode = () => !referenceError() && validModel() && validVoice() &&
+    (form.vad_mode === 'smart_turn_v2') === personal();
   const useBeijing = () => {
-    const model = 'qwen3.5-omni-flash-realtime';
     setForm({
-      model,
-      ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=' + model,
-      voice: 'Tina',
-      vad_mode: 'server_vad',
+      ...omniDefaults,
+      ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=' + omniDefaults.model,
       api_key: '',
     });
   };
@@ -148,6 +209,11 @@ const QwenForm: Component<QwenProps> = (props) => {
       // The read mask is a placeholder only. Never post it as a replacement.
       const { enabled, ws_url, model, voice, vad_mode } = settings;
       setForm({ enabled, ws_url, model, voice, vad_mode, api_key: '' });
+      normal = omniDefaults;
+      personalVoice = settings.has_voiceprint ? voice : audioVoice;
+      setPersonal(!!settings.has_voiceprint);
+      setReference('');
+      setClearReference(false);
       setClearKey(false);
       setError('');
     });
@@ -167,14 +233,14 @@ const QwenForm: Component<QwenProps> = (props) => {
   onMount(() => void load());
 
   const canStart = () =>
-    !clearKey() && !needsKey() && !missingWorkspace() &&
+    validMode() && !clearKey() && !needsKey() && !missingWorkspace() &&
     !!(form.api_key || saved()?.api_key) && (!showWifi() || wifiValid());
 
   const save = async (mode: 'start' | 'wifi' | 'advanced') => {
     if (busy() || !saved()) return;
     if (mode === 'start' && !canStart()) return;
     if (mode === 'wifi' && (!wifiValid() || dirty())) return;
-    if (mode === 'advanced' && (!dirty() || needsKey() || wifiEdited())) return;
+    if (mode === 'advanced' && (!dirty() || needsKey() || wifiEdited() || !validMode())) return;
     setBusy(true);
     setError('');
     let wifiSaved = false;
@@ -202,8 +268,12 @@ const QwenForm: Component<QwenProps> = (props) => {
       const result = await saveQwenSettings(
         mode === 'start' ? { ...form, enabled: true } : form,
         clearKey(),
+        personal() ? reference() : '',
+        deletingReference() && clearReference(),
       );
       if (generation !== configGeneration()) return;
+      if (!!result.has_voiceprint !== personal() || (personal() && result.model !== audioModel))
+        throw new Error(t('qwenSaveError'));
       if (mode === 'start' && (result.enabled !== true || !result.api_key || result.recovery_required))
         throw new Error(t('qwenSaveError'));
       apply(result);
@@ -285,8 +355,14 @@ const QwenForm: Component<QwenProps> = (props) => {
                 onInput={(event) => setForm('api_key', event.currentTarget.value.trim())}
               />
               <p class="sm:col-span-2 text-sm break-all">
-                {form.model} · {form.ws_url.split('/')[2]}
+                {form.model} · {form.ws_url.split('/')[2]} · {form.voice}
               </p>
+              <Show when={!legacy()} fallback={<Banner class="sm:col-span-2" message={t('qwenLegacy')} />}>
+                <p class="sm:col-span-2 text-sm">
+                  {form.voice === omniDefaults.voice || form.voice === audioVoice
+                    ? t('qwenTuning') : t('qwenUntuned')}
+                </p>
+              </Show>
               <Button
                 variant="primary"
                 class="sm:col-span-2"
@@ -302,7 +378,7 @@ const QwenForm: Component<QwenProps> = (props) => {
               </Show>
             </div>
           </StaticConfigBlock>
-          <details>
+          <details onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
             <summary class="cursor-pointer px-5 py-4 font-semibold">{t('qwenAdvanced')}</summary>
             <div class="grid gap-4 sm:grid-cols-2 px-5 pb-4">
               <Switch
@@ -343,21 +419,76 @@ const QwenForm: Component<QwenProps> = (props) => {
               <Show when={form.enabled && !form.api_key && (clearKey() || !saved()?.api_key)}>
                 <Banner class="sm:col-span-2" message={t('qwenKeyRequired')} />
               </Show>
+              <Switch
+                class="sm:col-span-2"
+                checked={personal()}
+                disabled={legacy()}
+                label={t('qwenPersonal')}
+                hint={t('qwenPersonalHint')}
+                onChange={switchMode}
+              />
+              <Show when={personal()}>
+                <Banner class="sm:col-span-2" message={t('qwenPersonalPrivacy')} />
+                <Show when={advancedOpen()}><QwenRecording /></Show>
+                <TextInput
+                  full
+                  type="password"
+                  autocomplete="new-password"
+                  autocapitalize="none"
+                  spellcheck={false}
+                  label={t('qwenReference')}
+                  hint={saved()?.has_voiceprint ? t('qwenKeepReference') : t('qwenNewReference')}
+                  value={reference()}
+                  error={referenceError()}
+                  onInput={(event) => setReference(event.currentTarget.value.trim())}
+                />
+              </Show>
+              <Show when={deletingReference()}>
+                <Switch
+                  class="sm:col-span-2"
+                  label={t('qwenClearReference')}
+                  hint={t('qwenConfirmClear')}
+                  checked={clearReference()}
+                  onChange={setClearReference}
+                />
+              </Show>
               <TextInput
                 full
                 label={t('llmModel')}
+                disabled={personal()}
+                error={!validModel() && t('qwenInvalidModel')}
                 maxLength={95}
                 value={form.model}
                 onInput={(event) => setForm('model', event.currentTarget.value.trim())}
               />
               <TextInput
                 label={t('qwenVoice')}
-                maxLength={63}
+                hint={t('qwenCustomVoice')}
+                error={!validVoice() && t('qwenInvalidVoice')}
                 value={form.voice}
                 onInput={(event) => setForm('voice', event.currentTarget.value.trim())}
               />
               <SelectInput
+                label={t('qwenPresets')}
+                value={presets().includes(form.voice) ? form.voice : ''}
+                onChange={(event) => setForm('voice', event.currentTarget.value)}
+              >
+                <option value="">{t('qwenCustom')}</option>
+                {/* Keep both lists mounted so mode and value can update in the same batch. */}
+                <optgroup label="Omni" hidden={personal()} disabled={personal()}>
+                  <option value={omniDefaults.voice}>{legacy() ? omniDefaults.voice : t('qwenSerena')}</option>
+                  <option value="Tina">Tina</option>
+                  <option value="Mia">{t('qwenMia')}</option>
+                </optgroup>
+                <optgroup label="Qwen-Audio 3.1" hidden={!personal()} disabled={!personal()}>
+                  <option value={audioVoice}>{t('qwenXiaoqiao')}</option>
+                  <option value="longwan_v3.1">longwan_v3.1</option>
+                  <option value="longanlingxi_v3.1">longanlingxi_v3.1</option>
+                </optgroup>
+              </SelectInput>
+              <SelectInput
                 label={t('qwenVad')}
+                disabled={personal()}
                 value={form.vad_mode}
                 onChange={(event) =>
                   setForm('vad_mode', event.currentTarget.value as QwenSettings['vad_mode'])
@@ -365,6 +496,9 @@ const QwenForm: Component<QwenProps> = (props) => {
               >
                 <option value="semantic_vad">{t('qwenSemantic')}</option>
                 <option value="server_vad">{t('qwenServer')}</option>
+                <Show when={personal()}>
+                  <option value="smart_turn_v2">smart_turn_v2</option>
+                </Show>
               </SelectInput>
             </div>
             <Show when={wifiEdited()}>

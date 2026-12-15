@@ -24,36 +24,36 @@ static void test_defaults_and_url(void)
     CHECK(qr_config_valid(&saved));
     CHECK(!saved.enabled && saved.api_key[0] == 0);
     CHECK(!strcmp(qr_config_masked_key(&saved), ""));
-    CHECK(!strcmp(saved.voice, "Tina"));
+    CHECK(!strcmp(saved.voice, "Serena"));
     CHECK(!strcmp(saved.vad_mode, "server_vad"));
     CHECK(!strcmp(saved.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-flash-realtime"));
     CHECK(!qr_config_needs_workspace(&saved));
     next = saved;
     next.enabled = true;
     strcpy(next.api_key, "unit-test-placeholder");
-    CHECK(!qr_config_prepare(&next, &saved, false));
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(qr_config_valid(&next) && !qr_config_needs_workspace(&next));
     strcpy(next.model, "qwen3.8-omni-flash-realtime");
     strcpy(next.vad_mode, "semantic_vad");
-    CHECK(!qr_config_prepare(&next, &saved, false));
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(qr_config_needs_workspace(&next));
     strcpy(next.ws_url, "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime");
-    CHECK(!qr_config_prepare(&next, &saved, false));
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(qr_config_needs_workspace(&next));
     strcpy(next.ws_url, WORKSPACE);
-    CHECK(!qr_config_prepare(&next, &saved, false));
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(!strcmp(next.ws_url, WORKSPACE "?model=qwen3.8-omni-flash-realtime"));
     CHECK(!qr_config_needs_workspace(&next));
     strcpy(next.ws_url, GLOBAL_WS "?model=stale");
     strcpy(next.model, "qwen3.5-omni-flash-realtime");
     strcpy(next.vad_mode, "server_vad");
     CHECK(!qr_config_valid(&next));
-    CHECK(!qr_config_prepare(&next, &saved, false));
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(!strcmp(next.ws_url, GLOBAL_WS "?model=qwen3.5-omni-flash-realtime"));
     CHECK(qr_config_valid(&next));
     CHECK(!qr_config_needs_workspace(&next));
     strcpy(next.ws_url, QR_DEFAULT_WS_URL);
-    CHECK(!qr_config_prepare(&next, &saved, false));
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(!qr_config_needs_workspace(&next));
 }
 
@@ -65,36 +65,36 @@ static void test_secret(void)
     CHECK(!strcmp(qr_config_masked_key(&saved), "sk-****"));
     qr_config_defaults(&next);
     strcpy(next.model, "alternate");
-    CHECK(!qr_config_prepare(&next, &saved, false));
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(!strcmp(next.api_key, saved.api_key));
     next.api_key[0] = 0;
     strcpy(next.ws_url, WORKSPACE);
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     CHECK(!next.api_key[0]);
-    CHECK(!qr_config_prepare(&next, &saved, true));
+    CHECK(!qr_config_prepare(&next, &saved, true, false));
     for (size_t i = 0; i < sizeof(next.api_key); ++i) {
         if (next.api_key[i]) {
             CHECK(false);
         }
     }
     strcpy(next.api_key, "replacement");
-    CHECK(qr_config_prepare(&next, &saved, true));
-    CHECK(!qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, true, false));
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(!strcmp(next.api_key, "replacement"));
     saved = next;
     next.api_key[0] = 0;
     strcpy(next.ws_url, GLOBAL_WS);
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     strcpy(next.ws_url, "wss://ws-other.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime");
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     strcpy(next.api_key, qr_config_masked_key(&saved));
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     strcpy(next.api_key, "prefix\r\nheader");
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     memset(next.api_key, 'a', sizeof(next.api_key));
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     next.api_key[sizeof(next.api_key) - 1] = 0;
-    CHECK(!qr_config_prepare(&next, &saved, false));
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
 }
 
 static void test_rejections(void)
@@ -120,20 +120,20 @@ static void test_rejections(void)
     next = saved;
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
         strcpy(next.ws_url, bad[i]);
-        CHECK(qr_config_prepare(&next, &saved, false));
+        CHECK(qr_config_prepare(&next, &saved, false, false));
         CHECK(!qr_config_valid(&next));
     }
     memset(next.ws_url, 'x', sizeof(next.ws_url));
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     next = saved;
     strcpy(next.vad_mode, "unknown");
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     next = saved;
     strcpy(next.model, "model&token=test");
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     next = saved;
     next.voice[0] = 0;
-    CHECK(qr_config_prepare(&next, &saved, false));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
     next = saved;
     memset(next.voice, 'a', sizeof(next.voice));
     CHECK(!qr_config_valid(&next));
@@ -149,11 +149,67 @@ static void test_rejections(void)
     CHECK(!qr_config_valid(NULL));
 }
 
+static void test_voiceprint(void)
+{
+    qr_config_t saved, next;
+    qr_config_defaults(&saved);
+    CHECK(!saved.voiceprint_url[0]);
+    next = saved;
+    strcpy(next.model, QR_VOICEPRINT_MODEL);
+    CHECK(qr_config_prepare(&next, &saved, false, false));
+    strcpy(next.vad_mode, QR_VOICEPRINT_VAD);
+    CHECK(qr_config_prepare(&next, &saved, false, false));
+    const char *bad[] = {
+        "http://cdn.example.org/s.wav", "https://localhost/s.wav", "https://a.LOCAL/s.wav",
+        "https://10.1.2.3/s.wav", "https://127.1/s.wav", "https://[::1]/s.wav",
+        "https://169.254.169.254/s.wav", "https://a.lan/s.wav", "https://host.internal/s.wav",
+        "https://.cdn.org/s.wav", "https://a..cn/s.wav", "https://cdn-.org/s.wav",
+        "https://a.cn:xyz/s.wav", "https://u:p@a.cn/s.wav", "https://user@cdn.org/s.wav",
+        "https://cdn.example.org", "https://cdn.example.org/", "https://cdn.example.org/?sig=x",
+        "https://cdn.org/a b", "https://cdn.org/a\nb", "https://cdn.org/a\"b",
+        "https://cdn.org/p\\dir", "https://cdn.org/a#frag", "https://cdn.org/a%", "https://cdn.org/%0D",
+        "https://cdn.org/b%00", "https://cdn.org/a%xy", "https://cdn.org/b%7f",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        strcpy(next.voiceprint_url, bad[i]);
+        CHECK(qr_config_prepare(&next, &saved, false, false));
+    }
+    memset(next.voiceprint_url, 'a', sizeof(next.voiceprint_url));
+    CHECK(qr_config_prepare(&next, &saved, false, false));
+    strcpy(next.voiceprint_url, "https://bucket.oss-cn-beijing.aliyuncs.com:443/a%20b.wav?sig=AB%2Fcd+EF%3D&expires=1");
+    next.voice[0] = 0;
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
+    CHECK(!strcmp(next.voice, "xuxiaoqiao_v3.1") && qr_config_valid(&next));
+    memset(next.voice, 'v', 127);
+    next.voice[127] = 0;
+    CHECK(qr_config_valid(&next));
+    saved = next;
+    strcpy(next.vad_mode, "server_vad");
+    CHECK(qr_config_prepare(&next, &saved, false, false));
+    next = saved;
+    strcpy(next.model, QR_DEFAULT_MODEL);
+    CHECK(qr_config_prepare(&next, &saved, false, false));
+    next = saved;
+    CHECK(qr_config_prepare(&next, &saved, false, true));
+    next.voiceprint_url[0] = 0;
+    CHECK(qr_config_prepare(&next, &saved, false, true));
+    strcpy(next.ws_url, WORKSPACE);
+    CHECK(qr_config_prepare(&next, &saved, false, false));
+    CHECK(!next.voiceprint_url[0]);
+    strcpy(next.voiceprint_url, "https://cdn.example.org/new.wav");
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
+    qr_config_defaults(&next);
+    memset(next.voiceprint_url + 1, 'z', sizeof(next.voiceprint_url) - 1);
+    CHECK(!qr_config_prepare(&next, &saved, false, true));
+    CHECK(!memcmp(next.voiceprint_url, (char[1024]){0}, 1024));
+}
+
 int main(void)
 {
     test_defaults_and_url();
     test_secret();
     test_rejections();
+    test_voiceprint();
     printf("Qwen config: %u/%u checks PASS\n", checks, checks);
     return 0;
 }

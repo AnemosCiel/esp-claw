@@ -3,11 +3,23 @@
 
 #include <stdbool.h>
 #include <stdatomic.h>
+#include "qr_protocol.h"
 
 typedef enum {
     NET_OK, NET_LINK, NET_AUTH, NET_LIMIT, NET_REPLY, NET_HANDSHAKE,
-    NET_FRAME, NET_BACKLOG, NET_TX, NET_ALLOC, NET_REDIRECT, NET_LOG, NET_DNS,
+    NET_FRAME, NET_BACKLOG, NET_TX, NET_ALLOC, NET_REDIRECT, NET_LOG, NET_DNS, NET_SLEEP, NET_VOICE,
 } net_fault_t;
+
+// Check the previous turn state before dispatch. An onset or handshake
+// queued while the task slept must not revive an expired connection.
+static inline net_fault_t qr_receive_deadline(qr_dialog_t *dialog, int64_t now_us,
+                                              bool speaking, bool playing, int64_t handshake_us)
+{
+    if (!qr_dialog_poll(dialog, now_us, speaking, playing)) {
+        return NET_SLEEP;
+    }
+    return handshake_us && now_us >= handshake_us ? NET_HANDSHAKE : NET_OK;
+}
 
 static inline void qr_first_fault(atomic_int *fault, net_fault_t reason)
 {

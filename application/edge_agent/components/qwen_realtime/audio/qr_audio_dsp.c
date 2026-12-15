@@ -1,8 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_audio_dsp.h"
+#include "qr_daniya_profile.h"
 
 #include <limits.h>
 #include <string.h>
+
+const qr_voice_profile_t *qr_voice_select(const char *voice)
+{
+    if (voice && *voice) {
+        for (size_t i = 0; i < sizeof(qr_daniya_profiles) / sizeof(qr_daniya_profiles[0]); ++i) {
+            if (strcmp(voice, qr_daniya_profiles[i].voice) == 0) {
+                return &qr_daniya_profiles[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+void qr_voice_reset(qr_voice_state_t *state)
+{
+    memset(state, 0, sizeof(*state));
+}
+
+void qr_voice_filter(const qr_voice_profile_t *profile, qr_voice_state_t *state, int16_t *mono, size_t samples)
+{
+    if (!profile) {
+        return;
+    }
+    for (size_t i = 0; i < samples; ++i) {
+        float x = mono[i];
+        // Transposed direct form II. Keep intermediate peaks in floating point.
+        for (size_t k = 0; k < sizeof(profile->sos) / sizeof(profile->sos[0]); ++k) {
+            const float *b = profile->sos[k];
+            float *delay = state->delay[k];
+            float y = b[0] * x + delay[0];
+            delay[0] = b[1] * x - b[3] * y + delay[1];
+            delay[1] = b[2] * x - b[4] * y;
+            x = y;
+        }
+        if (x >= INT16_MAX) {
+            mono[i] = INT16_MAX;
+        } else if (x <= INT16_MIN) {
+            mono[i] = INT16_MIN;
+        } else {
+            mono[i] = (int16_t)(x + (x < 0 ? -0.5f : 0.5f));
+        }
+    }
+}
 
 bool qr_health_update(qr_audio_health_t *health, qr_health_path_t path, bool success)
 {
@@ -30,6 +74,64 @@ void qr_pcm_clear(qr_pcm_ring_t *ring)
 {
     ring->head = 0;
     ring->count = 0;
+}
+
+void qr_wake_reset(qr_wake_queue_t *q, bool armed)
+{
+    qr_pcm_clear(&q->ring);
+    ++q->epoch;
+    q->armed = armed;
+    q->pending = false;
+}
+
+void qr_wake_push(qr_wake_queue_t *q, const int16_t *stereo, size_t frames)
+{
+    if (!q->armed || !frames) {
+        return;
+    }
+    qr_pcm_ring_t *r = &q->ring;
+    if (frames > r->capacity - r->count) {
+        // Never splice a stale syllable onto new speech if inference falls behind.
+        qr_wake_reset(q, true);
+        if (frames > r->capacity) {
+            return;
+        }
+    }
+    size_t dst = (r->head + r->count) % r->capacity;
+    for (size_t i = 0; i < frames; ++i) {
+        r->pcm[dst] = stereo[2 * i];
+        if (++dst == r->capacity) {
+            dst = 0;
+        }
+    }
+    r->count += frames;
+}
+
+bool qr_wake_latch(qr_wake_queue_t *q, uint32_t epoch)
+{
+    if (!q->armed || epoch != q->epoch) {
+        return false;
+    }
+    qr_wake_reset(q, false);
+    q->pending = true;
+    return true;
+}
+
+void qr_ready_cue(int16_t *mono, size_t count, size_t offset)
+{
+    // 1 kHz, -30 dBFS peak, 16 ms ramps at both edges to avoid a click.
+    static const int16_t cycle[] = {0, 392, 724, 946, 1024, 946, 724, 392,
+                                    0, -392, -724, -946, -1024, -946, -724, -392};
+    for (size_t i = 0; i < count; ++i) {
+        if (offset >= QR_CUE_SAMPLES) {
+            mono[i] = 0;
+            continue;
+        }
+        unsigned edge = offset < QR_CUE_SAMPLES / 2 ? offset : QR_CUE_SAMPLES - 1 - offset;
+        int level = edge < 256 ? (int)edge : 256;
+        mono[i] = cycle[offset % 16] * level / 256;
+        ++offset;
+    }
 }
 
 static void discard(qr_pcm_ring_t *ring, size_t n)
@@ -84,37 +186,90 @@ bool qr_frame_push(qr_pcm_ring_t *ring, const int16_t *frame, size_t n, uint32_t
     return qr_pcm_write(ring, frame, n);
 }
 
+bool qr_jitter_configure(qr_jitter_t *jitter, unsigned output_hz)
+{
+    if (output_hz != QR_NATIVE_RATE && output_hz != QR_CLOUD_RATE) {
+        return false;
+    }
+    qr_jitter_reset(jitter);
+    jitter->underflows = 0;
+    jitter->block = output_hz * 16 / 1000;
+    jitter->prebuffer = jitter->block * (QR_PREBUFFER_SAMPLES / QR_CLOUD_BLOCK);
+    jitter->rebuffer = jitter->block * (QR_REBUFFER_SAMPLES / QR_CLOUD_BLOCK);
+    return true;
+}
+
 bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n)
 {
     if (!qr_pcm_write(&jitter->ring, pcm, n)) {
         return false;
     }
-    jitter->finished = false;
+    if (jitter->finished) {
+        // A tool follow-up can arrive before the previous tail has reached the DAC.
+        // Drain that prefix independently, then apply a fresh startup gate.
+        jitter->drain = jitter->ring.count - n;
+        jitter->draining = jitter->playing || jitter->drain;
+        jitter->playing = false;
+        jitter->stalls = 0;
+        jitter->wait_blocks = 0;
+        jitter->finished = false;
+    }
     return true;
 }
 
 void qr_jitter_reset(qr_jitter_t *jitter)
 {
     qr_pcm_clear(&jitter->ring);
+    jitter->drain = 0;
+    jitter->draining = false;
+    jitter->stalls = 0;
+    jitter->wait_blocks = 0;
     jitter->playing = false;
     jitter->finished = false;
 }
 
 size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end)
 {
+    enum { BURST_WINDOW = 512 / 16, BURST_TARGET = 1600 / 16, RECOVERY_LIMIT = 2240 / 16 };
     *end = false;
-    if (!jitter->playing && !jitter->finished && jitter->ring.count < jitter->prebuffer) {
+    if (jitter->draining) {
+        size_t got = qr_pcm_read(&jitter->ring, pcm, n < jitter->drain ? n : jitter->drain);
+        jitter->drain -= got;
+        *end = !jitter->drain;
+        jitter->draining = !*end;
+        return got;
+    }
+    size_t target = jitter->prebuffer;
+    if (jitter->stalls >= 2 && jitter->rebuffer > target && jitter->rebuffer <= jitter->ring.capacity) {
+        target = jitter->rebuffer;
+        // Only on repeated starvation: a fast burst can restart within 512 ms.
+        // After 2240 ms return to the normal gate, never start on an empty queue.
+        if (jitter->block && jitter->wait_blocks <= BURST_WINDOW) {
+            target = jitter->block * BURST_TARGET;
+        } else if (jitter->block && jitter->wait_blocks >= RECOVERY_LIMIT) {
+            target = jitter->prebuffer;
+        }
+    }
+    if (!jitter->playing && !jitter->finished && jitter->ring.count < target) {
+        if (jitter->stalls && jitter->wait_blocks < RECOVERY_LIMIT) {
+            ++jitter->wait_blocks;
+        }
         return 0;
     }
     if (!jitter->finished && jitter->ring.count < n) {
         // Retain a partial block and resume only after another prebuffer.
         if (jitter->playing) {
             ++jitter->underflows;
+            jitter->wait_blocks = 1;
+            if (jitter->stalls < 2) {
+                ++jitter->stalls;
+            }
         }
         jitter->playing = false;
         return 0;
     }
     jitter->playing = true;
+    jitter->wait_blocks = 0;
     size_t got = qr_pcm_read(&jitter->ring, pcm, n);
     if (jitter->finished && !jitter->ring.count) {
         *end = true;
@@ -155,6 +310,30 @@ size_t qr_resample_24_to_16(qr_resampler_t *state, const int16_t *src, size_t n,
         state->phase = (state->phase + 1) % 3;
     }
     return written;
+}
+
+void qr_render_block(qr_playback_dsp_t *state, const qr_voice_profile_t *profile, int16_t *src, size_t block,
+                     size_t count, bool end, int16_t *dst, unsigned gain_percent)
+{
+    if ((block != QR_NATIVE_BLOCK && block != QR_CLOUD_BLOCK) || count > block || gain_percent > 100) {
+        memset(dst, 0, QR_NATIVE_BLOCK * sizeof(*dst));
+        *state = (qr_playback_dsp_t){0};
+        return;
+    }
+    memset(src + count, 0, (block - count) * sizeof(*src));
+    if (block == QR_CLOUD_BLOCK) {
+        qr_resample_24_to_16(&state->filter, src, block, dst, gain_percent);
+    } else {
+        for (size_t i = 0; i < block; ++i) {
+            dst[i] = (int32_t)src[i] * (int32_t)gain_percent / 100;
+        }
+    }
+    qr_voice_filter(profile, &state->eq, dst, QR_NATIVE_BLOCK);
+    state->flush = end && count && (profile || (block == QR_CLOUD_BLOCK && block - count < QR_FIR_TAPS));
+    state->active = count && !end;
+    if (profile && !state->flush && !state->active) {
+        qr_voice_reset(&state->eq);
+    }
 }
 
 void qr_ref_read(qr_pcm_ring_t *ref, int16_t *mr, size_t frames)

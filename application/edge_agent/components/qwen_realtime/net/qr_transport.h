@@ -9,6 +9,7 @@
 #ifdef ESP_PLATFORM
 #include <fcntl.h>
 #include <sys/select.h>
+#include "lwip/sockets.h"
 #include "esp_timer.h"
 #include "esp_tls.h"
 #include "esp_transport.h"
@@ -20,6 +21,12 @@ static bool qr_nonblock(int fd)
 {
     int flags = fcntl(fd, F_GETFL, 0);
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static bool qr_nodelay(int fd)
+{
+    int on = 1;
+    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)) == 0;
 }
 
 static int qr_wait_socket(int fd, int ms, bool write)
@@ -45,6 +52,9 @@ typedef struct {
     int64_t tx_deadline_us;     // WS TX lock serializes poll -> header -> optional payload
     bool attempted;             // WebSocket task only
     bool redirected;
+    bool nodelay;
+    atomic_bool tx_timeout;
+    atomic_bool rx_timeout;
     int fd;
     int64_t deadline_us;        // reset on Upgrade and each complete wire frame
 } qr_transport_t;
@@ -72,7 +82,13 @@ static int qr_connect_once(esp_transport_handle_t t, const char *host, int port,
         return -1;
     }
     qr_link.fd = esp_transport_get_socket(qr_link.tls);
-    return qr_link.fd >= 0 && qr_nonblock(qr_link.fd) ? 0 : -1;
+    if (qr_link.fd < 0 || !qr_nonblock(qr_link.fd)) {
+        return -1;
+    }
+    // IDF transport_ws writes the frame header and body separately. A
+    // platform lacking TCP_NODELAY may still carry a normal conversation.
+    qr_link.nodelay = qr_nodelay(qr_link.fd);
+    return 0;
 }
 
 static int qr_time_left_ms(int64_t deadline)
@@ -135,6 +151,9 @@ static int qr_tls_read(esp_transport_handle_t t, char *buf, int len, int timeout
     }
     // ws_read_payload passes 0 through unchanged, and client 1.8 loops
     // without advancing payload_offset. Only idle poll may return timeout 0.
+    if (esp_timer_get_time() >= qr_link.deadline_us) {
+        atomic_store(&qr_link.rx_timeout, true);
+    }
     return -1;
 }
 
@@ -153,7 +172,11 @@ static int qr_tls_poll_write(esp_transport_handle_t t, int timeout)
     // IDF _ws_write polls exactly once per frame, including header-only
     // control frames. The next poll replaces the previous frame's deadline.
     qr_link.tx_deadline_us = esp_timer_get_time() + (int64_t)timeout * 1000;
-    return qr_wait_socket(qr_link.fd, timeout, true);
+    int ready = qr_wait_socket(qr_link.fd, timeout, true);
+    if (!ready && timeout > 0) {
+        atomic_store(&qr_link.tx_timeout, true);
+    }
+    return ready;
 }
 
 static int qr_tls_write(esp_transport_handle_t t, const char *buf, int len, int timeout)
@@ -206,6 +229,9 @@ static int qr_tls_write(esp_transport_handle_t t, const char *buf, int len, int 
         }
     }
     // Never resume RX on a connection with a half-written frame.
+    if (esp_timer_get_time() >= deadline) {
+        atomic_store(&qr_link.tx_timeout, true);
+    }
     atomic_store(&qr_link.stopped, true);
     atomic_store(&qr_link.tx_pending, false);
     return -1;
@@ -221,6 +247,13 @@ static int qr_tls_close(esp_transport_handle_t t)
     return 0;
 }
 
+static void qr_tls_reset_observations(void)
+{
+    qr_link.nodelay = false;
+    atomic_store(&qr_link.rx_timeout, false);
+    atomic_store(&qr_link.tx_timeout, false);
+}
+
 static bool qr_tls_bind(atomic_int *fault)
 {
     qr_link.fault = fault;
@@ -228,6 +261,7 @@ static bool qr_tls_bind(atomic_int *fault)
     atomic_store(&qr_link.tx_pending, false);
     qr_link.attempted = false;
     qr_link.redirected = false;
+    qr_tls_reset_observations();
     qr_link.deadline_us = 0;
     atomic_store(&qr_link.stopped, false);
     void *ctx = esp_transport_get_context_data(qr_link.tls);
