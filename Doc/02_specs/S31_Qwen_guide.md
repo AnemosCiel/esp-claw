@@ -1,10 +1,10 @@
 # S31 Qwen Realtime 现场指南
 
-> 已审固件工作区独立只读审查和 full 全量 QA 通过；未合入、未推送、未实板验收。交付以 `.ci/last-report.json` 中 `git_dirty=false` 且匹配本地 HEAD 的 full 包为准。禁止将真实 Key、Wi-Fi 密码或敏感对话写入文档、日志或命令历史。
+> 阶段 1 软件实现及离线验收完成：干净代码独立只读审查和 full 全量 QA 通过；未发布、未合入、未推送、待实板联调。文档提交后重跑 full，交付以 `.ci/last-report.json` 中 `git_dirty=false` 且匹配当前 HEAD 的 PASS full 包为准。禁止将真实 Key、Wi-Fi 密码或敏感对话写入文档、日志或命令历史。
 
 ## 链路与硬件映射
 
-ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 和 PA。ES8311 为 I2S 从机，音频工作时保持时钟运行，使用 16 kHz、16 位立体声。MCU 将左槽麦克风与软件维护、写入右槽的播放参考组成 `MR` 输入；右槽不是板载第二麦克风。服务使用 ESP-SR 2.6.2 独立 MR FD LOW_COST AEC，默认参考延迟 80 ms，效果待实测。远端 24 kHz 单声道先应用增益，再跨块 3:2 转为 16 kHz，供 DAC 和软件参考使用。实现见 `application/edge_agent/components/qwen_realtime/audio/qr_audio.c:301` 和 `application/edge_agent/components/qwen_realtime/audio/qr_audio_board.c:81`；资源预算见 [资源记录](S31_resource_budget.md)。
+ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 和 PA。ES8311 为 I2S 从机，音频工作时保持时钟运行，使用 16 kHz、16 位立体声。MCU 将左槽麦克风与软件维护、写入右槽的播放参考组成 `MR` 输入；右槽不是板载第二麦克风。服务使用 ESP-SR 2.6.2 独立 MR FD LOW_COST AEC，默认参考延迟 80 ms，效果待实测。远端 24 kHz 单声道先应用增益，再跨块 3:2 转为 16 kHz，供 DAC 和软件参考使用。实现见 `application/edge_agent/components/qwen_realtime/audio/qr_audio.c:356` 和 `application/edge_agent/components/qwen_realtime/audio/qr_audio_board.c:81`；资源预算见 [资源记录](S31_resource_budget.md)。
 
 | 信号 | GPIO / 地址 |
 | --- | --- |
@@ -25,7 +25,7 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 5. 开启并保存，**重启后生效**。读取时 Key 脱敏；空 Key 保留原值，显式勾选清除才删除；切换服务地址时需重新输入或清除 Key。损坏配置按页面提示重新填写。上行开始后持续采集并上传麦克风音频，串口转写可能含隐私。停用时关闭开关并保存、重启；需要删除密钥时勾选清除并保存、重启。
 6. 状态可在页面或 `GET /api/status` 的 `qwen_state`、`qwen_reason` 查询；设置接口为 HTTPS `GET/POST /api/qwen-realtime`。无 Key 为 `unconfigured`；已启用、有 Key 但 Qwen 3.8 仍使用通用域名时为 `error`，提示专属地址且不发起连接。其余连接错误以状态及现场日志判断。音频路径连续 3 次失败报告故障，8 次连续成功恢复；现场表现待验。
 
-接口实现见 `application/edge_agent/components/http_server/http_server_qwen_api.c:135` 和 `application/edge_agent/components/http_server/http_server_status_api.c:37`。
+接口实现见 `application/edge_agent/components/http_server/http_server_qwen_api.c:161` 和 `application/edge_agent/components/http_server/http_server_status_api.c:37`。
 
 ## 交付及回家自行烧板
 
