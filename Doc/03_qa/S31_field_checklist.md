@@ -4,7 +4,7 @@
 
 以下仅为验收计划。烧录、擦除、现场网络及硬件操作均需事先明确授权；在用设备先核对活动槽、完整备份和校验，不能直接使用首装清单升级。使用无敏感信息的虚构样本，记录脱敏结果，不记录实际对话或凭据。
 
-历史工作区浏览器预检在 320–1280 的七个宽度观察无图、无溢出和默认不读写档案，不能代表当前版本或实板验收。代码 `45cf4b8b` 干净 full 44/44 PASS、114.531 秒，compat 19/19 PASS、112.796 秒，见 `.ci/qa-45cf4b8b-full.json` 和 `.ci/qa-45cf4b8b-compat.json`。当前版本已完成实板升级和启动观察，浏览器、实际语音及云端仍待测。
+历史工作区浏览器预检在 320–1280 的七个宽度观察无图、无溢出和默认不读写档案，不能代表当前版本或实板验收。代码 `45cf4b8b` 干净 full 44/44 PASS、114.531 秒，compat 19/19 PASS、112.796 秒，见 `.ci/qa-45cf4b8b-full.json` 和 `.ci/qa-45cf4b8b-compat.json`。实板 `b1aba222` 已完成升级和启动观察，浏览器、实际语音及云端仍待测。
 
 - [ ] 在可信隔离网络核对 HTTPS 证书，确认配网页保留 Wi-Fi、Key、模型、音色配置及人设入口，私人档案独立；`#persona` 显示三张纯文字卡且无角色图，点击只选卡，页面始终提示“返回后保存并重启，音色才会生效。”；仅所选与已保存音色不同时并列显示两者。“选用并返回配网”不自行保存。验证 3.5 不可选择 Cici，声纹模式禁止切换音色。
 - [ ] 自定义默认收起，确认用户主动打开前不读取档案；当前音色表达可自由填写，更多内容折叠，分别核验三种音色全局表达的 96 字节边界及跨音色隔离。
@@ -32,14 +32,15 @@
 
 COM3 确认 ESP32-S31 16 MiB，完整私有备份通过 ROM 校验，设备分区表匹配；原 `ota_0` 为 `9d187e4a`，原 seq=1 valid。先写 `ota_1`（`0x520000`）并独立 verify-flash，再仅切换第二选择扇区 `0x11000` 至 seq=2 并独立 verify-flash；保留原启动记录、`ota_0`、bootloader、分区表、NVS、SYSTEM 和 storage。
 
-COM4 115200 观察 23.1 秒，启动偏移与 ELF 前缀 `a30a6830e` 匹配，无异常重启；观察到 HTTPS、STA 取得 IP、MultiNet7、AEC、Voice workers 和 app_main 返回。启动瞬时空闲内部 RAM 277387 B、PSRAM 10042952 B，不能作为待机或通话低水位。原配置保留，模型和音色未确认；实际唤醒、云端对话及连续性仍待用户听测。
+COM4 115200 观察 23.1 秒，启动偏移与 ELF 前缀 `a30a6830e` 匹配，无异常重启；观察到 HTTPS、STA 取得 IP、MultiNet7、AEC、Voice workers 和 app_main 返回。启动瞬时空闲内部 RAM 277387 B、PSRAM 10042952 B，不能作为待机或通话低水位。原配置保留，模型和音色在 21:05 尚未确认，21:20 确认为 3.5 / Tina；实际唤醒、云端对话及连续性仍待用户听测。
 
 ## 2026-12-16 21:20 前后唤醒排查（未通过）
 
 - 同次启动用户连续喊三次无响应，串口未见 `offline wake detected`。HTTPS 白名单显示联网、enabled、sleeping，保留配置为 `qwen3.5-omni-flash-realtime` / Tina；`wake_state=0`、`connections=0`、`last_issue=0`、`wake_cue_ms=0`，音频无故障。实际包内词表和模型已核验，其他构建目录旧词不代表现场。
 - 与上板 ELF 匹配的非停机短时观察：待机左右槽均有低幅数据，16 kHz 单声道队列与识别器推进，未见积压。拍手及喊话时 USB 调试长采集中断，语音幅度未知，不能断言麦克风好坏或阈值问题。
 - 网页查询的待机瞬时内存（B）：internal free 298435、min_free 245356、largest 212992；PSRAM free 10016864、min_free 10006120、largest 9961472。非纯空载或通话峰值。
-- 后续计划独立 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode wakeprobe` 包：启动时模型直接自检合成“千问大小姐”、无关句和“暂停”，待机约每 5 秒输出无语音内容统计，不改变增益和阈值。该包未烧录，声学验收未通过。
+- `e24a4c95` 复审无阻断；干净 wakeprobe / full 报告分别 45/45 PASS、112.609 / 111.359 秒，Host 各 132649、网页各 1658，见 `.ci/qa-e24a4c95-wakeprobe.json`、`.ci/qa-e24a4c95-full.json`。普通应用 3762688 B，SHA-256 `072b89e0fa7dff266a09c5bb0f9b83747c5a33f0f769edc653dcfb70f400a0c7`；诊断应用 3956448 B，SHA-256 `0d423e70e4392610a0ca1909a3dc2be231c3c89edd6e4378049b22354d8b38bf`。QA 独立完整 PCM 字节检查：普通版每段 0 份，诊断版各 1 份。
+- 已构建独立 wakeprobe（`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode wakeprobe`），启动模型直接自检合成“千问大小姐”正常及 1/8 幅度、无关句“今天天气很好”、打断组“暂停”；检测到打断组不等于证实具体词。不播放、不上传、不触发真实会话，不改增益阈值；待机约每 5 秒统计峰值、平均和单帧平均最大等，SKIP/FAIL 继续待机。诊断版未烧录，声学验收未通过；上板须明确授权、备份并核对活动槽。
 
 ## 2026-12-15 历史现场记录，仅适用于 `9d187e4a58`
 
