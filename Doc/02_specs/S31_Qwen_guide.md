@@ -1,6 +1,6 @@
 # S31 Qwen Realtime 现场指南
 
-> 代码 `45cf4b8b` 干净 full 44/44 PASS，114.531 秒，Host 132616、UI 799+859，见 `.ci/qa-45cf4b8b-full.json`。干净 compat 19/19 PASS，112.796 秒，见 `.ci/qa-45cf4b8b-compat.json`。当前版本实板、浏览器和云端待验，首装包不能直接用于在用设备升级。禁止记录真实 Key、Wi-Fi 密码或敏感对话。
+> 代码 `45cf4b8b` 干净 full 44/44 PASS，114.531 秒，Host 132616、UI 799+859，见 `.ci/qa-45cf4b8b-full.json`。干净 compat 19/19 PASS，112.796 秒，见 `.ci/qa-45cf4b8b-compat.json`。当前版本已完成实板升级及启动观察，浏览器、实际语音和云端待验，首装包不能直接用于在用设备升级。禁止记录真实 Key、Wi-Fi 密码或敏感对话。
 
 ## 链路与硬件映射
 
