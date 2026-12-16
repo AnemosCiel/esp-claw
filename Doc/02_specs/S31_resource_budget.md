@@ -1,6 +1,14 @@
 # S31 阶段 1 资源记录
 
-## 人格档案资源预算（干净构建通过，实板待测）
+## 连续对话候选 `a6cb7c48`（干净构建通过，实板待测）
+
+干净 full 44/44 PASS，113.671 秒，Host 132364、UI 781+841，见 `.ci/qa-a6cb7c48-full.json`。专用应用 3,763,872 B，占单 OTA 槽 71.79%，余 1,479,008 B。静态 DIRAM 111,056 B，外置静态 PSRAM 23,712 B。干净 compat 19/19 PASS，115.562 秒，见 `.ci/qa-a6cb7c48-compat.json`。兼容应用 5,203,648 B，占槽 99.25%，仅余 39,232 B，静态 DIRAM 182,784 B。
+
+相比历史 `a61fdd17`，专用应用增 6,960 B、兼容应用增 7,040 B，两版静态 DIRAM 均增 24 B。选定动态 PSRAM 申请估算待机 3,557,311 B、通话 4,392,907 B，均较历史值增 1,168 B。这是显式申请估算，不是实测堆水位或运行峰值。待机、唤醒、通话和结束后的最低空闲及最大连续块待实板测量。
+
+`.ci/test_audio.log` 和 `tests/qwen_realtime/test_audio.c` 的合成稳定轨迹中，16/24 kHz 起播由 672 ms 降至 576 ms，插入 1072 ms 间隔无停顿。持续供音不足轨迹仍有 6 次停顿。该结果不代表云端网络或实板声学表现，现场 20 轮及体验目标待测。
+
+## 人格档案资源预算（历史基线）
 
 `qwen_profile/profiles` 为独立可变 QRP1 NVS 整体记录，候选结构 2364 B，包含版本和校验信息；这不是底层 Flash 实际占用量。写入前需至少 206 个空闲 NVS 条目，其中 128 个预留给 Wi-Fi、Qwen 和 TLS；空间不足时拒绝写入，不清空其他数据。共同人格补充最多 240 字节，三种音色各一条全局表达补充、每条 96 字节；每人关系 120 字节、情绪与陪伴 96 字节、每条记忆 96 字节，无单独称呼字段，均为 UTF-8 内容字节上限，不包含结尾符。档案请求上限 2560 B。损坏或未知版本不自动格式化。
 
@@ -64,7 +72,7 @@
 
 代码依据：`application/edge_agent/components/qwen_realtime/audio/qr_audio.c:374`、`application/edge_agent/components/qwen_realtime/audio/qr_audio_board.c:81`、`application/edge_agent/components/qwen_realtime/net/qr_net.c:503`、`application/edge_agent/components/http_server/http_server_core.c:78`、`application/edge_agent/components/http_server/http_server_qwen_tls.c:193`。运行动态峰值待实板测量。
 
-## 候选版预算（尚未现场测量）
+## 达妮娅历史候选版预算（尚未现场测量）
 
 首轮 `.ci/qa-daniya-fast-2.json` 为 dirty fast 报告，不能用于最终干净 full 验收。以下尺寸依据 `audio/qr_audio.c` 的 `initialize`、`allocate_playback` 和 `audio/qr_audio_dsp.h`，不能和上方历史版预算直接相加。
 

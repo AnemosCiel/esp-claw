@@ -1,6 +1,6 @@
 # S31 Qwen Realtime 现场指南
 
-> 历史基线 `a61fdd17` 已通过干净 full 44/44 和 compat 19/19，报告分别为 `.ci/qa-a61fdd17-full.json` 和 `.ci/qa-a61fdd17-compat.json`。本指南中新增交互为当前候选，不能沿用该基线报告作为验收。候选须核对报告的提交和干净状态，实板对话及升级待验收。禁止记录真实 Key、Wi-Fi 密码或敏感对话。
+> 已验证代码 `a6cb7c48` 干净 full 44/44 PASS，113.671 秒，Host 132364、UI 781+841，见 `.ci/qa-a6cb7c48-full.json`。干净 compat 19/19 PASS，115.562 秒，见 `.ci/qa-a6cb7c48-compat.json`。实板对话与升级待验，首装包不能直接用于在用设备升级。禁止记录真实 Key、Wi-Fi 密码或敏感对话。
 
 ## 链路与硬件映射
 
@@ -108,7 +108,7 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 
 新增 `video_mode` 为本次开机的模式，跨唤醒保留。`local_interrupts` 为本地打断次数。`wake_cue_ms` 是唤醒命中到提示音首块提交 I2S。`max_reply_ms` 是服务端语音结束事件到首个回答音频事件。`max_buffer_ms` 是 PCM 入队到回答首块提交 I2S。`max_stop_ms` 是本地打断命中到请求功放静音。时间为软件区间，0 表示未观察到。后三项最大值可能来自不同轮次，不可相加，也不等于扬声器或麦克风的实际声学延迟。
 
-脱敏前端检查见 `.ci/qa-browser-diag/run.log`。页面仍轮询 `/api/status`，诊断通过手动刷新获取；`26e73c74` 干净 full 32/32 已通过，后续交付以对应 HEAD 的 `.ci/last-report.json` 中 `git_dirty=false`、PASS full 为准，现场验证待完成。
+历史脱敏前端检查见 `.ci/qa-browser-diag/run.log`，不作为当前版本的浏览器或实板证据。历史 `26e73c74` 干净 full 32/32 已通过。当前页面仍轮询 `/api/status`，诊断手动刷新，现场验证待完成。
 
 后续包比对 `.ci/qa-upgrade-26e/compare.log` 通过，`9d187e4a` 对 `26e73c74` 的 ZIP 12/12、清单 11/11、镜像 6/6；system 132 项和 storage 7 项路径及内容一致，分区、引导和初始 OTA 一致，差异为 FAT 卷 ID 和 WL 元数据。实际操作仍须授权、完整备份校验并核验活动槽。
 
