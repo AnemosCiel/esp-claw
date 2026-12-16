@@ -40,7 +40,17 @@ COM4 115200 观察 23.1 秒，启动偏移与 ELF 前缀 `a30a6830e` 匹配，�
 - 与上板 ELF 匹配的非停机短时观察：待机左右槽均有低幅数据，16 kHz 单声道队列与识别器推进，未见积压。拍手及喊话时 USB 调试长采集中断，语音幅度未知，不能断言麦克风好坏或阈值问题。
 - 网页查询的待机瞬时内存（B）：internal free 298435、min_free 245356、largest 212992；PSRAM free 10016864、min_free 10006120、largest 9961472。非纯空载或通话峰值。
 - `e24a4c95` 复审无阻断；干净 wakeprobe / full 报告分别 45/45 PASS、112.609 / 111.359 秒，Host 各 132649、网页各 1658，见 `.ci/qa-e24a4c95-wakeprobe.json`、`.ci/qa-e24a4c95-full.json`。普通应用 3762688 B，SHA-256 `072b89e0fa7dff266a09c5bb0f9b83747c5a33f0f769edc653dcfb70f400a0c7`；诊断应用 3956448 B，SHA-256 `0d423e70e4392610a0ca1909a3dc2be231c3c89edd6e4378049b22354d8b38bf`。QA 独立完整 PCM 字节检查：普通版每段 0 份，诊断版各 1 份。
-- 已构建独立 wakeprobe（`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode wakeprobe`），启动模型直接自检合成“千问大小姐”正常及 1/8 幅度、无关句“今天天气很好”、打断组“暂停”；检测到打断组不等于证实具体词。不播放、不上传、不触发真实会话，不改增益阈值；待机约每 5 秒统计峰值、平均和单帧平均最大等，SKIP/FAIL 继续待机。诊断版未烧录，声学验收未通过；上板须明确授权、备份并核对活动槽。
+- 已构建独立 wakeprobe（`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode wakeprobe`），启动模型直接自检合成“千问大小姐”正常及 1/8 幅度、无关句“今天天气很好”、打断组“暂停”；检测到打断组不等于证实具体词。不播放、不上传、不触发真实会话，不改增益阈值；待机约每 5 秒统计峰值、平均和单帧平均最大等，SKIP/FAIL 继续待机。本次诊断版已授权上板，声学验收未通过；后续上板仍须明确授权、备份并核对活动槽。
+
+## 2026-12-16 21:49 诊断版上板及观察
+
+- 用户明确授权烧录诊断版；`9b1687d0` 仅文档，`e24a4c95` wakeprobe 应用及分区哈希复核通过。COM3 16 MiB 私有完整备份 16777216 B；首次 stub 后直接 no-reset 切 ROM 校验报 C000，重新进入 ROM 后整片 `verify-flash` digest matched。原 `ota_1` seq2 有效，应用与 `b1aba222` 逐字节一致。
+- 仅写 `ota_0` 0x20000 的 3956448 B 应用并复验，再写 0x10000 选择扇区 seq3 共 4096 B 并复验；0x11000 seq2 前后复验一致。`ota_1`、bootloader、分区表、NVS、SYSTEM 和 storage 未写。普通版未刷入。
+- 21:49 COM4 115200 观察 48 秒，单次启动 `ota_0`，ELF 前缀 `d8ea4459d` 匹配。四项固定合成自检耗时 3053 ms：tested 4、PASS 2、FAIL 2、SKIP 0；正常唤醒和 1/8 幅度均 80 帧，peak 21744 / 2718，match、other、empty、timeout 均 0；无关句阴性 87 帧及“暂停”打断组 59 帧、1 命中均通过。
+- 启动后语音任务正常，Wi-Fi / HTTPS 正常，sleeping、3.5 / Tina，connections 和 wake_cue_ms 均 0。最初 8 个每约 5 秒待机窗口各 155–157 帧，peak 101–127、mean_abs 21–23、max_frame_mean 32–37，clip、resets、match 均 0；普通 6 秒 timeout 不等于故障。
+- 合成样本绕过麦克风仍复现漏识别，不足以认定真人失败原因或排除收音问题；未修复，声学验收未通过。
+- 后续单独观察 120 秒：23 个完整窗口共 3602 帧，每窗 156–157 帧，peak 264–1208、mean_abs 29–44、max_frame_mean 55–352，clip / match / other / empty / resets 全为 0。21:52 HTTPS 同次启动仍 sleeping、connections=0；无同步人声标记，不能推断真人发音。
+- 两档样本来自同段 PCM 缩放，QA 检查无明显截断或削波。Windows 中文离线自由听写 4 个候选均有“大小姐”，前两字均未识别为“千问”；仅为发音歧义线索，不能判定合成器误读或 MN7 根因。后续建议保持词表和阈值，以另一独立发音或语速对照，并对齐一轮真实人声电平；尚未实施。
 
 ## 2026-12-15 历史现场记录，仅适用于 `9d187e4a58`
 
