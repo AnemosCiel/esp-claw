@@ -59,7 +59,6 @@ static esp_err_t send_settings(httpd_req_t *req, const qr_config_t *cfg, bool re
     cJSON *root = cJSON_CreateObject();
     if (!root || !cJSON_AddBoolToObject(root, "recovery_required", recovery_required) ||
         !cJSON_AddBoolToObject(root, "enabled", cfg->enabled) ||
-        !cJSON_AddBoolToObject(root, "has_voiceprint", cfg->voiceprint_url[0] != 0) ||
         !cJSON_AddStringToObject(root, "api_key", qr_config_masked_key(cfg)) ||
         !cJSON_AddStringToObject(root, "ws_url", cfg->ws_url) ||
         !cJSON_AddStringToObject(root, "model", cfg->model) ||
@@ -86,12 +85,8 @@ static const char *parse_settings(cJSON *root, qr_config_t *next, const qr_confi
 {
     cJSON *enabled = cJSON_GetObjectItemCaseSensitive(root, "enabled");
     cJSON *clear_key = cJSON_GetObjectItemCaseSensitive(root, "clear_api_key");
-    cJSON *url = cJSON_GetObjectItemCaseSensitive(root, "voiceprint_url");
-    cJSON *clear_voiceprint = cJSON_GetObjectItemCaseSensitive(root, "clear_voiceprint");
-    /* Seven required fields plus two optional fields, each at most once. */
-    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 7 + !!url + !!clear_voiceprint ||
-        (clear_voiceprint && !cJSON_IsBool(clear_voiceprint)) ||
-        (url && !read_field(root, "voiceprint_url", next->voiceprint_url, sizeof(next->voiceprint_url))) ||
+    /* Require exactly the seven known fields. Reject obsolete clients with extra settings. */
+    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 7 ||
         !cJSON_IsBool(enabled) || !cJSON_IsBool(clear_key) ||
         !read_field(root, "api_key", next->api_key, sizeof(next->api_key)) ||
         !read_field(root, "ws_url", next->ws_url, sizeof(next->ws_url)) ||
@@ -101,7 +96,7 @@ static const char *parse_settings(cJSON *root, qr_config_t *next, const qr_confi
         return "Invalid or oversized Qwen settings";
     }
     next->enabled = cJSON_IsTrue(enabled);
-    return qr_config_prepare(next, saved, cJSON_IsTrue(clear_key), cJSON_IsTrue(clear_voiceprint));
+    return qr_config_prepare(next, saved, cJSON_IsTrue(clear_key));
 }
 
 /* Allow only JSON, optionally with one UTF-8 charset. HTTP optional

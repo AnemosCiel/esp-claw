@@ -384,7 +384,7 @@ static void check_reference(void)
 
 static void check_wake_words(void)
 {
-    const char *phrases[] = {"qian wen da xiao jie", "deng yi xia", "zan ting", "ting yi xia"};
+    const char *phrases[] = {"da xiao jie", "deng yi xia", "zan ting", "ting yi xia"};
     CHECK(QR_WAKE_WORD_COUNT == COUNT(phrases));
     for (int i = 0; i < QR_WAKE_WORD_COUNT; ++i) {
         int id = i + 1;

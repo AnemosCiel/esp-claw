@@ -7,6 +7,7 @@
 
 #define QR_PATH "/api-ws/v1/realtime"
 #define QR_QUERY "?model="
+#define QR_BEIJING_SUFFIX ".cn-beijing.maas.aliyuncs.com"
 
 void qr_config_defaults(qr_config_t *out)
 {
@@ -48,18 +49,7 @@ static bool equal_part(const char *start, const char *end, const char *target)
 
 static bool omni38(const char *model)
 {
-    return !strncmp(model, "qwen3.8-", sizeof("qwen3.8-") - 1);
-}
-
-bool qr_config_needs_workspace(const qr_config_t *cfg)
-{
-    if (!cfg || !omni38(cfg->model)) {
-        return false;
-    }
-    const char local[] = "wss://dashscope.aliyuncs.com/";
-    const char intl[] = "wss://dashscope-intl.aliyuncs.com/";
-    return !strncmp(cfg->ws_url, local, sizeof(local) - 1) ||
-           !strncmp(cfg->ws_url, intl, sizeof(intl) - 1);
+    return !strncmp(model, QR_DEFAULT_MODEL, sizeof(QR_DEFAULT_MODEL));
 }
 
 static bool valid_host(const char *host, const char *end)
@@ -77,7 +67,7 @@ static bool valid_host(const char *host, const char *end)
             return false;
         }
     }
-    return equal_part(dot, end, ".cn-beijing.maas.aliyuncs.com") ||
+    return equal_part(dot, end, QR_BEIJING_SUFFIX) ||
            equal_part(dot, end, ".ap-southeast-1.maas.aliyuncs.com");
 }
 
@@ -103,52 +93,35 @@ static const char *endpoint_end(const qr_config_t *cfg)
     return end;
 }
 
-/* Require a DNS name with a public-looking suffix. No IP literals, userinfo
- * or local names. Actual DNS resolution and fetching happen at DashScope. */
-static bool voiceprint_host(const char *host, const char *end)
+bool qr_config_needs_workspace(const qr_config_t *cfg)
 {
-    if (end - host > 4 && !memcmp(end - 4, ":443", 4)) end -= 4;
-    if (end - host > 253) return false;
-    const char *label = host;
-    for (const char *p = host; p <= end; ++p) {
-        if (p != end && *p != '.') {
-            if (!alphanumeric(*p) && *p != '-') return false;
-            continue;
-        }
-        if (p == label || p - label > 63 || *label == '-' || p[-1] == '-') return false;
-        if (p == end) break;
-        label = p + 1;
-    }
-    if (label == host || end - label < 2) return false;
-    for (const char *p = label; p < end; ++p) {
-        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z'))) return false;
-    }
-    static const char *const reserved[] = {
-        "localhost", "local", "lan", "internal", "home", "arpa", "invalid", "test", "onion",
+    /* Only a Beijing business endpoint may be used for live sessions. Old
+     * generic and overseas addresses remain readable for safe reconfiguration. */
+    if (!cfg || !endpoint_end(cfg)) return true;
+    const char *host = cfg->ws_url + sizeof("wss://") - 1;
+    const char *dot = strchr(host, '.');
+    if (!dot || !equal_part(dot, strchr(host, '/'), QR_BEIJING_SUFFIX)) return true;
+    static const char *const placeholders[] = {
+        "workspaceid", "workspace-id", "your-workspace-id", "yourworkspaceid",
+        "workspace", "trial", "example", "ws-example", "your-workspaceid",
+        "your-workspace", "workspace-id-here", "ws-trial",
     };
-    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); ++i) {
-        size_t len = (size_t)(end - label);
-        if (strlen(reserved[i]) == len && !strncasecmp(label, reserved[i], len)) return false;
+    size_t len = (size_t)(dot - host);
+    for (size_t i = 0; i < sizeof(placeholders) / sizeof(*placeholders); ++i) {
+        if (strlen(placeholders[i]) == len && !strncasecmp(host, placeholders[i], len)) return true;
     }
-    return true;
+    return false;
 }
 
-static bool valid_voiceprint_url(const char *url)
+static bool supported_voice(const char *voice)
 {
-    const char scheme[] = "https://";
-    if (strncmp(url, scheme, sizeof(scheme) - 1)) return false;
-    const char *host = url + sizeof(scheme) - 1;
-    const char *path = strchr(host, '/');
-    if (!path || !path[1] || path[1] == '?' || !voiceprint_host(host, path)) return false;
-    for (const char *p = path; *p; ++p) {
-        if (*p == '%') {
-            if (!p[1] || !p[2] || !strchr("0123456789ABCDEFabcdef", p[1]) ||
-                !strchr("0123456789ABCDEFabcdef", p[2]) || p[1] == '0' || p[1] == '1' ||
-                (p[1] == '7' && (p[2] == 'F' || p[2] == 'f'))) return false;
-            p += 2;
-        } else if (!alphanumeric(*p) && !strchr("-._~:/?@!$&()*+,;=", *p)) {
-            return false;
-        }
+    return !strcmp(voice, "Momo") || !strcmp(voice, "Tina") || !strcmp(voice, "Cici");
+}
+
+static bool reserved_empty(const qr_config_t *cfg)
+{
+    for (size_t i = 0; i < sizeof(cfg->reserved); ++i) {
+        if (cfg->reserved[i]) return false;
     }
     return true;
 }
@@ -165,76 +138,83 @@ static const char *validate_fields(const qr_config_t *cfg)
     if (!valid_token(cfg->model, sizeof(cfg->model)) || !valid_token(cfg->voice, sizeof(cfg->voice))) {
         return "Invalid model or voice";
     }
-    if (!memchr(cfg->vad_mode, '\0', sizeof(cfg->vad_mode))) {
-        return "Invalid VAD mode";
-    }
-    if (cfg->voiceprint_url[0]) {
-        if (!memchr(cfg->voiceprint_url, '\0', sizeof(cfg->voiceprint_url)) ||
-            !valid_voiceprint_url(cfg->voiceprint_url)) {
-            return "Use a public HTTPS audio URL for voiceprint registration";
-        }
-        if (strcmp(cfg->model, QR_VOICEPRINT_MODEL) || strcmp(cfg->vad_mode, QR_VOICEPRINT_VAD)) {
-            return "Voiceprint requires " QR_VOICEPRINT_MODEL " and " QR_VOICEPRINT_VAD;
-        }
-    } else if (!strcmp(cfg->model, QR_VOICEPRINT_MODEL) || !strcmp(cfg->vad_mode, QR_VOICEPRINT_VAD)) {
-        return "Voiceprint mode requires a reference audio URL";
-    } else if (strcmp(cfg->vad_mode, "semantic_vad") && strcmp(cfg->vad_mode, "server_vad")) {
+    if (!valid_token(cfg->vad_mode, sizeof(cfg->vad_mode))) {
         return "Invalid VAD mode";
     }
     return NULL;
 }
 
-bool qr_config_valid(const qr_config_t *cfg)
+static const char *validate_current(const qr_config_t *cfg)
 {
-    if (validate_fields(cfg)) {
-        return false;
+    const char *err = validate_fields(cfg);
+    if (err) return err;
+    if (!omni38(cfg->model)) return "Unsupported realtime model";
+    if (!supported_voice(cfg->voice)) return "Choose Momo, Tina or Cici";
+    if (strcmp(cfg->vad_mode, "semantic_vad") && strcmp(cfg->vad_mode, "server_vad")) {
+        return "Invalid VAD mode";
     }
+    if (!reserved_empty(cfg)) return "Invalid reserved settings";
+    return NULL;
+}
+
+static bool query_matches(const qr_config_t *cfg)
+{
     const char *end = endpoint_end(cfg);
     return end && *end && !strcmp(end + sizeof(QR_QUERY) - 1, cfg->model);
 }
 
-const char *qr_config_prepare(qr_config_t *next, const qr_config_t *saved, bool clear_key, bool clear_voiceprint)
+bool qr_config_valid(const qr_config_t *cfg)
+{
+    return !validate_current(cfg) && query_matches(cfg);
+}
+
+static void set_model_query(qr_config_t *cfg, size_t base_len)
+{
+    memset(cfg->ws_url + base_len, 0, sizeof(cfg->ws_url) - base_len);
+    strcpy(cfg->ws_url + base_len, QR_QUERY QR_DEFAULT_MODEL);
+}
+
+bool qr_config_decode_saved(qr_config_t *cfg)
+{
+    /* Validate the original address and model pair before normalizing it.
+     * Never change the host associated with an existing key. */
+    if (validate_fields(cfg) || !query_matches(cfg)) return false;
+    size_t base_len = (size_t)(strchr(cfg->ws_url, '?') - cfg->ws_url);
+    if (sizeof(QR_QUERY QR_DEFAULT_MODEL) > sizeof(cfg->ws_url) - base_len) return false;
+    if (!reserved_empty(cfg)) {
+        /* A retired private mode must never silently start an ordinary session. */
+        cfg->enabled = false;
+        memset(cfg->reserved, 0, sizeof(cfg->reserved));
+        strcpy(cfg->vad_mode, "semantic_vad");
+    }
+    if (!supported_voice(cfg->voice)) strcpy(cfg->voice, QR_DEFAULT_VOICE);
+    strcpy(cfg->model, QR_DEFAULT_MODEL);
+    set_model_query(cfg, base_len);
+    return !validate_current(cfg);
+}
+
+const char *qr_config_prepare(qr_config_t *next, const qr_config_t *saved, bool clear_key)
 {
     if (!next || !qr_config_valid(saved) || saved == next) {
         return "Invalid previous configuration";
     }
     const char *end = endpoint_end(next);
     if (!end) {
-        return "Use the DashScope or workspace WSS endpoint with /api-ws/v1/realtime";
+        return "Use the Beijing workspace WSS endpoint with /api-ws/v1/realtime";
     }
     size_t base_len = (size_t)(end - next->ws_url);
     bool changed = strncmp(saved->ws_url, next->ws_url, base_len) || saved->ws_url[base_len] != '?';
-    if (clear_voiceprint && next->voiceprint_url[0]) {
-        return "Cannot set and clear voiceprint together";
-    }
-    if (!next->voiceprint_url[0] && !clear_voiceprint && saved->voiceprint_url[0]) {
-        if (changed) return "Re-enter or clear the voiceprint URL when changing endpoints";
-        strcpy(next->voiceprint_url, saved->voiceprint_url);
-    }
-    if (next->voiceprint_url[0] && !next->voice[0]) strcpy(next->voice, QR_VOICEPRINT_VOICE);
-    const char *err = validate_fields(next);
+    const char *err = validate_current(next);
     if (err) return err;
-    /* Restrict new choices without invalidating previously stored voice IDs.
-     * An old voice is only portable within its original model. */
-    bool retained = !strcmp(next->voice, saved->voice) && !strcmp(next->model, saved->model);
-    if (!strcmp(next->voice, "Cici") && !omni38(next->model)) {
-        return "Cici requires Qwen 3.8";
-    }
-    if (next->voiceprint_url[0]) {
-        if (!retained && strcmp(next->voice, QR_VOICEPRINT_VOICE) &&
-            strcmp(next->voice, "longwan_v3.1") && strcmp(next->voice, "longanlingxi_v3.1")) {
-            return "Choose a Qwen Audio 3.1 voice preset";
-        }
-    } else if (!retained && strcmp(next->voice, "Momo") && strcmp(next->voice, "Tina") &&
-               strcmp(next->voice, "Cici")) {
-        return "Choose Momo, Tina or Cici (Qwen 3.8 only)";
-    }
+    if (*end && strcmp(end, QR_QUERY QR_DEFAULT_MODEL)) return "Unexpected endpoint model";
     /* Keep legacy records readable and allow disabling an incomplete setup. */
-    if (next->enabled && qr_config_needs_workspace(next)) {
-        return "Use the workspace-specific MaaS WSS endpoint for Qwen 3.8";
+    if (qr_config_needs_workspace(next)) {
+        bool default_template = equal_part(next->ws_url, end, "wss://dashscope.aliyuncs.com" QR_PATH);
+        if (next->enabled || (changed && !default_template)) {
+            return "Use the Beijing workspace-specific MaaS WSS endpoint for Qwen 3.8";
+        }
     }
-    size_t len = base_len + sizeof(QR_QUERY) - 1 + strlen(next->model);
-    if (len >= sizeof(next->ws_url)) {
+    if (sizeof(QR_QUERY QR_DEFAULT_MODEL) > sizeof(next->ws_url) - base_len) {
         return "Endpoint too long";
     }
     if (clear_key && next->api_key[0]) {
@@ -247,12 +227,8 @@ const char *qr_config_prepare(qr_config_t *next, const qr_config_t *saved, bool 
         strcpy(next->api_key, saved->api_key);
     }
     /* Zero unused bytes as well, including remnants of a previously longer value. */
-    memset(next->ws_url + base_len, 0, sizeof(next->ws_url) - base_len);
-    strcpy(next->ws_url + base_len, QR_QUERY);
-    strcpy(next->ws_url + base_len + sizeof(QR_QUERY) - 1, next->model);
+    set_model_query(next, base_len);
     size_t key_len = strlen(next->api_key);
     memset(next->api_key + key_len, 0, sizeof(next->api_key) - key_len);
-    size_t url_len = strlen(next->voiceprint_url);
-    memset(next->voiceprint_url + url_len, 0, sizeof(next->voiceprint_url) - url_len);
     return NULL;
 }

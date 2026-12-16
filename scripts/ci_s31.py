@@ -254,7 +254,8 @@ def host():
         "profile": ["-I", TEST / "profile_mocks", *dialogue, config / "qr_profile_nvs.c"],
         "app_config": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME_ONLY=1", "-I", TEST / "app_config_mocks",
                        "-I", COMPONENTS / "app_config/include", COMPONENTS / "app_config/app_config.c"],
-        "service": ["-pedantic", "-DESP_PLATFORM", "-I", TEST / "service_mocks", "-I", QR / "include",
+        "service": ["-pedantic", "-DESP_PLATFORM", *(["-DQR_WAKE_PROBE=1"] if WAKE_PROBE else []),
+                    "-I", TEST / "service_mocks", "-I", QR / "include",
                     "-I", QR / "audio", "-I", QR / "net", "-I", config,
                     QR / "qwen_realtime.c", config / "qr_config.c"],
         "net": dialogue,
@@ -378,32 +379,29 @@ def voice_profiles(header):
 
 def verify_embedded_eq(app_path):
     image = app_path.read_bytes()
-    # Map the linked voice pointers through the ESP image segment headers.
-    # Finding the strings alone could also match an unrelated config default.
     require(len(image) >= 24 and image[0] == 0xe9, "Invalid ESP image header")
-    segments = []
     pos = 24
     for _ in range(image[1]):
         require(pos + 8 <= len(image), "Truncated ESP segment header")
-        address, size = struct.unpack_from("<II", image, pos)
-        pos += 8
-        require(pos + size <= len(image), "Truncated ESP segment")
-        segments.append((address, pos, size))
-        pos += size
+        _, size = struct.unpack_from("<II", image, pos)
+        pos += 8 + size
+        require(pos <= len(image), "Truncated ESP segment")
+    ui = gzip.decompress((FULL_UI if COMPAT else RT_UI).read_bytes())
     header = (QR / "audio/qr_daniya_profile.h").read_text(encoding="utf-8")
-    matched = {}
+    excluded = {}
+    model_counts = {}
+    REPORT["embedded_voice_eq"] = dict(excluded_profiles=excluded, realtime_models=model_counts)
     for name, data in voice_profiles(header):
-        offset = image.find(data)
-        require(any(start + 4 <= offset and offset + len(data) <= start + size
-                    for _, start, size in segments), f"Missing embedded EQ for {name}")
-        pointer, = struct.unpack_from("<I", image, offset - 4)
-        label = name.encode("ascii") + b"\0"
-        require(any(address <= pointer and pointer + len(label) <= address + size and
-                    image.startswith(label, start + pointer - address) for address, start, size in segments),
-                f"Incorrect embedded EQ voice binding for {name}")
-        matched[name] = dict(offset_bytes=offset, size_bytes=len(data), float_count=25,
-                             sha256=hashlib.sha256(data).hexdigest())
-    REPORT["embedded_voice_eq"] = matched
+        label = name.encode("ascii")
+        excluded[name] = dict(sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data),
+                              coefficient_hits=image.count(data), label_hits=image.count(label),
+                              ui_label_hits=ui.count(label))
+        require(data not in image and label not in image and label not in ui, f"Unexpected linked EQ: {name}")
+    pattern = rb"qwen[a-z0-9._-]*-(?:omni|audio)(?:-[a-z0-9._]+)*-realtime(?:-[a-z0-9._]+)*"
+    for source, content in (("app", image), ("ui", ui)):
+        models = re.findall(pattern, content, re.I)
+        model_counts[source] = {m.decode("ascii"): models.count(m) for m in sorted(set(models))}
+        require(set(models) == {b"qwen3.8-omni-flash-realtime"}, f"Unexpected realtime models in {source}")
 
 
 def verify_embedded_ack(app_path):
@@ -446,7 +444,7 @@ def verify_embedded_wake(app_path):
     source = ESP_SR / "model/multinet_model"
     expected = {f"mn7_cn/{p.name}": p.read_bytes() for p in (source / "mn7_cn").iterdir() if p.is_file()}
     # Independently require one wake phrase, three interrupts, a NUL and word alignment.
-    commands = [dict(id=1, phrase="qian wen da xiao jie"), dict(id=2, phrase="deng yi xia"),
+    commands = [dict(id=1, phrase="da xiao jie"), dict(id=2, phrase="deng yi xia"),
                 dict(id=3, phrase="zan ting"), dict(id=4, phrase="ting yi xia")]
     text = "".join(f"{c['id']},{c['phrase']}\n" for c in commands).encode("ascii") + b"\0"
     expected["fst/commands_cn.txt"] = text.ljust((len(text) + 3) & ~3, b"\0")
@@ -756,37 +754,39 @@ def package(names):
         'python -m esptool --chip esp32s31 --port COMx --no-stub write-flash "@flash_args"\n'
         "Connect to the device hotspot (default esp-claw-XXXXXX) and open https://192.168.4.1/#qwen\n"
         "Compare the browser certificate SHA-256 fingerprint with the serial console (115200 baud).\n"
-        "Only if they match, enter Wi-Fi settings, your Beijing workspace ID and its matching Bailian API key.\n"
-        "首次配置默认 qwen3.8-omni-flash-realtime。核对证书后填写北京业务空间 ID 和匹配的百炼 API Key。\n"
-        "已有配置保留原模型。切换业务空间地址须重新输入密钥，重启后在 HTTPS 页核对当前模型。\n"
+        "After checking the certificate, enter Wi-Fi settings, the model address and its matching Bailian API key.\n"
+        "核对证书后，填写 Wi-Fi、模型地址和匹配的百炼 API Key。模型地址可填北京专属域名或完整 WSS 地址。\n"
+        "设备自动补齐固定模型 qwen3.8-omni-flash-realtime。原公共地址须改为专属地址，换主机须重填 Key。\n"
         "从配网页进入“人设与记忆”。选卡后返回配网页保存并重启，换音色不换档案。\n"
         "“自定义”下手动选档，保存后下次唤醒生效。档案保存在设备上，当前档案会随会话背景发给百炼。\n"
         "访客不发送私人档案。管理页无需登录，仅在可信隔离网络使用，勿在档案中填写敏感信息。\n"
         "保存并启用语音后设备自动重启。待机时只做本地唤醒识别，不上传麦克风音频。\n"
-        "所有音色统一说“千问大小姐”唤醒，听完“在哦”或短提示音再开口。仅聆听时上传麦克风音频。\n"
+        "所有音色统一说“大小姐”唤醒，听完“在哦”或短提示音再开口。仅聆听时上传麦克风音频。\n"
         "回答时不上传麦克风音频。说“等一下”“暂停”或“停一下”可在本地打断，听完“你说”再开口。\n"
         f"固件预制反馈语音 {REPORT['embedded_ack']['clip_count']} 条。没有匹配音色时使用 80 毫秒短提示音。\n"
         "试说“把灯改成蓝色”。“在哦”表示本地唤醒，不保证云端已连接。\n"
         "普通回答后约 8 秒无交谈回待机，灯控整批成功且续答后约 3 秒。\n"
         "部分失败按 8 秒，初始唤醒、打断和问句回答后约 30 秒，问句优先。说“就聊到这吧”或“关机”结束。\n"
-        "新配置默认 Momo 和 semantic_vad，可改用 server_vad。Momo、Tina 和仅限 3.8 的 Cici 均不套用板端音色均衡。\n"
-        "上行固定 16 kHz。Qwen 3.5 Omni 请求 16 kHz 下行，3.8 Omni 和 Audio 3.1 默认按 24 kHz 接收，以会话确认值为准。\n"
-        "已有 V1 和 V2 配置保留原音色和断句模式。重新保存会写入 V2，旧固件无法直接读取，请在升级前备份。\n"
-        "可选 Qwen Audio 本人声纹模式需要填写官方服务可访问的 HTTPS 本人录音链接。\n"
-        "云端会读取该录音，聆听时周围声音仍会上传供云端筛选。声纹模式失败时不会自动降级为普通对话。\n"
-        "New setups use Qwen 3.8 Omni Flash Realtime, Momo and semantic_vad. Use a workspace-specific WSS endpoint.\n"
+        "支持 Momo、Tina 和 Cici，默认 Momo。默认断句模式为 semantic_vad，可改用 server_vad。\n"
+        "上行固定 16 kHz，下行默认 24 kHz，以会话确认值为准。\n"
+        "读取原普通配置时忽略原模型字段。升级前请备份，重新保存的配置可能无法由旧固件读取。\n"
+        "Only qwen3.8-omni-flash-realtime is supported. Select Momo (default), Tina or Cici.\n"
+        "Turn detection defaults to semantic_vad. You can select server_vad instead.\n"
+        "Input is 16 kHz. Output defaults to 24 kHz and follows the confirmed session rate.\n"
         "Open #persona from setup. Return to setup, save and restart to apply a voice. Voices share profiles.\n"
         "Choose a profile under Customize. Saved profiles take effect on the next wake. The device stores them\n"
         "locally and sends the active profile to Bailian during chat. Guest omits personal details. There is no\n"
         "admin login. Use only on a trusted, isolated network and keep sensitive information out of profiles.\n"
-        "For every voice, say 千问大小姐 (qian wen da xiao jie). Wait for the local reply (在哦) or short tone.\n"
+        "For every voice, say 大小姐 (da xiao jie). Wait for the local reply (在哦) or short tone.\n"
         "Mic uploads pause during replies. Say deng yi xia, zan ting or ting yi xia, then wait for 你说.\n"
         "The local wake reply does not guarantee the cloud is connected. Wait until the cue finishes.\n"
         "Idle timeout is about 8 seconds after an ordinary answer, 3 after an all-success light batch and reply,\n"
         "8 after partial failure, and 30 after wake, interruption or a question. Questions take priority.\n"
         "Voices without matching recordings use a short tone for both cues.\n"
-        "Existing settings keep their model. Re-enter the key when changing hosts, then restart and check\n"
-        "the current model on the HTTPS page.\n",
+        "The saved model field in older standard configurations is ignored. Back up before upgrading.\n"
+        "Earlier firmware may not read newly saved settings. Enter a dedicated Beijing domain or full WSS URL.\n"
+        "The device fills in the fixed model automatically. Replace any public address with a dedicated address.\n"
+        "Re-enter your API key when changing hosts.\n",
         encoding="utf-8")
     shutil.copyfile(ESP_SR / "LICENSE", folder / "LICENSE-ESP-SR.txt")
     names += ["RELEASE.json", "README.txt", "LICENSE-ESP-SR.txt"]

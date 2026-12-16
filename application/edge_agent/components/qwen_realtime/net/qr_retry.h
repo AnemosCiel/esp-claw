@@ -8,11 +8,10 @@
 
 typedef enum {
     NET_OK, NET_LINK, NET_AUTH, NET_LIMIT, NET_REPLY, NET_HANDSHAKE,
-    NET_FRAME, NET_BACKLOG, NET_TX, NET_ALLOC, NET_REDIRECT, NET_LOG, NET_DNS, NET_SLEEP, NET_VOICE, NET_WIFI,
+    NET_FRAME, NET_BACKLOG, NET_TX, NET_ALLOC, NET_REDIRECT, NET_LOG, NET_DNS, NET_SLEEP, NET_WIFI,
 } net_fault_t;
 
 // Expiry during a handshake is distinct from silence after a ready session.
-// Only an explicit resolver or voice registration failure names that subsystem.
 static inline qr_issue_t qr_session_issue(net_fault_t fault, bool ready, bool by_tool)
 {
     if (by_tool) {
@@ -26,7 +25,6 @@ static inline qr_issue_t qr_session_issue(net_fault_t fault, bool ready, bool by
     case NET_LINK: return QR_ISSUE_LINK;
     case NET_AUTH: return QR_ISSUE_AUTH;
     case NET_LIMIT: return QR_ISSUE_LIMIT;
-    case NET_VOICE: return QR_ISSUE_VOICE;
     case NET_HANDSHAKE: return QR_ISSUE_HANDSHAKE;
     case NET_REPLY: return QR_ISSUE_REPLY;
     case NET_TX: return QR_ISSUE_TX;

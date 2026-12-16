@@ -152,7 +152,9 @@ typedef struct {
 } qr_voice_state_t;
 
 // NULL selects bit-exact bypass. State belongs to a single playback stream.
+#ifndef ESP_PLATFORM
 const qr_voice_profile_t *qr_voice_select(const char *voice);
+#endif
 void qr_voice_reset(qr_voice_state_t *state);
 void qr_voice_filter(const qr_voice_profile_t *profile, qr_voice_state_t *state, int16_t *mono, size_t samples);
 

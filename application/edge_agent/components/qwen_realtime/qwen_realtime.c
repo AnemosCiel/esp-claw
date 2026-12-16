@@ -10,6 +10,9 @@
 #include "qr_config.h"
 #include "qr_diag.h"
 #include "qr_net.h"
+#ifdef QR_WAKE_PROBE
+#include "qr_wake.h"
+#endif
 
 static const char *TAG = "qwen_realtime";
 
@@ -58,7 +61,7 @@ void qr_diag_issue(qr_issue_t issue)
 {
     qr_diag_t *d = &s_service.diag;
     portENTER_CRITICAL(&s_service.lock);
-    if (wake_active(d) && issue > QR_ISSUE_NONE && issue <= QR_ISSUE_ENDPOINT) {
+    if (wake_active(d) && issue > QR_ISSUE_NONE && issue != QR_ISSUE_RESERVED && issue <= QR_ISSUE_ENDPOINT) {
         d->wake_state = QR_WAKE_PENDING;
         d->last_issue = issue;
     }
@@ -194,7 +197,7 @@ void qr_status_set(const char *state, const char *reason)
 
 static void free_config(qr_config_t *cfg)
 {
-    // Signed enrollment links can also contain private credentials.
+    // Do not leave the API key in released heap storage.
     volatile unsigned char *bytes = (volatile unsigned char *)cfg;
     for (size_t i = 0; i < sizeof(*cfg); ++i) {
         bytes[i] = 0;
@@ -221,7 +224,18 @@ esp_err_t qwen_realtime_start(void)
     } else if (!cfg->enabled) {
         qr_status_set("disabled", "");
     } else if (qr_config_needs_workspace(cfg)) {
-        qr_status_set("error", "Use the workspace-specific MaaS WSS endpoint for Qwen 3.8");
+        qr_status_set("error", "Use the Beijing workspace-specific MaaS WSS endpoint for Qwen 3.8");
+#ifdef QR_WAKE_PROBE
+        // qr_wake_open exercises the embedded fixtures without starting audio or WSS.
+        qr_wake_handle_t wake = NULL;
+        size_t chunk = 0;
+        esp_err_t probe_err = qr_wake_open(&wake, &chunk);
+        if (probe_err == ESP_OK) {
+            qr_wake_close(wake);
+        } else {
+            ESP_LOGI(TAG, "Offline wake probe initialization failed: %d", (int)probe_err);
+        }
+#endif
     } else {
         qr_status_set("standby", "Starting offline wake model, ES8311 and AEC");
         qr_audio_handle_t audio = NULL;

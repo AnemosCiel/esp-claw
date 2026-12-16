@@ -13,21 +13,20 @@
 enum { V1_SIZE = 953, V1_VOICE_SIZE = 64 };
 _Static_assert(offsetof(qr_config_t, voice) == 865 && sizeof(((qr_config_t *)0)->vad_mode) == 24,
                "Update legacy settings decoder");
-_Static_assert(sizeof(qr_config_t) == 2041, "Update Qwen NVS schema version");
+_Static_assert(offsetof(qr_config_t, reserved) == 1017 && sizeof(qr_config_t) == 2041, "Update Qwen NVS schema version");
 
 static bool decode_record(qr_config_t *out, size_t size)
 {
     if (size == V1_SIZE) {
         /* V1 ended with voice[64], vad_mode[24]. Both now land in voice[128].
-         * Defaults zero the unread tail, including the new optional URL. */
+         * Defaults zero the unread tail, including the reserved region. */
         if (!memchr(out->voice, '\0', V1_VOICE_SIZE)) return false;
         memcpy(out->vad_mode, out->voice + V1_VOICE_SIZE, sizeof(out->vad_mode));
         memset(out->voice + V1_VOICE_SIZE, 0, sizeof(out->voice) - V1_VOICE_SIZE);
     } else if (size != sizeof(*out)) {
         return false;
     }
-    /* Both layouts preserve the original voice, including V1 Tina. */
-    return qr_config_valid(out);
+    return qr_config_decode_saved(out);
 }
 
 esp_err_t qr_config_load(qr_config_t *out)

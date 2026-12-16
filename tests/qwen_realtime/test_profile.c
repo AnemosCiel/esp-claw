@@ -400,7 +400,7 @@ static void persona_round(const char *voice, unsigned active, const char *learne
     const char *data = prompt ? strchr(prompt, '{') : NULL;
     cJSON *bg = data ? cJSON_ParseWithOpts(data, NULL, true) : NULL;
     CHECK(cJSON_IsObject(bg) && !cJSON_GetObjectItemCaseSensitive(bg, "称呼"));
-    CHECK(strstr(prompt, "千问大小姐") && !strstr(prompt, "茉兔"));
+    CHECK(strstr(prompt, "你是语音助手大小姐") && !strstr(prompt, "茉兔"));
     check_text(bg, "共同底色", shared_soul);
     static const char *const habits[] = {"俏皮话收尾", "安慰人时稍作停顿", "轻快的短句"};
     for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {

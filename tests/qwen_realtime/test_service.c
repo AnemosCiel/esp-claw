@@ -11,6 +11,9 @@
 #include "qr_net.h"
 #include "qr_diag.h"
 #include "qwen_realtime.h"
+#ifdef QR_WAKE_PROBE
+#include "qr_wake.h"
+#endif
 
 #ifdef NDEBUG
 #error "Service integration tests require assertions"
@@ -29,6 +32,32 @@ static const qr_config_t *borrowed;
 static esp_err_t load_result, audio_result, net_result;
 static unsigned checks, loads, starts, stops, connections, health_queries;
 static portMUX_TYPE *held;
+
+#ifdef QR_WAKE_PROBE
+static struct qr_wake { bool open; } wake;
+static unsigned probe_opens, probe_closes, probe_errors;
+static esp_err_t probe_result;
+
+esp_err_t qr_wake_open(qr_wake_handle_t *out, size_t *chunk)
+{
+    CHECK(!held && out && chunk && !wake.open && !audio.open);
+    CHECK(load_result == ESP_OK && persisted.enabled && persisted.api_key[0] && qr_config_needs_workspace(&persisted));
+    ++probe_opens;
+    if (probe_result == ESP_OK) {
+        wake.open = true;
+        *out = &wake;
+        *chunk = 512;
+    }
+    return probe_result;
+}
+
+void qr_wake_close(qr_wake_handle_t handle)
+{
+    CHECK(!held && handle == &wake && wake.open);
+    ++probe_closes;
+    wake.open = false;
+}
+#endif
 
 void portENTER_CRITICAL(portMUX_TYPE *lock)
 {
@@ -64,7 +93,12 @@ void test_log_info(const char *tag, const char *format, ...)
     va_end(args);
     CHECK(tag && n >= 0 && (size_t)n < sizeof(line));
     CHECK(!strstr(line, persisted.api_key));
-    CHECK(!persisted.voiceprint_url[0] || !strstr(line, persisted.voiceprint_url));
+#ifdef QR_WAKE_PROBE
+    if (strstr(line, "Offline wake probe initialization failed")) {
+        CHECK(probe_result != ESP_OK);
+        ++probe_errors;
+    }
+#endif
 }
 
 esp_err_t qr_config_load(qr_config_t *out)
@@ -106,12 +140,8 @@ esp_err_t qr_net_start(const qr_config_t *cfg, qr_audio_handle_t handle)
     CHECK(!held && handle == &audio && audio.open);
     CHECK(cfg && cfg->enabled && qr_config_valid(cfg) && !qr_config_needs_workspace(cfg));
     CHECK(!strcmp(cfg->api_key, persisted.api_key));
-    CHECK(!strcmp(cfg->voiceprint_url, persisted.voiceprint_url));
-    if (cfg->voiceprint_url[0]) {
-        CHECK(!strcmp(QR_VOICEPRINT_VOICE, "xuxiaoqiao_v3.1"));
-        CHECK(!strcmp(cfg->model, QR_VOICEPRINT_MODEL) && !strcmp(cfg->voice, QR_VOICEPRINT_VOICE));
-        CHECK(!strcmp(cfg->vad_mode, QR_VOICEPRINT_VAD));
-    }
+    CHECK(!strcmp(cfg->model, QR_DEFAULT_MODEL));
+    CHECK(!strcmp(cfg->voice, persisted.voice) && !strcmp(cfg->vad_mode, persisted.vad_mode));
     ++connections;
     if (net_result == ESP_OK) {
         borrowed = cfg;
@@ -128,7 +158,6 @@ static void expect_status(const char *expected, const char *detail)
     CHECK(!held && !strcmp(state, expected));
     CHECK(*detail ? strstr(reason, detail) != NULL : !*reason);
     CHECK(!*persisted.api_key || !strstr(reason, persisted.api_key));
-    CHECK(!*persisted.voiceprint_url || !strstr(reason, persisted.voiceprint_url));
 }
 
 static void test_diagnostics(void)
@@ -149,10 +178,11 @@ static void test_diagnostics(void)
         qr_diag_wake();
         qr_diag_issue((qr_issue_t)i);
         qr_diag_get(&snap);
-        CHECK(snap.wake_state == 1 && snap.last_issue == i && !snap.output_hz);
+        unsigned expected = i == QR_ISSUE_RESERVED ? QR_ISSUE_NONE : i;
+        CHECK(snap.wake_state == 1 && snap.last_issue == expected && !snap.output_hz);
         qr_diag_end(false); // Retry window expired without a ready session.
         qr_diag_get(&snap);
-        CHECK(snap.wake_state == 5 && snap.last_issue == i && !snap.connections);
+        CHECK(snap.wake_state == 5 && snap.last_issue == expected && !snap.connections);
         qr_diag_issue(QR_ISSUE_DNS);
         qr_diag_connected(24000);
         qr_diag_end(true);
@@ -305,9 +335,19 @@ int main(void)
     CHECK(qwen_realtime_start() == ESP_FAIL);
     expect_status("error", "NVS");
     CHECK(loads == 4 && !starts && !connections && !stops);
+#ifdef QR_WAKE_PROBE
+    CHECK(probe_opens == 1 && probe_closes == 1 && !wake.open && !probe_errors);
+    load_result = ESP_OK;
+    probe_result = ESP_ERR_NO_MEM;
+    CHECK(qwen_realtime_start() == ESP_OK);
+    expect_status("error", "workspace");
+    CHECK(probe_opens == 2 && probe_closes == 1 && !wake.open && probe_errors == 1);
+    CHECK(loads == 5 && !starts && !connections && !stops);
+#endif
+    unsigned before_audio = loads;
 
     load_result = ESP_OK;
-    strcpy(persisted.ws_url, "wss://example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime");
+    strcpy(persisted.ws_url, "wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime");
     qr_config_t quick_start = persisted;
     audio_result = ESP_ERR_NO_MEM;
     CHECK(qwen_realtime_start() == ESP_ERR_NO_MEM);
@@ -327,13 +367,10 @@ int main(void)
     expect_status("error", "WebSocket");
     CHECK(starts == 3 && connections == 1 && stops == 1 && !audio.open);
 
-    // A failed speaker-specific session must never retry as regular Omni.
+    // Failed sessions must not retry with different voice or VAD settings.
     persisted = quick_start;
-    strcpy(persisted.model, QR_VOICEPRINT_MODEL);
-    strcpy(persisted.vad_mode, QR_VOICEPRINT_VAD);
-    strcpy(persisted.voice, QR_VOICEPRINT_VOICE);
-    strcpy(persisted.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=" QR_VOICEPRINT_MODEL);
-    strcpy(persisted.voiceprint_url, "https://audio.example.com/me.wav?sig=test-only");
+    strcpy(persisted.vad_mode, "server_vad");
+    strcpy(persisted.voice, "Cici");
     CHECK(qwen_realtime_start() == ESP_FAIL);
     expect_status("error", "WebSocket");
     CHECK(starts == 4 && connections == 2 && stops == 2 && !audio.open);
@@ -367,13 +404,17 @@ int main(void)
 
     // A saved edit cannot replace the live session's borrowed memory before reboot.
     persisted.enabled = false;
-    strcpy(persisted.model, "qwen3.5-omni-flash-realtime");
-    strcpy(persisted.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-flash-realtime");
+    strcpy(persisted.vad_mode, "server_vad");
+    strcpy(persisted.voice, "Cici");
     CHECK(qr_config_valid(&persisted));
     CHECK(!strcmp(qr_status_get(NULL, 0, NULL, 0), "qwen3.8-omni-flash-realtime"));
     CHECK(qwen_realtime_start() == ESP_ERR_INVALID_STATE);
-    CHECK(loads == 9 && starts == 5 && connections == 3 && stops == 2);
+    CHECK(loads == before_audio + 5 && starts == 5 && connections == 3 && stops == 2);
+#ifdef QR_WAKE_PROBE
+    CHECK(probe_opens == 2 && probe_closes == 1 && !wake.open && probe_errors == 1);
+#endif
     CHECK(borrowed && borrowed != &persisted && borrowed->enabled);
+    CHECK(!strcmp(borrowed->voice, "Momo") && !strcmp(borrowed->vad_mode, "semantic_vad"));
     expect_status("ready", "Listening");
     test_diagnostics();
     test_timing();

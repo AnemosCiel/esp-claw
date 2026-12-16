@@ -31,7 +31,7 @@ const wakeLabels = [
 ] as const;
 const issueLabels = [
   undefined, 'qwenIssueWifi', 'qwenIssueClock', 'qwenIssueDns', 'qwenIssueLink', 'qwenIssueKey',
-  'qwenIssueLimit', 'qwenIssueSpeaker', 'qwenIssueTimeout', 'qwenIssueModel', 'qwenIssueSend',
+  'qwenIssueLimit', undefined, 'qwenIssueTimeout', 'qwenIssueModel', 'qwenIssueSend',
   'qwenIssueReceive', 'qwenIssueLocal', 'qwenIssueEndpoint',
 ] as const;
 

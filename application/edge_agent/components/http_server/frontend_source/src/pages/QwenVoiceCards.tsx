@@ -11,7 +11,6 @@ const cards = [
 type VoiceCardsProps = {
   voice: string;
   savedVoice: string;
-  model: string;
   disabled: boolean;
   onSelect: (voice: (typeof cards)[number]['id']) => void;
 };
@@ -23,16 +22,14 @@ export const QwenVoiceCards: Component<VoiceCardsProps> = (props) => {
       <For each={cards}>{(card, index) => {
         const selected = () => props.voice === card.id;
         const saved = () => props.savedVoice === card.id;
-        const unavailable = () => card.id === 'Cici' && !props.model.startsWith('qwen3.8-');
         const status = () => {
-          if (unavailable()) return zh() ? '需 Qwen 3.8' : 'Needs Qwen 3.8';
           if (saved()) return zh() ? '已保存' : 'Saved';
           if (selected()) return zh() ? '已选择' : 'Selected';
           return '';
         };
         return (
           <button type="button" class="qc-voice-card" data-voice={card.id} data-saved={String(saved())}
-            aria-pressed={selected()} disabled={props.disabled || unavailable()}
+            aria-pressed={selected()} disabled={props.disabled}
             onClick={() => props.onSelect(card.id)}>
             <span class="qc-voice-number" aria-hidden="true">0{index() + 1}</span>
             <span class="qc-voice-name">

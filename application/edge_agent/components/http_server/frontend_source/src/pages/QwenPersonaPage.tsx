@@ -8,8 +8,6 @@ import { QwenVoiceCards } from './QwenVoiceCards';
 export const QwenPersonaPage: Component<{
   voice: string;
   savedVoice: string;
-  model: string;
-  locked: boolean;
   disabled: boolean;
   changed: boolean;
   onSelect: (voice: ProfileVoice) => void;
@@ -19,18 +17,18 @@ export const QwenPersonaPage: Component<{
 }> = (props) => (
   <>
     <p>{t('qwenProfileVoices')}</p>
-    <QwenVoiceCards voice={props.voice} savedVoice={props.savedVoice} model={props.model}
-      disabled={props.locked || props.disabled} onSelect={props.onSelect} />
+    <QwenVoiceCards voice={props.voice} savedVoice={props.savedVoice}
+      disabled={props.disabled} onSelect={props.onSelect} />
     <div class="qc-row qc-persona-actions">
       <div aria-live="polite">
         <strong>{props.savedVoice === props.voice
           ? tf('qwenPersonaSaved', { saved: props.savedVoice })
           : tf('qwenPersonaSelection', { saved: props.savedVoice, selected: props.voice })}</strong>
-        <p class={props.locked ? 'qc-warning' : 'qc-note'}>
-          {props.locked ? t('qwenPersonaLocked') : t('qwenPersonaHint')}
+        <p class="qc-note">
+          {t('qwenPersonaHint')}
         </p>
       </div>
-      <Button class="qc-persona-apply" disabled={props.locked || props.disabled || !props.changed}
+      <Button class="qc-persona-apply" disabled={props.disabled || !props.changed}
         onClick={props.onTransfer}>{t('qwenPersonaTransfer')}</Button>
     </div>
     <QwenProfileCard voice={props.voice} disabled={props.disabled}

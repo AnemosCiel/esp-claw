@@ -19,7 +19,7 @@ def pack(sr: Path, output: Path) -> None:
         # MN7 creates its initial registry from this memory-mapped text. End
         # explicitly at NUL and keep the following model data word aligned.
         (root / "fst").mkdir()
-        phrases = ("qian wen da xiao jie", "deng yi xia", "zan ting", "ting yi xia")
+        phrases = ("da xiao jie", "deng yi xia", "zan ting", "ting yi xia")
         commands = "".join(f"{i},{phrase}\n" for i, phrase in enumerate(phrases, 1)).encode("ascii")
         (root / "fst" / "commands_cn.txt").write_bytes(commands + bytes(4 - len(commands) % 4))
         vocab = set((root / "mn7_cn" / "vocab").read_text(encoding="utf-8").split())

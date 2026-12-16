@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_audio_dsp.h"
-#include "qr_daniya_profile.h"
 
 #include <limits.h>
 #include <string.h>
+
+#ifndef ESP_PLATFORM
+// Archived profiles are only used by offline DSP tests.
+#include "qr_daniya_profile.h"
 
 const qr_voice_profile_t *qr_voice_select(const char *voice)
 {
@@ -16,6 +19,7 @@ const qr_voice_profile_t *qr_voice_select(const char *voice)
     }
     return NULL;
 }
+#endif
 
 void qr_voice_reset(qr_voice_state_t *state)
 {

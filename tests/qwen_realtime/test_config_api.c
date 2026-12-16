@@ -361,11 +361,13 @@ static void request(int method, const char *body, const char *type, int expected
     ++checks;
 }
 
-#define OMNI35 "qwen3.5-omni-flash-realtime"
+#define UNKNOWN_MODEL QR_DEFAULT_MODEL "-unsupported"
+#define LEGACY_MODEL "retired-model"
 #define PUBLIC_WS "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
 #define WORKSPACE "wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
-#define FIELDS "\"enabled\":true,\"voice\":\"Tina\",\"model\":\"" OMNI35 "\",\"vad_mode\":\"server_vad\","
-#define ENDPOINT "\"ws_url\":\"" PUBLIC_WS "\","
+#define OVERSEAS "wss://ws-test.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime"
+#define FIELDS "\"enabled\":true,\"voice\":\"Tina\",\"model\":\"" QR_DEFAULT_MODEL "\",\"vad_mode\":\"server_vad\","
+#define ENDPOINT "\"ws_url\":\"" WORKSPACE "\","
 #define MODEL_FORM(ON, MODEL, VOICE, HOST, KEY, CLEAR) "{\"enabled\":" ON ",\"model\":\"" MODEL "\"," \
     "\"voice\":\"" VOICE "\",\"vad_mode\":\"semantic_vad\",\"ws_url\":\"" HOST "\",\"api_key\":\"" KEY "\"," \
     "\"clear_api_key\":" CLEAR "}"
@@ -727,50 +729,56 @@ static void test_wifi_scan(void)
     voice_state = "standby";
 }
 
-#define PRIVATE_URL "https://bucket.example.org/owner.wav?sig=private-signature%2F123&expires=1"
-#define OWNER_VOICE(VOICE) "\"enabled\":true,\"voice\":\"" VOICE "\",\"model\":\"" QR_VOICEPRINT_MODEL "\"," \
-                     "\"vad_mode\":\"" QR_VOICEPRINT_VAD "\","
-#define OWNER_FIELDS OWNER_VOICE("")
-#define OWNER_FORM(EXTRA) "{" OWNER_FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false" EXTRA "}"
-#define URL_FIELD ",\"voiceprint_url\":\"" PRIVATE_URL "\""
-
-static void test_voiceprint(void)
+static void test_saved_models(void)
 {
+    qr_config_t original = stored, loaded;
     unsigned before = commits;
-    /* Even the old V1 factory combination keeps Tina, without a write. */
-    GET(200);
-    assert(strstr(req.reply, "\"voice\":\"Tina\""));
+    assert(qr_config_load(&loaded) == ESP_OK && !memcmp(&loaded, &original, sizeof(loaded)));
+    const char *models[] = {LEGACY_MODEL, UNKNOWN_MODEL};
+    for (size_t i = 0; i < sizeof(models) / sizeof(*models); ++i) {
+        stored = original;
+        strcpy(stored.model, models[i]);
+        assert(qr_config_load(&loaded) == ESP_ERR_INVALID_RESPONSE); /* mismatched query */
+        snprintf(stored.ws_url, sizeof(stored.ws_url), "wss://example.org/api-ws/v1/realtime?model=%s", models[i]);
+        assert(qr_config_load(&loaded) == ESP_ERR_INVALID_RESPONSE);
+        snprintf(stored.ws_url, sizeof(stored.ws_url), WORKSPACE "?model=%s", models[i]);
+        assert(!qr_config_valid(&stored) && qr_config_save(&stored) == ESP_ERR_INVALID_ARG);
+        for (int v1 = 0; v1 < 2; ++v1) {
+            fault = v1 ? V1_BLOB : NO_FAULT;
+            if (v1) strcpy(stored.voice + 64, original.vad_mode);
+            strcpy(stored.voice, "Tina");
+            assert(qr_config_load(&loaded) == ESP_OK && qr_config_valid(&loaded));
+            assert(!strcmp(loaded.ws_url, original.ws_url) && !strcmp(loaded.model, QR_DEFAULT_MODEL));
+            assert(!strcmp(loaded.api_key, original.api_key) && !strcmp(loaded.vad_mode, original.vad_mode));
+            assert(!strcmp(loaded.voice, "Tina") && loaded.enabled);
+            strcpy(stored.voice, "Cherry");
+            assert(qr_config_load(&loaded) == ESP_OK && !strcmp(loaded.voice, QR_DEFAULT_VOICE));
+            assert(!strcmp(stored.voice, "Cherry") && !strcmp(stored.model, models[i]) && commits == before);
+            ++checks;
+        }
+        fault = NO_FAULT;
+    }
+    stored = original;
+}
+
+static void test_legacy_records(void)
+{
+    qr_config_t original = stored;
+    unsigned before = commits;
+    /* V1 packs voice[64] and vad_mode[24] into the current voice field. */
+    strcpy(stored.model, LEGACY_MODEL);
+    strcpy(stored.ws_url, PUBLIC_WS "?model=" LEGACY_MODEL);
     strcpy(stored.voice + 64, "server_vad");
     fault = V1_BLOB;
     GET(200);
-    assert(strstr(req.reply, "\"voice\":\"Tina\"") && !strcmp(stored.voice, "Tina"));
-    assert(strstr(req.reply, "\"model\":\"" OMNI35 "\"") && !strcmp(stored.model, OMNI35));
-    strcpy(stored.voice + 64, "semantic_vad");
-    GET(200);
-    assert(strstr(req.reply, "\"voice\":\"Tina\""));
-    strcpy(stored.voice + 64, "server_vad");
-    strcpy(stored.ws_url, "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=" OMNI35);
-    GET(200);
-    assert(strstr(req.reply, "\"voice\":\"Tina\""));
-    strcpy(stored.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=custom");
-    strcpy(stored.model, "custom");
-    GET(200);
-    assert(strstr(req.reply, "\"voice\":\"Tina\""));
-    strcpy(stored.ws_url, QR_DEFAULT_WS_URL);
-    strcpy(stored.model, QR_DEFAULT_MODEL);
-    strcpy(stored.voice, "Cherry");
-    GET(200);
-    assert(strstr(req.reply, "\"voice\":\"Cherry\"") && commits == before);
-    /* A byte-for-byte V1 layout, including a non-default voice and VAD.
-     * Poison bytes beyond the actual record to catch accidental overreads. */
-    memset(stored.voice, 0, sizeof(stored.voice));
-    strcpy(stored.voice, "Cherry");
+    assert(strstr(req.reply, "\"voice\":\"Tina\"") && strstr(req.reply, "server_vad"));
+    assert(strstr(req.reply, "\"model\":\"" QR_DEFAULT_MODEL "\"") && !strcmp(stored.model, LEGACY_MODEL));
+    strcpy(stored.ws_url, "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=" LEGACY_MODEL);
     strcpy(stored.voice + 64, "semantic_vad");
     memset((char *)&stored + 953, 0xAD, sizeof(stored) - 953);
-    fault = V1_BLOB;
     GET(200);
-    assert(strstr(req.reply, "\"has_voiceprint\":false") && strstr(req.reply, "\"voice\":\"Cherry\""));
-    assert(strstr(req.reply, "semantic_vad") && strstr(req.reply, "sk-****") && commits == before);
+    assert(strstr(req.reply, "\"enabled\":true") && strstr(req.reply, "semantic_vad"));
+    assert(strstr(req.reply, "dashscope-intl.aliyuncs.com") && strstr(req.reply, "sk-****"));
     fault = V1_SHORT;
     GET(200);
     assert(strstr(req.reply, "\"recovery_required\":true"));
@@ -783,61 +791,47 @@ static void test_voiceprint(void)
     assert(strstr(req.reply, "\"recovery_required\":true") && !strstr(req.reply, "sk-****"));
     stored.voice[63] = 0;
     GET(200);
-    assert(strstr(req.reply, stored.voice) && strstr(req.reply, "semantic_vad"));
+    assert(strstr(req.reply, "\"voice\":\"Momo\"") && strstr(req.reply, "semantic_vad"));
     memset(stored.voice + 64, 'x', 24);
     GET(200);
     assert(strstr(req.reply, "\"recovery_required\":true") && commits == before);
-    strcpy(stored.voice + 64, "semantic_vad");
-    POST(OWNER_FORM(""), 400);
-    POST(OWNER_FORM(URL_FIELD), 200);
+
+    /* An obsolete private record is readable only as disabled, with no private bytes. */
     fault = NO_FAULT;
-    assert(commits == before + 1 && !strcmp(stored.api_key, "dummy-for-test"));
-    assert(!strcmp(stored.voiceprint_url, PRIVATE_URL) && !strcmp(stored.voice, QR_VOICEPRINT_VOICE));
-    assert(strstr(req.reply, "\"has_voiceprint\":true") && !strstr(req.reply, "voiceprint_url"));
+    stored = original;
+    strcpy(stored.model, LEGACY_MODEL);
+    strcpy(stored.ws_url, WORKSPACE "?model=" LEGACY_MODEL);
+    strcpy(stored.vad_mode, "retired-mode");
+    strcpy(stored.voice, "retired-voice");
+    strcpy((char *)stored.reserved, "https://bucket.example.org/private-signature");
+    qr_config_t loaded;
+    assert(qr_config_load(&loaded) == ESP_OK && !loaded.enabled && qr_config_valid(&loaded));
+    assert(!memcmp(loaded.reserved, (unsigned char[1024]){0}, sizeof(loaded.reserved)));
+    assert(!strcmp(loaded.api_key, original.api_key) && !strcmp(loaded.ws_url, original.ws_url));
     GET(200);
-    assert(strstr(req.reply, "\"has_voiceprint\":true") && !strstr(req.reply, "voiceprint_url"));
-    POST(OWNER_FORM(""), 200);
-    POST(OWNER_FORM(",\"voiceprint_url\":\"\",\"clear_voiceprint\":false"), 200);
-    assert(!strcmp(stored.voiceprint_url, PRIVATE_URL));
-    POST(OWNER_FORM(URL_FIELD URL_FIELD), 400);
-    POST(OWNER_FORM(",\"voiceprint_url\":true"), 400);
-    POST(OWNER_FORM(",\"clear_voiceprint\":\"true\""), 400);
-    POST(OWNER_FORM(",\"clear_voiceprint\":true"), 400);
-    POST(OWNER_FORM(URL_FIELD ",\"clear_voiceprint\":true"), 400);
-    POST(OWNER_FORM(",\"voiceprint_url\":\"https://bucket.example.org/audio\\u0000bad\""), 400);
-    POST(OWNER_FORM(",\"voiceprint_url\":\"https://bucket.example.org/audio\\r\\n\""), 400);
-    POST("{" OWNER_FIELDS "\"ws_url\":\"wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime\","
-         "\"api_key\":\"replacement\",\"clear_api_key\":false}", 400);
-    POST(FORM("", "false"), 400);
-    assert(commits == before + 3 && !strcmp(stored.voiceprint_url, PRIVATE_URL));
-    POST("{" OWNER_VOICE("Momo") ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false}", 400);
-    POST("{" OWNER_VOICE("longwan_v3.1") ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false}", 200);
-    assert(!strcmp(stored.voice, "longwan_v3.1") && !strcmp(stored.voiceprint_url, PRIVATE_URL));
-    POST("{" OWNER_VOICE("longanlingxi_v3.1") ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false}", 200);
-    assert(!strcmp(stored.voice, "longanlingxi_v3.1") && !strcmp(stored.voiceprint_url, PRIVATE_URL));
-    char body[3073], url[1025];
-    memset(url, 'a', sizeof(url));
-    memcpy(url, PRIVATE_URL, strlen(PRIVATE_URL));
-    url[1024] = 0;
-    snprintf(body, sizeof(body), OWNER_FORM(",\"voiceprint_url\":\"%s\""), url);
-    POST(body, 400);
-    url[1023] = 0;
-    snprintf(body, sizeof(body), OWNER_FORM(",\"voiceprint_url\":\"%s\""), url);
+    assert(strstr(req.reply, "\"enabled\":false") && strstr(req.reply, "\"voice\":\"Momo\""));
+    assert(!strstr(req.reply, "retired-") && !strstr(req.reply, "voiceprint"));
+    POST("{" FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false,\"voiceprint_url\":\"unused\"}", 400);
+    POST("{" FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false,\"clear_voiceprint\":false}", 400);
+    assert(stored.enabled && stored.reserved[0] && commits == before);
+    fault = COMMIT_ERROR;
+    POST(FORM("", "false"), 500);
+    assert(stored.reserved[0] && commits == before);
+    fault = NO_FAULT;
+    GET(200);
+    assert(strstr(req.reply, "\"enabled\":false"));
+    POST(FORM("", "false"), 200);
+    assert(stored.enabled && !strcmp(stored.api_key, original.api_key) && commits == before + 1);
+    assert(!memcmp(stored.reserved, (unsigned char[1024]){0}, sizeof(stored.reserved)));
+    assert(!strcmp(stored.model, QR_DEFAULT_MODEL) && !strcmp(stored.voice, "Tina"));
+
+    /* Preserve the request-size boundary even after removing optional fields. */
+    char body[3073];
+    strcpy(body, FORM("", "false"));
     memset(body + strlen(body), ' ', sizeof(body) - 1 - strlen(body));
     body[sizeof(body) - 1] = 0;
     POST(body, 200);
-    assert(!strcmp(stored.voiceprint_url, url));
-    stored.voiceprint_url[1023] = 'x';
-    GET(200);
-    assert(strstr(req.reply, "\"recovery_required\":true") && !strstr(req.reply, "sk-****"));
-    stored.voiceprint_url[1023] = 0;
-    fault = COMMIT_ERROR;
-    POST("{" FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false,\"clear_voiceprint\":true}", 500);
-    assert(!strcmp(stored.voiceprint_url, url));
-    fault = NO_FAULT;
-    POST("{" FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false,\"clear_voiceprint\":true}", 200);
-    assert(strstr(req.reply, "\"has_voiceprint\":false") && !strcmp(stored.api_key, "dummy-for-test"));
-    assert(!memcmp(stored.voiceprint_url, (char[1024]){0}, 1024));
+    assert(commits == before + 2 && !strcmp(stored.api_key, original.api_key));
 }
 
 static esp_err_t wifi_status(http_server_wifi_status_t *status)
@@ -912,14 +906,43 @@ static void test_status(httpd_handle_t server, bool recovery)
     ctx->storage_readonly = false;
 }
 
+static void test_model_address(void)
+{
+    qr_config_t original = stored;
+    unsigned before = commits;
+    POST(OMNI38_FORM("true", WORKSPACE "?model=stale", "", "false"), 400);
+    POST(OMNI38_FORM("true", OVERSEAS, "dummy-for-test", "false"), 400);
+    POST(OMNI38_FORM("true", "wss://WorkspaceId.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+                     "dummy-for-test", "false"), 400);
+    POST(OMNI38_FORM("true", "wss://trial.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime",
+                     "dummy-for-test", "false"), 400);
+    assert(commits == before && !memcmp(&stored, &original, sizeof(stored)));
+    strcpy(stored.ws_url, OVERSEAS "?model=" QR_DEFAULT_MODEL);
+    GET(200);
+    assert(strstr(req.reply, OVERSEAS) && strstr(req.reply, "sk-****"));
+    assert(qr_config_save(&stored) == ESP_ERR_INVALID_ARG);
+    POST(OMNI38_FORM("true", WORKSPACE, "", "false"), 400);
+    POST(OMNI38_FORM("false", OVERSEAS, "", "false"), 200);
+    assert(!stored.enabled && !strcmp(stored.api_key, original.api_key) && commits == before + 1);
+    POST(OMNI38_FORM("true", OVERSEAS, "", "false"), 400);
+    POST(OMNI38_FORM("true", WORKSPACE "?model=" QR_DEFAULT_MODEL, "dummy-for-test", "false"), 200);
+    assert(stored.enabled && !strcmp(stored.ws_url, original.ws_url) && commits == before + 2);
+}
+
 static void test_workspace_and_runtime_model(void)
 {
-    /* Existing 3.5 credentials stay bound to their original host. */
+    /* Existing credentials stay bound to their original host. */
     unsigned before = commits;
-    running_model = OMNI35;
+    strcpy(stored.model, LEGACY_MODEL);
+    strcpy(stored.ws_url, PUBLIC_WS "?model=" LEGACY_MODEL);
+    qr_config_t migrated;
+    assert(qr_config_load(&migrated) == ESP_OK && qr_config_needs_workspace(&migrated));
+    assert(!strcmp(migrated.model, QR_DEFAULT_MODEL) && !strcmp(migrated.api_key, stored.api_key));
+    assert(qr_config_save(&stored) == ESP_ERR_INVALID_ARG);
+    running_model = LEGACY_MODEL;
     POST(OMNI38_FORM("true", PUBLIC_WS, "", "false"), 400);
     POST(OMNI38_FORM("true", WORKSPACE, "", "false"), 400);
-    assert(commits == before && !strcmp(stored.model, OMNI35));
+    assert(commits == before && !strcmp(stored.model, LEGACY_MODEL));
     POST(OMNI38_FORM("true", WORKSPACE, "dummy-for-test", "false"), 200);
     assert(commits == before + 1 && !strcmp(stored.ws_url, WORKSPACE "?model=" QR_DEFAULT_MODEL));
     GET(200);
@@ -928,11 +951,11 @@ static void test_workspace_and_runtime_model(void)
     /* The live service keeps its old model until reboot. */
     httpd_req_t status = {.method = HTTP_GET, .handle = &tls_server};
     assert(status_route.handler(&status) == ESP_OK && status.status == 200);
-    assert(strstr(status.reply, "\"qwen_model\":\"" OMNI35 "\""));
+    assert(strstr(status.reply, "\"qwen_model\":\"" LEGACY_MODEL "\""));
     assert(!strstr(status.reply, "ws-test") && !strstr(status.reply, "dummy-for-test"));
-    running_model = QR_VOICEPRINT_MODEL;
-    assert(status_route.handler(&status) == ESP_OK && strstr(status.reply, "\"qwen_model\":\"" QR_VOICEPRINT_MODEL "\""));
-    assert(!strstr(status.reply, "voiceprint_url") && !strstr(status.reply, "ws_url"));
+    running_model = QR_DEFAULT_MODEL;
+    assert(status_route.handler(&status) == ESP_OK && strstr(status.reply, "\"qwen_model\":\"" QR_DEFAULT_MODEL "\""));
+    assert(!strstr(status.reply, "api_key") && !strstr(status.reply, "ws_url"));
     status.handle = &plain_server;
     assert(status_route.handler(&status) == ESP_OK && !strstr(status.reply, "qwen_model"));
     running_model = "";
@@ -965,19 +988,20 @@ static void test_voice_choices(void)
     POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Tina", WORKSPACE, "", "false"), 200);
     assert(!strcmp(stored.voice, "Tina"));
     POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Serena", WORKSPACE, "", "false"), 400);
-    POST(MODEL_FORM("true", OMNI35, "Cici", PUBLIC_WS, "dummy-for-test", "false"), 400);
+    POST(MODEL_FORM("true", LEGACY_MODEL, "Cici", PUBLIC_WS, "dummy-for-test", "false"), 400);
     assert(commits == before + 3 && !strcmp(stored.voice, "Tina"));
-    POST(MODEL_FORM("true", OMNI35, "Momo", PUBLIC_WS, "dummy-for-test", "false"), 200);
-    assert(!strcmp(stored.voice, "Momo") && !strcmp(stored.model, OMNI35));
-    POST(MODEL_FORM("true", OMNI35, "Tina", PUBLIC_WS, "", "false"), 200);
-    assert(!strcmp(stored.voice, "Tina"));
-    /* Simulate a previously persisted voice no longer offered by the UI. */
+    POST(MODEL_FORM("true", LEGACY_MODEL, "Momo", WORKSPACE, "", "false"), 400);
+    POST(MODEL_FORM("true", UNKNOWN_MODEL, "Tina", WORKSPACE, "", "false"), 400);
+    POST(MODEL_FORM("false", LEGACY_MODEL, "Tina", WORKSPACE, "", "false"), 400);
+    assert(!strcmp(stored.voice, "Tina") && !strcmp(stored.model, QR_DEFAULT_MODEL));
+    /* Legacy voices can be read safely, but cannot be submitted again. */
     strcpy(stored.voice, "Serena");
     GET(200);
-    assert(strstr(req.reply, "\"voice\":\"Serena\"") && commits == before + 5);
-    POST(MODEL_FORM("true", OMNI35, "Serena", PUBLIC_WS, "", "false"), 200);
-    POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Serena", WORKSPACE, "dummy-for-test", "false"), 400);
-    assert(commits == before + 6 && !strcmp(stored.voice, "Serena") && !strcmp(stored.model, OMNI35));
+    assert(strstr(req.reply, "\"voice\":\"Momo\"") && commits == before + 3);
+    assert(!strcmp(stored.voice, "Serena"));
+    POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Serena", WORKSPACE, "", "false"), 400);
+    POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Tina", WORKSPACE, "", "false"), 200);
+    assert(commits == before + 4 && !strcmp(stored.voice, "Tina") && !strcmp(stored.model, QR_DEFAULT_MODEL));
 }
 
 static void test_server_lifecycle(void)
@@ -1065,10 +1089,10 @@ int main(void)
     assert(!has_record && !commits);
     POST(FORM("dummy-for-test", "false"), 200);
     assert(strstr(req.reply, "sk-****"));
-    assert(stored.enabled && !strcmp(stored.ws_url, PUBLIC_WS "?model=" OMNI35) && !qr_config_needs_workspace(&stored));
+    assert(stored.enabled && !strcmp(stored.ws_url, WORKSPACE "?model=" QR_DEFAULT_MODEL) && !qr_config_needs_workspace(&stored));
     assert(commits == 1 && !strcmp(stored.api_key, "dummy-for-test"));
     GET(200);
-    assert(strstr(req.reply, "sk-****") && strstr(req.reply, "?model=" OMNI35));
+    assert(strstr(req.reply, "sk-****") && strstr(req.reply, "?model=" QR_DEFAULT_MODEL));
     POST(FORM("", "false"), 200);
     assert(commits == 2 && !strcmp(stored.api_key, "dummy-for-test"));
 
@@ -1140,7 +1164,9 @@ int main(void)
         request(HTTP_POST, FORM("", "false"), valid_types[i], 200);
         assert(commits == 6 + i && !strcmp(stored.api_key, "dummy-for-test"));
     }
-    test_voiceprint();
+    test_saved_models();
+    test_legacy_records();
+    test_model_address();
     test_workspace_and_runtime_model();
     test_voice_choices();
     printf("Qwen HTTP/NVS: %u/%u checks PASS, %u commits\n", checks, checks, commits);

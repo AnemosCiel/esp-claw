@@ -69,7 +69,6 @@ typedef struct {
 struct qr_audio {
     qr_audio_board_t board;
     afe_aec_handle_t *aec;
-    const qr_voice_profile_t *profile;
     size_t feed_frames;
     int16_t *scratch;  // Owns the seven aligned worker slices, separate from I2S DMA.
     int16_t *mr;       // Only the capture worker touches interleaved microphone/reference PCM.
@@ -786,9 +785,9 @@ static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
         }
     }
     p->cue = cue != 0;
-    // Drain the EQ on starvation too, before resuming from a new prebuffer.
+    // Finish the resampler tail on a completed cloud block.
     bool sound = cue || count || p->dsp.flush ||
-                 (p->dsp.active && (a->profile || (end && block == QR_CLOUD_BLOCK)));
+                 (p->dsp.active && end && block == QR_CLOUD_BLOCK);
     a->output_in_flight = sound;
     xSemaphoreGive(a->lock);
 
@@ -804,7 +803,7 @@ static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
             qr_ready_cue(a->mono, QR_DMA_FRAMES, QR_CUE_SAMPLES - cue);
         }
     } else if (sound) {
-        qr_render_block(&p->dsp, a->profile, a->cloud, block, count, end, a->mono,
+        qr_render_block(&p->dsp, NULL, a->cloud, block, count, end, a->mono,
                         CONFIG_QR_PLAYBACK_GAIN_PERCENT);
     } else {
         memset(a->mono, 0, QR_DMA_FRAMES * sizeof(int16_t));
@@ -985,7 +984,6 @@ esp_err_t qr_audio_start(qr_audio_handle_t *out, const char *voice)
     atomic_init(&a->health.faults, 0);
     atomic_init(&a->workers, 0);
     atomic_init(&a->stopping, false);
-    a->profile = qr_voice_select(voice);
     a->voice = voice;
     a->wake_samples = qr_ack_samples(voice, QR_ACK_WAKE);
     a->interrupt_samples = qr_ack_samples(voice, QR_ACK_INTERRUPT);

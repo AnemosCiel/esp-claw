@@ -7,7 +7,7 @@
 #include "qr_profile.h"
 
 // Includes a JSON-encoded profile inside the instructions string (up to 4x
-// expansion for quotes/backslashes), the signed enrollment URL and tools.
+// expansion for quotes/backslashes) and tools.
 enum { QR_MESSAGE_MAX = 64 * 1024, QR_UPDATE_CAP = 8192, QR_CALL_LIMIT = 4, QR_ID_CAP = 96 };
 
 // Owned by RX across WSS reconnects. Nothing except a local wake can reopen it.
@@ -55,15 +55,12 @@ typedef struct {
 } qr_followup_t;
 
 typedef struct {
-    enum { QR_WAIT_CREATED, QR_SEND_UPDATE, QR_WAIT_UPDATED, QR_READY, QR_BLOCKED } phase;
-    bool voiceprint;
+    enum { QR_WAIT_CREATED, QR_SEND_UPDATE, QR_WAIT_UPDATED, QR_READY } phase;
     unsigned output_hz;
     bool updated;
-    bool registered;
     bool awaiting_reply;
     bool input_blocked; // RX snapshot for this packet, including its arrival time.
     bool wait_for_speech; // Reject unsourced continuations after a local stop.
-    char registration_id[QR_ID_CAP];
     char speech_id[QR_ID_CAP];
     enum { QR_ASR_NONE, QR_ASR_STARTED, QR_ASR_STOPPED, QR_ASR_COMMITTED, QR_ASR_ACCEPTED } asr;
     bool turn_completed;
@@ -90,7 +87,6 @@ typedef enum {
     QR_IGNORE, QR_INVALID, QR_UPDATE, QR_ENABLE, QR_BEGIN, QR_AUDIO, QR_FINISH,
     QR_MUTE, QR_BARGE, QR_USER_TEXT, QR_ASSISTANT_TEXT, QR_SERVER_ERROR,
     QR_AUTH_ERROR, QR_LIMIT_ERROR, QR_TRANSCRIPTION_ERROR, QR_SPEECH_END, QR_TOOLS, QR_SLEEP,
-    QR_VOICE_ERROR,
 } qr_action_t;
 
 typedef struct {
@@ -102,12 +98,12 @@ typedef struct {
 qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event);
 void qr_event_free(qr_event_t *event);
 bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                       const char *voiceprint_url, const qr_profile_t *profile);
+                       const qr_profile_t *profile);
 bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                               const char *voiceprint_url, const qr_profile_t *profile,
+                               const qr_profile_t *profile,
                                const char *prior_user, const char *prior_reply);
 void qr_session_update_sent(qr_session_t *s);
-void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint);
+void qr_session_reset(qr_session_t *s);
 
 /* Call after each packet (listening=false) and during physical drain checks.
  * Only a completed reply AND an open mic gate can start the next window.

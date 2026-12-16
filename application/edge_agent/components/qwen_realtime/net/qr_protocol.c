@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_protocol.h"
+#include "qr_config.h"
 #include "qr_persona.h"
 
 #include <stdio.h>
@@ -25,7 +26,7 @@ bool qr_dialog_poll(qr_dialog_t *d, int64_t now_us, bool speaking, bool playing)
     if (d->awake && playing) {
         d->last_activity_us = now_us;
     }
-    // A smart-turn onset is tentative. Pause expiry during a long utterance,
+    // A VAD onset is tentative. Pause expiry during a long utterance,
     // but only QR_SPEECH_END (a valid turn) commits its activity timestamp.
     // A missing speech_stopped must not leave a live microphone indefinitely.
     // Repeated onset events cannot extend this single-utterance watchdog.
@@ -117,54 +118,29 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
     return QR_COMPLETE;
 }
 
-static unsigned requested_output_hz(const char *model)
-{
-    return model && (!strcmp(model, "qwen3.5-omni-flash-realtime") ||
-                     !strcmp(model, "qwen3.5-omni-plus-realtime")) ? 16000 : 24000;
-}
+#define QR_OUTPUT_HZ 24000u
 
-void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint)
+void qr_session_reset(qr_session_t *s)
 {
     memset(s, 0, sizeof(*s));
-    s->voiceprint = voiceprint;
-    s->output_hz = requested_output_hz(model);
+    s->output_hz = QR_OUTPUT_HZ;
 }
 
 bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                       const char *voiceprint_url, const qr_profile_t *profile)
+                       const qr_profile_t *profile)
 {
-    return qr_session_update_context(dst, cap, model, voice, vad, voiceprint_url, profile, NULL, NULL);
+    return qr_session_update_context(dst, cap, model, voice, vad, profile, NULL, NULL);
 }
 
 bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                               const char *voiceprint_url, const qr_profile_t *profile,
+                               const qr_profile_t *profile,
                                const char *prior_user, const char *prior_reply)
 {
-    if (!dst || !cap || !model || !*model || !voice || !*voice || strlen(voice) >= 128 ||
-        !vad || !voiceprint_url) {
+    if (!dst || !cap || !model || strcmp(model, QR_DEFAULT_MODEL) || !voice ||
+        (strcmp(voice, "Momo") && strcmp(voice, "Tina") && strcmp(voice, "Cici")) ||
+        !vad || (strcmp(vad, "server_vad") && strcmp(vad, "semantic_vad"))) {
         return false;
     }
-    bool voiceprint = *voiceprint_url != '\0';
-    if (voiceprint != (strcmp(model, "qwen-audio-3.1-realtime-flash") == 0) ||
-        (voiceprint ? strcmp(vad, "smart_turn_v2") :
-                      (strcmp(vad, "server_vad") && strcmp(vad, "semantic_vad")))) {
-        return false;
-    }
-    // The web schema restricts voice IDs to these JSON-safe characters.
-    for (const char *p = voice; *p; ++p) {
-        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
-              (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.')) {
-            return false;
-        }
-    }
-    // 3.5 uses session.voice and mono PCM by default. Only 3.8 documents
-    // the channel layout fields and the nested output voice.
-    const bool omni38 = !strncmp(model, "qwen3.8-", sizeof("qwen3.8-") - 1);
-    if (!omni38 && !strcmp(voice, "Cici")) {
-        return false;
-    }
-    const char *layout = omni38 ? ",\"sample_format\":\"s16le\",\"channels\":1,"
-                                  "\"packing\":\"interleaved\",\"channel_layout\":\"mono\"" : "";
     static const char prefix[] = "{\"type\":\"session.update\",\"session\":{\"instructions\":";
     if (cap <= sizeof(prefix)) {
         return false;
@@ -189,39 +165,18 @@ bool qr_session_update_context(char *dst, size_t cap, const char *model, const c
         "\"green\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
         "\"blue\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}},"
         "\"required\":[\"red\",\"green\",\"blue\"]}}}]";
-    if (voiceprint) {
-        if (strncmp(voiceprint_url, "https://", 8) || !voiceprint_url[8] ||
-            strlen(voiceprint_url) >= 1024 || strpbrk(voiceprint_url, "\r\n\t ")) {
-            return false;
-        }
-        cJSON *url = cJSON_CreateStringReference(voiceprint_url);
-        char *encoded = url ? cJSON_PrintUnformatted(url) : NULL;
-        cJSON_Delete(url);
-        if (!encoded) {
-            return false;
-        }
-        int length = snprintf(dst, cap,
-                              ",\"modalities\":[\"audio\",\"text\"],\"voice\":\"%s\",\"tools\":%s,"
-                              "\"input_audio_format\":\"pcm\",\"output_audio_format\":\"pcm\","
-                              "\"speech_rate\":0.96,\"enable_speech_emotion\":true,"
-                              "\"turn_detection\":{\"type\":\"smart_turn_v2\","
-                              "\"voiceprint_audio_urls\":[%s]}}}", voice, tools, encoded);
-        cJSON_free(encoded);
-        return length > 0 && (size_t)length < cap;
-    }
     // Keep legacy acoustic VAD timing. Give semantic turns on 3.8 the
     // documented 800 ms silence interval for hesitations in conversation.
-    int silence_ms = omni38 && !strcmp(vad, "semantic_vad") ? 800 : 650;
+    int silence_ms = !strcmp(vad, "semantic_vad") ? 800 : 650;
     int n = snprintf(dst, cap,
                      ",\"tools\":%s,"
                      "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
-                     "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000%s}},"
-                     "\"output\":{%s%s%s\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
+                     "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000,"
+                     "\"sample_format\":\"s16le\",\"channels\":1,\"packing\":\"interleaved\",\"channel_layout\":\"mono\"}},"
+                     "\"output\":{\"voice\":\"%s\",\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
                      "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},"
                      "\"turn_detection\":{\"type\":\"%s\",\"silence_duration_ms\":%d}}}",
-                     tools, voice, layout,
-                     omni38 ? "\"voice\":\"" : "", omni38 ? voice : "", omni38 ? "\"," : "",
-                     requested_output_hz(model), vad, silence_ms);
+                     tools, voice, voice, QR_OUTPUT_HZ, vad, silence_ms);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -560,7 +515,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         // An identified input is still open until its own VAD stop arrives.
         // A stale response must not consume the new speaker's turn.
         if ((s->speaking && s->speech_id[0]) || s->wait_for_speech ||
-            ((s->voiceprint || s->input_blocked || s->followup.hold_uplink) &&
+            ((s->input_blocked || s->followup.hold_uplink) &&
              !s->user_turn && !s->awaiting_reply)) {
             return QR_IGNORE;
         }
@@ -657,15 +612,6 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
     return QR_IGNORE;
 }
 
-static qr_action_t block_voice(qr_session_t *s)
-{
-    s->phase = QR_BLOCKED;
-    s->asr = QR_ASR_NONE;
-    s->speaking = s->active = s->tools_allowed = false;
-    s->call_count = 0;
-    return QR_VOICE_ERROR;
-}
-
 // A bounded, non-evicting Bloom filter over item IDs. Never use a hash to
 // authorize an event: both VAD edges, commit and final must match verbatim.
 static bool fresh_speech(qr_session_t *s, const char *id)
@@ -685,31 +631,6 @@ static bool fresh_speech(qr_session_t *s, const char *id)
         *word |= bit;
     }
     return fresh;
-}
-
-static qr_action_t registration(qr_session_t *s, const cJSON *root, const char *type)
-{
-    if (!s->voiceprint || s->phase == QR_BLOCKED) {
-        return QR_IGNORE;
-    }
-    const char *id = field(root, "item_id");
-    if (!id || !*id || strlen(id) >= sizeof(s->registration_id) ||
-        (s->phase != QR_WAIT_UPDATED && s->phase != QR_READY) ||
-        (s->registration_id[0] && !equals(id, s->registration_id))) {
-        return block_voice(s);
-    }
-    if (equals(type, "voiceprint_audio_list.in_progress")) {
-        strcpy(s->registration_id, id);
-    } else if (equals(type, "voiceprint_audio_list.completed") && s->registration_id[0]) {
-        s->registered = true;
-    } else {
-        return block_voice(s); // failed, unpaired completion or unknown state
-    }
-    if (s->phase == QR_WAIT_UPDATED && s->registered && s->updated) {
-        s->phase = QR_READY;
-        return QR_ENABLE;
-    }
-    return QR_IGNORE;
 }
 
 qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event)
@@ -733,9 +654,6 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     if (equals(type, "error")) {
         return server_error(root);
     }
-    if (!strncmp(type, "voiceprint_audio_list.", sizeof("voiceprint_audio_list.") - 1)) {
-        return registration(s, root, type);
-    }
     if (s->phase == QR_WAIT_CREATED && equals(type, "session.created")) {
         s->phase = QR_SEND_UPDATE;
         return QR_UPDATE;
@@ -748,9 +666,6 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
             return QR_IGNORE;
         }
         s->updated = true;
-        if (s->voiceprint && !s->registered) {
-            return QR_IGNORE;
-        }
         s->phase = QR_READY;
         return QR_ENABLE;
     }
@@ -766,9 +681,6 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
             return QR_IGNORE;
         }
         if (!id || !*id || strlen(id) >= sizeof(s->speech_id)) {
-            if (s->voiceprint) {
-                return block_voice(s);
-            }
             if (cJSON_GetObjectItemCaseSensitive(root, "item_id")) {
                 return QR_IGNORE; // Only an absent ID is a legacy event.
             }
@@ -793,22 +705,16 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     if (equals(type, "input_audio_buffer.speech_stopped") && s->speaking) {
         bool same = s->speech_id[0] ? equals(field(root, "item_id"), s->speech_id)
                                     : !cJSON_GetObjectItemCaseSensitive(root, "item_id");
-        if (!same && !s->voiceprint) {
+        if (!same) {
             return QR_IGNORE; // Preserve the open input, including its ASR gate.
         }
         if (s->input_blocked) {
             s->asr = QR_ASR_NONE;
             return QR_IGNORE;
         }
-        if (!same) {
-            return block_voice(s);
-        }
         s->speaking = false;
         bool retracted = cJSON_GetObjectItemCaseSensitive(root, "reason") != NULL;
         s->asr = !retracted && s->asr == QR_ASR_STARTED ? QR_ASR_STOPPED : QR_ASR_NONE;
-        if (s->voiceprint && retracted) {
-            return QR_IGNORE; // smart_turn_v2 retracted this provisional turn
-        }
         s->user_turn = true;
         s->wait_for_speech = false;
         return QR_SPEECH_END;

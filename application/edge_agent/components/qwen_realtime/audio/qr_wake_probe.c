@@ -27,8 +27,8 @@ static const struct {
     size_t bytes;
     uint32_t crc;
 } cases[CASE_COUNT] = {
-    [WAKE] = {"wake", wake_pcm, wake_end, 68160, 0x293904d8},
-    [WEAK] = {"wake_div8", wake_pcm, wake_end, 68160, 0x293904d8},
+    [WAKE] = {"wake", wake_pcm, wake_end, 51200, 0x0f6f1ebb},
+    [WEAK] = {"wake_div8", wake_pcm, wake_end, 51200, 0x0f6f1ebb},
     [CONTROL] = {"control", control_pcm, control_end, 76000, 0xefd55c4c},
     [PAUSE] = {"pause", pause_pcm, pause_end, 47040, 0xccdfbecd},
 };

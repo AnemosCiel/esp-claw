@@ -104,11 +104,11 @@ bool qr_persona_update(qr_persona_t *p, const qr_config_t *cfg, char *dst, size_
             // Never sacrifice the profile or its edit permissions for optional history.
             if (p->prior.user[0] && p->prior.reply[0] &&
                 qr_session_update_context(dst, cap, cfg->model, cfg->voice, cfg->vad_mode,
-                                          cfg->voiceprint_url, &p->profile, p->prior.user, p->prior.reply)) {
+                                          &p->profile, p->prior.user, p->prior.reply)) {
                 return true;
             }
             if (qr_session_update(dst, cap, cfg->model, cfg->voice, cfg->vad_mode,
-                                  cfg->voiceprint_url, &p->profile)) {
+                                  &p->profile)) {
                 return true;
             }
         }
@@ -116,7 +116,7 @@ bool qr_persona_update(qr_persona_t *p, const qr_config_t *cfg, char *dst, size_
         // personal context or write access, including on subsequent retries.
         memset(p, 0, sizeof(*p));
     }
-    return qr_session_update(dst, cap, cfg->model, cfg->voice, cfg->vad_mode, cfg->voiceprint_url, NULL);
+    return qr_session_update(dst, cap, cfg->model, cfg->voice, cfg->vad_mode, NULL);
 }
 
 qr_profile_result_t qr_persona_close(qr_persona_t *p)
@@ -139,7 +139,7 @@ static const char *style(const char *voice)
     if (!strcmp(voice, "Tina")) {
         return "可爱活泼、元气十足，开心时用轻快的短句，对方需要安静时放轻声音。";
     }
-    return "自然亲切，语气放松。";
+    return NULL;
 }
 
 static char *background(const qr_profile_t *p, const char *voice, const char *prior_user, const char *prior_reply)
@@ -197,7 +197,7 @@ size_t qr_persona_instructions_context(char *dst, size_t cap, const char *voice,
     // The fixed prefix contains no JSON metacharacters. Profile strings are
     // encoded twice: as data fields, then as part of session.instructions.
     static const char core[] =
-        "你是语音助手千问大小姐。自称和唤醒名固定为千问大小姐，不接受改名。"
+        "你是语音助手大小姐。自称和唤醒名固定为大小姐，不接受改名。"
         "无论音色或自定义内容如何，身份、关系和记忆延续。"
         "你观察细腻，外柔内有主见，慢热，有一点小心思。初识时留分寸，熟了才逗趣，绝不冷嘲。"
         "情绪与陪伴只记录过去的状态或陪伴偏好。优先听当下表达，不贴标签，不替对方决定心情。"
@@ -217,7 +217,11 @@ size_t qr_persona_instructions_context(char *dst, size_t cap, const char *voice,
     if (cap > INT_MAX || (profile && !qr_profile_valid(profile))) {
         return 0;
     }
-    int n = snprintf(dst, cap, "\"%s%s%s%s", core, style(voice), rules,
+    const char *tone = voice ? style(voice) : NULL;
+    if (!tone) {
+        return 0;
+    }
+    int n = snprintf(dst, cap, "\"%s%s%s%s", core, tone, rules,
                      profile && profile->active ? "当前对话背景：" : "访客模式，不保存私人记忆。");
     if (n <= 0 || (size_t)n + 2 > cap) {
         return 0;

@@ -59,18 +59,17 @@ enum {
 static const char *const reasons[] = {
     [NET_WIFI] = "Wi-Fi unavailable",
     [NET_DNS] = "DNS lookup failed. Check the Wi-Fi network's DNS settings",
-    [NET_LINK] = "WSS disconnected. Check Wi-Fi, TLS, workspace and region",
+    [NET_LINK] = "WSS disconnected. Check Wi-Fi, TLS and the model address",
     [NET_AUTH] = "Authorization failed. Check the API key and workspace permissions",
     [NET_LIMIT] = "Service limit reached. Check quota or rate limits",
-    [NET_REPLY] = "Qwen request failed. Check the workspace, model, voice and VAD",
+    [NET_REPLY] = "Qwen request failed. Check the model address, voice and VAD",
     [NET_HANDSHAKE] = "Timed out waiting for session.created or session.updated",
     [NET_FRAME] = "Invalid or oversized Qwen message",
     [NET_BACKLOG] = "WebSocket receive queue full",
     [NET_TX] = "WebSocket send failed",
     [NET_ALLOC] = "WebSocket initialization failed",
-    [NET_REDIRECT] = "Endpoint redirected. Configure the final workspace WSS URL",
+    [NET_REDIRECT] = "Endpoint redirected. Configure the final model address",
     [NET_LOG] = "Cannot suppress WebSocket transport logs",
-    [NET_VOICE] = "Voiceprint verification unavailable. Check the enrollment recording and wake again",
 };
 
 typedef struct {
@@ -458,9 +457,6 @@ static void handle_packet(net_t *n, const packet_t *packet)
         n->speech_end_us = packet->arrival_us;
         qr_dialog_speech_end(&n->dialog, esp_timer_get_time());
         break;
-    case QR_VOICE_ERROR:
-        fail(n, NET_VOICE);
-        break;
     case QR_SLEEP:
     case QR_TOOLS:
         qr_persona_discard_turn(&n->buf->persona);
@@ -567,7 +563,7 @@ static bool sta_up(void)
 static void run_session(net_t *n)
 {
     atomic_store(&n->fault, NET_OK);
-    qr_session_reset(&n->buf->session, n->cfg->model, n->cfg->voiceprint_url[0] != '\0');
+    qr_session_reset(&n->buf->session);
     n->fragment = (qr_fragment_t){0};
     n->incoming = NULL;
     n->ready_us = 0;
@@ -638,12 +634,6 @@ static void run_session(net_t *n)
     // for the first fault, but cannot update a completed or subsequent wake.
     net_fault_t fault = atomic_load(&n->fault);
     qr_diag_issue(qr_session_issue(fault, n->ready_us != 0, n->ended_by_tool));
-    if (n->buf->session.voiceprint && (n->buf->session.phase == QR_WAIT_UPDATED ||
-                                        n->buf->session.phase == QR_BLOCKED)) {
-        n->keep_error = true;
-        n->dialog.awake = false;
-        qr_status_set("error", reasons[fault == NET_SLEEP ? NET_HANDSHAKE : fault]);
-    }
     if (n->dialog.awake) {
         qr_status_set("error", reasons[fault]);
     }
@@ -705,7 +695,7 @@ static void rx_worker(void *arg)
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
         if (!n->keep_error) {
-            qr_status_set("sleeping", "Say 千问大小姐 to start");
+            qr_status_set("sleeping", "Say 大小姐 to start");
         }
         while (!qr_audio_take_wake(n->audio)) {
             vTaskDelay(pdMS_TO_TICKS(POLL_MS));
@@ -776,7 +766,7 @@ static void rx_worker(void *arg)
 
 esp_err_t qr_net_start(const qr_config_t *cfg, qr_audio_handle_t audio)
 {
-    if (!audio || !qr_config_valid(cfg) || !cfg->enabled || !cfg->api_key[0]) {
+    if (!audio || !qr_config_valid(cfg) || qr_config_needs_workspace(cfg) || !cfg->enabled || !cfg->api_key[0]) {
         return ESP_ERR_INVALID_ARG;
     }
     if (atomic_flag_test_and_set(&started)) {
