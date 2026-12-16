@@ -34,6 +34,13 @@ COM3 确认 ESP32-S31 16 MiB，完整私有备份通过 ROM 校验，设备分�
 
 COM4 115200 观察 23.1 秒，启动偏移与 ELF 前缀 `a30a6830e` 匹配，无异常重启；观察到 HTTPS、STA 取得 IP、MultiNet7、AEC、Voice workers 和 app_main 返回。启动瞬时空闲内部 RAM 277387 B、PSRAM 10042952 B，不能作为待机或通话低水位。原配置保留，模型和音色未确认；实际唤醒、云端对话及连续性仍待用户听测。
 
+## 2026-12-16 21:20 前后唤醒排查（未通过）
+
+- 同次启动用户连续喊三次无响应，串口未见 `offline wake detected`。HTTPS 白名单显示联网、enabled、sleeping，保留配置为 `qwen3.5-omni-flash-realtime` / Tina；`wake_state=0`、`connections=0`、`last_issue=0`、`wake_cue_ms=0`，音频无故障。实际包内词表和模型已核验，其他构建目录旧词不代表现场。
+- 与上板 ELF 匹配的非停机短时观察：待机左右槽均有低幅数据，16 kHz 单声道队列与识别器推进，未见积压。拍手及喊话时 USB 调试长采集中断，语音幅度未知，不能断言麦克风好坏或阈值问题。
+- 网页查询的待机瞬时内存（B）：internal free 298435、min_free 245356、largest 212992；PSRAM free 10016864、min_free 10006120、largest 9961472。非纯空载或通话峰值。
+- 后续计划独立 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode wakeprobe` 包：启动时模型直接自检合成“千问大小姐”、无关句和“暂停”，待机约每 5 秒输出无语音内容统计，不改变增益和阈值。该包未烧录，声学验收未通过。
+
 ## 2026-12-15 历史现场记录，仅适用于 `9d187e4a58`
 
 用户已授权；分支 `feat/s31-qwen-realtime`，烧录固件提交 `9d187e4a58`。原始干净 full 备份报告 `.ci/qa-pre-jitter-9d187e4a-full.json`：28 步 PASS，Host 1432、UI 112；zip SHA-256 `d88c5840039a6dda6c4b7269030b205637ce6c8cc079310494517c47eadce596`。报告匹配烧录时的固件提交；后续纯文档提交不构成新固件。

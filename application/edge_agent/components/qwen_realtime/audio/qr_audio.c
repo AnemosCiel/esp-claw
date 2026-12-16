@@ -86,6 +86,9 @@ struct qr_audio {
     SemaphoreHandle_t wake_available;
     qr_wake_handle_t wake;
     qr_wake_queue_t standby;
+#ifdef QR_WAKE_PROBE
+    uint32_t standby_resets; // Under lock, only read faults and ring overflow.
+#endif
     size_t wake_chunk;
     int16_t *wake_pcm;
     bool wake_pending;
@@ -525,27 +528,60 @@ static void worker_exit(qr_audio_handle_t a)
     }
 }
 
+#ifdef QR_WAKE_PROBE
+static void log_wake_window(const qr_wake_stats_t *s, uint32_t resets, bool latched)
+{
+    ESP_LOGI(TAG, "%s frames=%u peak=%u mean_abs=%u max_frame_mean=%u clip=%u timeout=%u "
+             "match=%u other=%u empty=%u resets=%" PRIu32,
+             latched ? "offline wake detected" : "standby MN",
+             s->frames, s->peak, qr_wake_stats_mean(s), s->max_frame_mean, s->clipped,
+             s->timeouts, s->matches, s->other, s->empty, resets - s->reset_base);
+}
+#endif
+
 static void wake_task(void *arg)
 {
     qr_audio_handle_t a = arg;
     uint32_t last_epoch = 0;
     unsigned consecutive = 0;
+#ifdef QR_WAKE_PROBE
+    qr_wake_stats_t stats = {0};
+#endif
     while (!atomic_load(&a->stopping)) {
         xSemaphoreTake(a->lock, portMAX_DELAY);
         uint32_t epoch = a->standby.epoch;
         bool interrupt = a->ready;
+#ifdef QR_WAKE_PROBE
+        bool standby = !interrupt && a->standby.armed && a->gate.mode == QR_MIC_OFFLINE;
+        uint32_t resets = a->standby_resets;
+#endif
         qr_pcm_ring_t *r = &a->standby.ring;
         bool got = a->standby.armed && r->count >= a->wake_chunk &&
                    qr_pcm_read(r, a->wake_pcm, a->wake_chunk) == a->wake_chunk;
         xSemaphoreGive(a->lock);
+#ifdef QR_WAKE_PROBE
+        int64_t now = standby ? esp_timer_get_time() : 0;
+        if (qr_wake_stats_due(&stats, standby, now, resets)) {
+            log_wake_window(&stats, resets, false);
+            qr_wake_stats_begin(&stats, now, resets);
+        }
+        if (standby && got) {
+            qr_wake_stats_feed(&stats, a->wake_pcm, a->wake_chunk);
+        }
+#endif
         if (!got) {
             consecutive = 0;
             xSemaphoreTake(a->wake_available, pdMS_TO_TICKS(100));
             continue;
         }
-        bool hit = qr_wake_detect(a->wake, a->wake_pcm, epoch != last_epoch, interrupt);
+        qr_mn_result_t result = qr_wake_detect(a->wake, a->wake_pcm, epoch != last_epoch, interrupt);
+#ifdef QR_WAKE_PROBE
+        if (standby) {
+            qr_wake_stats_result(&stats, result);
+        }
+#endif
         last_epoch = epoch;
-        if (hit) {
+        if (result == QR_MN_MATCH) {
             int64_t hit_us = esp_timer_get_time();
             xSemaphoreTake(a->lock, portMAX_DELAY);
             bool latched = interrupt == a->ready && qr_wake_latch(&a->standby, epoch);
@@ -558,6 +594,13 @@ static void wake_task(void *arg)
                 a->cue_hit_us = hit_us;
             }
             xSemaphoreGive(a->lock);
+#ifdef QR_WAKE_PROBE
+            // Include the partial window in the existing hit line, before rearming.
+            if (latched && standby) {
+                log_wake_window(&stats, resets, true);
+                stats.deadline_us = 0;
+            } else
+#endif
             if (latched) {
                 ESP_LOGI(TAG, "offline %s detected", interrupt ? "interrupt" : "wake");
             }
@@ -592,6 +635,11 @@ static void mic_task(void *arg)
                 qr_mic_abort_preroll(&a->gate, &a->uplink);
             }
             if (a->standby.armed) {
+#ifdef QR_WAKE_PROBE
+                if (!a->ready && a->gate.mode == QR_MIC_OFFLINE) {
+                    ++a->standby_resets;
+                }
+#endif
                 qr_wake_reset(&a->standby, true);
             }
             xSemaphoreGive(a->lock);
@@ -604,7 +652,15 @@ static void mic_task(void *arg)
         if ((!a->ready && !qr_mic_connecting(&a->gate)) || session != a->gate.epoch) {
             if (session == a->gate.epoch && a->standby.armed && !a->mute_blocks &&
                 esp_timer_get_time() >= a->far_until) {
+#ifdef QR_WAKE_PROBE
+                uint32_t epoch = a->standby.epoch;
+#endif
                 qr_wake_push(&a->standby, a->mr, a->feed_frames);
+#ifdef QR_WAKE_PROBE
+                if (epoch != a->standby.epoch) {
+                    ++a->standby_resets;
+                }
+#endif
                 xSemaphoreGive(a->wake_available);
             }
             xSemaphoreGive(a->lock);

@@ -21,8 +21,10 @@ CI = ROOT / ".ci"
 APP = ROOT / "application/edge_agent"
 MODE = sys.argv[1]
 COMPAT = MODE == "compat"
+WAKE_PROBE = MODE == "wakeprobe"
+PROBE_FILES = [CI / "wake-probe" / f"qr_probe_{name}.pcm" for name in ("wake", "control", "pause")]
 PROFILE = "full" if COMPAT else "realtime"
-BUILD = CI / ("build-compat" if COMPAT else "build-rt")
+BUILD = CI / ("build-wakeprobe" if WAKE_PROBE else "build-compat" if COMPAT else "build-rt")
 SDKCONFIG = BUILD / "sdkconfig"
 COMPONENTS = APP / "components"
 FRONTEND = COMPONENTS / "http_server/frontend_source"
@@ -38,12 +40,14 @@ IDF = Path(os.getenv("IDF_PATH") or Path(os.getenv("LOCALAPPDATA", "")) / "EdgeC
 TOOLS = Path(os.getenv("IDF_TOOLS_PATH") or "C:/Espressif/tools")
 PY = Path(sys.executable)
 IDF_CMD = [PY, IDF / "tools/idf.py"]
-IDF_BUILD = [*IDF_CMD, "-B", BUILD, "-D", "CCACHE_ENABLE=OFF", "-D", f"SDKCONFIG={SDKCONFIG.as_posix()}"]
+IDF_BUILD = [*IDF_CMD, "-B", BUILD, "-D", "CCACHE_ENABLE=OFF", "-D", f"SDKCONFIG={SDKCONFIG.as_posix()}",
+             "-D", "QR_WAKE_PROBE=" + ("ON" if WAKE_PROBE else "OFF")]
 # 9a4a5151, 16 MiB S31, ESP-IDF v6.1.1. Preserve all partition entries and flags.
 TABLE_SHA256 = "46a6c00b7e1e00a9880e2c0dc458da5f1c33fe62d13ae838dfb8f944fa431024"
 BASELINE = dict(commit="9a4a5151", app_bytes=5133984, diram_bytes=182760, flash_images_bytes=10974304)
 VERSION = sys.argv[2] if len(sys.argv) > 2 else ""
 REPORT = dict(schema="local-ci-report/v1", project="esp-claw", mode=MODE,
+              diagnostic_only=WAKE_PROBE,
               timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
               git_head=None, git_branch=None, git_dirty=None, steps=[], artifacts=[], status="FAIL")
 
@@ -198,7 +202,7 @@ def toolchain():
     # IDF expands SRC_DIRS only when configuring. A fast build must also pick
     # up newly added or removed Qwen sources in an existing build tree.
     sources = sorted(path.relative_to(QR).as_posix() for path in QR.rglob("*.c"))
-    signature = json.dumps([PROFILE, sources])
+    signature = json.dumps([PROFILE, WAKE_PROBE, sources])
     if (refresh or not SDKCONFIG.exists() or common.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
             or defaults.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
             or not (BUILD / "config/sdkconfig.json").exists()
@@ -472,11 +476,31 @@ def verify_embedded_wake(app_path):
                                    uncompressed_sha256=hashlib.sha256(raw).hexdigest(), files=hashes)
 
 
+def verify_wake_probe(app_path):
+    commands = {Path(row["file"]).name: row["command"] for row in read(BUILD / "compile_commands.json")
+                if Path(row["file"]).name in ("qr_audio.c", "qr_wake.c")}
+    require(len(commands) == 2, "Missing wake compile commands")
+    for source, cmd in commands.items():
+        require(("-DQR_WAKE_PROBE" in cmd) == WAKE_PROBE, f"Unexpected probe setting in {source}")
+    if not WAKE_PROBE:
+        return
+    image = app_path.read_bytes()
+    for path, item in zip(PROBE_FILES, REPORT["wake_probe_fixtures"], strict=True):
+        pcm = path.read_bytes()
+        require(len(pcm) % 2 == 0 and not pcm.startswith(b"RIFF") and
+                hashlib.sha256(pcm).hexdigest() == item["sha256"], f"Invalid or changed PCM: {path.name}")
+        require(image.count(pcm) == 1, f"Missing or duplicated probe PCM: {path.name}")
+        item["offset_bytes"] = image.index(pcm)
+
+
 def verify_runtime():
     # LOAD lines include every archive seen by ld. Only count allocated, nonempty
     # input sections from the memory map, excluding discarded and debug sections.
     data = (BUILD / "edge_agent.map").read_text(encoding="utf-8", errors="replace")
     sections = data.split("Linker script and memory map", 1)[-1].split("Cross Reference Table", 1)[0]
+    for path in PROBE_FILES:
+        symbol = f"_binary_{path.stem}_pcm_start"
+        require((symbol in sections) == WAKE_PROBE, f"Unexpected probe linkage: {symbol}")
     objects = set()
     for addr, size, component, obj in re.findall(
             r"0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+esp-idf/([^/]+)/[^/(\s]+\.a\(([^)]+)\)", sections):
@@ -670,6 +694,8 @@ def inspect_build():
     binary = artifact(app_path)
     with step("verify_embedded_wake"):
         verify_embedded_wake(app_path)
+    with step("verify_wake_probe"):
+        verify_wake_probe(app_path)
     with step("verify_embedded_ack"):
         verify_embedded_ack(app_path)
     with step("verify_embedded_voice_eq"):
@@ -791,7 +817,7 @@ def main():
     output = CI / "last-report.json"
     save(output, REPORT)
     try:
-        require(MODE in {"fast", "full", "release", "frontend", "compat"}, "Invalid mode")
+        require(MODE in {"fast", "full", "release", "frontend", "compat", "wakeprobe"}, "Invalid mode")
         require(MODE == "release" or not VERSION, "-Version only applies to release")
         git_state()
         if MODE == "frontend":
@@ -799,6 +825,13 @@ def main():
             git_state("_end")
             REPORT["status"] = "PASS"
             return 0
+        if WAKE_PROBE:
+            # The generator validates the exact SAPI voice, PCM format, length and SHA-256.
+            generated = run("generate_wake_probe", ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                                    "-File", ROOT / "scripts/generate_wake_probe.ps1"])
+            REPORT["wake_probe_fixtures"] = [artifact(path) for path in PROBE_FILES]
+            for item in REPORT["wake_probe_fixtures"]:
+                require(item["sha256"].upper() in generated, f"Unexpected fixture hash: {item['path']}")
         toolchain()
         if MODE != "fast":
             with step("verify_board_defaults"):

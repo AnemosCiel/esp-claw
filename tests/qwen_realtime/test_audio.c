@@ -6,6 +6,8 @@
 #include "qr_audio_dsp.h"
 #include "qr_pcm_layout.h"
 #include "qr_wake_words.h"
+#include "qr_wake_stats.h"
+#include "qr_wake_probe.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static unsigned checks;
@@ -16,6 +18,70 @@ static unsigned checks;
         exit(EXIT_FAILURE); \
     } \
 } while (0)
+
+static void check_wake_probe(void)
+{
+    qr_wake_stats_t stats = {0};
+    CHECK(!qr_wake_probe_pass(NULL, false));
+    CHECK(!qr_wake_probe_pass(&stats, false));
+    stats.matches = 1;
+    CHECK(!qr_wake_probe_pass(&stats, true));
+    for (unsigned expected = 0; expected <= 1; ++expected) {
+        stats = (qr_wake_stats_t){.frames = 10, .matches = expected};
+        CHECK(qr_wake_probe_pass(&stats, expected));
+        CHECK(!qr_wake_probe_pass(&stats, !expected));
+        const qr_mn_result_t faults[] = {QR_MN_OTHER, QR_MN_EMPTY, QR_MN_TIMEOUT, QR_MN_MATCH};
+        for (size_t i = 0; i < COUNT(faults); ++i) {
+            qr_wake_stats_t bad = stats;
+            qr_wake_stats_result(&bad, faults[i]);
+            CHECK(!qr_wake_probe_pass(&bad, expected));
+        }
+    }
+}
+
+static void check_wake_stats(void)
+{
+    qr_wake_stats_t s = {0};
+    CHECK(!qr_wake_stats_due(&s, true, 0, UINT32_MAX));
+    CHECK(!qr_wake_stats_due(&s, true, 4999999, 0));
+    const int16_t pcm[] = {INT16_MIN, -1, 0, INT16_MAX};
+    qr_wake_stats_feed(&s, pcm, COUNT(pcm));
+    qr_wake_stats_feed(&s, (int16_t[]){0}, 1);
+    qr_wake_stats_result(&s, QR_MN_LISTENING);
+    qr_wake_stats_result(&s, QR_MN_TIMEOUT);
+    qr_wake_stats_result(&s, QR_MN_OTHER);
+    qr_wake_stats_result(&s, QR_MN_EMPTY);
+    qr_wake_stats_result(&s, QR_MN_MATCH);
+    CHECK(s.frames == 2 && s.peak == 32768 && s.clipped == 2);
+    CHECK(qr_wake_stats_mean(&s) == 65536 / 5);
+    CHECK(s.timeouts == 1 && s.other == 1 && s.empty == 1 && s.matches == 1);
+    CHECK(qr_wake_stats_due(&s, true, 5000000, 1));
+    CHECK((uint32_t)(1 - s.reset_base) == 2);
+    qr_wake_stats_begin(&s, 5000000, 1);
+    CHECK(!s.frames && !s.matches && !s.clipped && !qr_wake_stats_mean(&s));
+    CHECK(!qr_wake_stats_due(&s, true, 5000001, 1));
+    CHECK(qr_wake_stats_due(&s, true, 10000000, 1)); // Even if no PCM arrived.
+    qr_wake_stats_feed(&s, pcm, COUNT(pcm));
+    CHECK(!qr_wake_stats_due(&s, false, 10000001, 2));
+    CHECK(!qr_wake_stats_due(&s, true, 30000000, 3));
+    CHECK(s.reset_base == 3 && !s.frames && !s.peak);
+    int16_t loud[1024];
+    for (size_t i = 0; i < COUNT(loud); ++i) loud[i] = INT16_MIN;
+    for (int i = 0; i < 150; ++i) qr_wake_stats_feed(&s, loud, COUNT(loud));
+    CHECK(s.frames == 150 && qr_wake_stats_mean(&s) == 32768);
+    CHECK(s.max_frame_mean == 32768);
+
+    qr_wake_stats_begin(&s, 0, 0);
+    CHECK(!s.max_frame_mean);
+    int16_t frame[512] = {INT16_MIN};
+    qr_wake_stats_feed(&s, frame, COUNT(frame));
+    CHECK(s.peak == 32768 && s.max_frame_mean == 64);
+    for (size_t i = 0; i < COUNT(frame); ++i) frame[i] = i % 2 ? -500 : 500;
+    qr_wake_stats_feed(&s, frame, COUNT(frame));
+    memset(frame, 0, sizeof(frame));
+    qr_wake_stats_feed(&s, frame, COUNT(frame));
+    CHECK(s.peak == 32768 && s.max_frame_mean == 500 && qr_wake_stats_mean(&s) == 188);
+}
 
 static void check_voice_filter(void)
 {
@@ -1189,6 +1255,8 @@ int main(void)
     check_voice_filter();
     check_voice_profiles();
     check_wake_words();
+    check_wake_probe();
+    check_wake_stats();
     check_wake_queue();
     check_cue_guard();
     check_wake_preroll();

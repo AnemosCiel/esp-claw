@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_wake.h"
 #include "qr_wake_words.h"
+#ifdef QR_WAKE_PROBE
+#include "qr_wake_probe.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -84,23 +87,30 @@ esp_err_t qr_wake_open(qr_wake_handle_t *out, size_t *chunk)
         qr_wake_close(w);
         return err;
     }
+#ifdef QR_WAKE_PROBE
+    qr_wake_probe_run(w, *chunk);
+    w->iface->clean(w->data);
+#endif
     *out = w;
     return ESP_OK;
 }
 
-bool qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, bool interrupt)
+qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, bool interrupt)
 {
     if (reset) {
         w->iface->clean(w->data);
     }
     esp_mn_state_t state = w->iface->detect(w->data, mono);
     if (state == ESP_MN_STATE_DETECTING) {
-        return false;
+        return QR_MN_LISTENING;
     }
     esp_mn_results_t *result = state == ESP_MN_STATE_DETECTED ? w->iface->get_results(w->data) : NULL;
-    bool hit = result && qr_wake_matches(result->num, result->command_id, interrupt);
+    qr_mn_result_t outcome = state == ESP_MN_STATE_TIMEOUT ? QR_MN_TIMEOUT : QR_MN_EMPTY;
+    if (result && result->num > 0) {
+        outcome = qr_wake_matches(result->num, result->command_id, interrupt) ? QR_MN_MATCH : QR_MN_OTHER;
+    }
     w->iface->clean(w->data);
-    return hit;
+    return outcome;
 }
 
 void qr_wake_close(qr_wake_handle_t w)
