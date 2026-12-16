@@ -67,7 +67,7 @@ esp_err_t qr_config_load(qr_config_t *out)
 
 esp_err_t qr_config_save(const qr_config_t *cfg)
 {
-    if (!qr_config_valid(cfg)) {
+    if (!qr_config_valid(cfg) || (cfg->enabled && qr_config_needs_workspace(cfg))) {
         return ESP_ERR_INVALID_ARG;
     }
     nvs_handle_t handle;

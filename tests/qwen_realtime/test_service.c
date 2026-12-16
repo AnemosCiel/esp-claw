@@ -123,7 +123,8 @@ esp_err_t qr_net_start(const qr_config_t *cfg, qr_audio_handle_t handle)
 static void expect_status(const char *expected, const char *detail)
 {
     char state[20], reason[112];
-    qr_status_get(state, sizeof(state), reason, sizeof(reason));
+    const char *model = qr_status_get(state, sizeof(state), reason, sizeof(reason));
+    CHECK(model && !strcmp(model, borrowed ? borrowed->model : ""));
     CHECK(!held && !strcmp(state, expected));
     CHECK(*detail ? strstr(reason, detail) != NULL : !*reason);
     CHECK(!*persisted.api_key || !strstr(reason, persisted.api_key));
@@ -239,10 +240,7 @@ int main(void)
     expect_status("disabled", "");
 
     persisted.enabled = true;
-    qr_config_t quick_start = persisted;
-    strcpy(persisted.model, "qwen3.8-omni-flash-realtime");
-    strcpy(persisted.vad_mode, "semantic_vad");
-    strcpy(persisted.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime");
+    CHECK(!strcmp(persisted.model, "qwen3.8-omni-flash-realtime"));
     CHECK(qr_config_valid(&persisted));
     CHECK(qwen_realtime_start() == ESP_OK);
     expect_status("error", "workspace");
@@ -253,6 +251,7 @@ int main(void)
 
     load_result = ESP_OK;
     strcpy(persisted.ws_url, "wss://example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime");
+    qr_config_t quick_start = persisted;
     audio_result = ESP_ERR_NO_MEM;
     CHECK(qwen_realtime_start() == ESP_ERR_NO_MEM);
     expect_status("error", "ES8311");
@@ -282,11 +281,12 @@ int main(void)
     expect_status("error", "WebSocket");
     CHECK(starts == 4 && connections == 2 && stops == 2 && !audio.open);
 
-    // The first-run path changes only the key and enable flag.
+    // A fresh installation must use its own workspace, even on first start.
     persisted = quick_start;
     net_result = ESP_OK;
     CHECK(qwen_realtime_start() == ESP_OK);
-    CHECK(borrowed && !strcmp(borrowed->ws_url, QR_DEFAULT_WS_URL));
+    CHECK(borrowed && !strcmp(borrowed->ws_url, quick_start.ws_url));
+    CHECK(!strcmp(borrowed->model, "qwen3.8-omni-flash-realtime"));
     CHECK(!strcmp(borrowed->voice, quick_start.voice) && !strcmp(borrowed->vad_mode, "server_vad"));
     CHECK(starts == 5 && connections == 3 && stops == 2 && audio.open && !health_queries);
     expect_status("ready", "Listening");
@@ -310,6 +310,10 @@ int main(void)
 
     // A saved edit cannot replace the live session's borrowed memory before reboot.
     persisted.enabled = false;
+    strcpy(persisted.model, "qwen3.5-omni-flash-realtime");
+    strcpy(persisted.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-flash-realtime");
+    CHECK(qr_config_valid(&persisted));
+    CHECK(!strcmp(qr_status_get(NULL, 0, NULL, 0), "qwen3.8-omni-flash-realtime"));
     CHECK(qwen_realtime_start() == ESP_ERR_INVALID_STATE);
     CHECK(loads == 9 && starts == 5 && connections == 3 && stops == 2);
     CHECK(borrowed && borrowed != &persisted && borrowed->enabled);

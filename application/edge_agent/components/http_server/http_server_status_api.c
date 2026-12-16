@@ -67,9 +67,13 @@ static esp_err_t status_handler(httpd_req_t *req)
 #endif
     cJSON_AddBoolToObject(root, "qwen_https", http_server_qwen_tls_ready());
     char state[24], reason[128];
-    qr_status_get(state, sizeof(state), reason, sizeof(reason));
+    const char *model = qr_status_get(state, sizeof(state), reason, sizeof(reason));
     http_server_json_add_string(root, "qwen_state", state);
     http_server_json_add_string(root, "qwen_reason", reason);
+    if (httpd_get_global_transport_ctx(req->handle) && !cJSON_AddStringToObject(root, "qwen_model", model)) {
+        cJSON_Delete(root);
+        return httpd_resp_send_500(req);
+    }
 #endif
     return http_server_send_json_response(req, root);
 }

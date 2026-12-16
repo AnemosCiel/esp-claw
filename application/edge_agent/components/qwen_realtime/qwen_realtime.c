@@ -124,9 +124,10 @@ void qr_diag_audio(uint32_t dropped_frames, uint32_t stalls, uint32_t stall_ms,
     portEXIT_CRITICAL(&s_service.lock);
 }
 
-void qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len)
+const char *qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len)
 {
     portENTER_CRITICAL(&s_service.lock);
+    const char *model = s_service.config ? s_service.config->model : "";
     bool sleeping = strcmp(s_service.state, "sleeping") == 0;
     qr_audio_handle_t audio = (sleeping || strcmp(s_service.state, "ready") == 0) ? s_service.audio : NULL;
     if (state && state_len) {
@@ -149,6 +150,7 @@ void qr_status_get(char *state, size_t state_len, char *reason, size_t reason_le
                     reason_len);
         }
     }
+    return model;
 }
 
 void qr_status_set(const char *state, const char *reason)

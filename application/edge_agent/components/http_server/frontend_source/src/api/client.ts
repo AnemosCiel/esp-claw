@@ -168,6 +168,8 @@ export type StatusInfo = {
   memory?: { internal: HeapInfo; psram: HeapInfo };
   readonly_reason?: string;
   qwen_state?: 'disabled' | 'unconfigured' | 'connecting' | 'ready' | 'error' | 'standby' | 'sleeping';
+  /** Model selected at service start. Empty if inactive, absent on HTTP and older firmware. */
+  qwen_model?: string;
   qwen_reason?: string;
   qwen_https?: boolean;
   boot_id: string;

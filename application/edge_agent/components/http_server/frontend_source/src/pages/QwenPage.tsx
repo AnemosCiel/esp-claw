@@ -36,10 +36,14 @@ const stateLabels = {
 const audioModel = 'qwen-audio-3.1-realtime-flash';
 const audioVoice = 'xuxiaoqiao_v3.1';
 const omniDefaults = {
-  model: 'qwen3.5-omni-flash-realtime', voice: 'Serena', vad_mode: 'server_vad',
+  model: 'qwen3.8-omni-flash-realtime', voice: 'Serena', vad_mode: 'server_vad',
 } as const;
 const validId = (value: string, limit: number) =>
   value.length <= limit && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value);
+const runtimeModel = () => {
+  const model = appStatus()?.qwen_model;
+  return typeof model === 'string' && (!model || validId(model, 95)) ? model : undefined;
+};
 
 // Mirror the firmware's public DNS and signed HTTPS path rules. The browser
 // must never fetch, preview or resolve the user's enrollment URL.
@@ -68,6 +72,14 @@ export const QwenPage: Component<QwenProps> = (props) => {
         <Banner kind={state() === 'ready' ? 'success' : state() === 'error' ? 'error' : 'info'}>
           <span class="font-semibold mr-3">{t('qwenRuntime')}</span>
           {t(stateLabels[state()] ?? 'qwenStandby')}
+          <Show when={secure && appStatus()?.qwen_state && appStatus()?.qwen_https === true}>
+            <div class="mt-1 flex min-w-0 flex-wrap items-baseline gap-x-3">
+              <span class="font-semibold">{t('qwenCurrentModel')}</span>
+              <code class="min-w-0 break-all">
+                {runtimeModel() === undefined ? t('qwenUnknownModel') : runtimeModel() || t('qwenNoModel')}
+              </code>
+            </div>
+          </Show>
           <Show when={state() !== 'sleeping' && appStatus()?.qwen_reason}>
             <div class="mt-1 text-xs break-words">
               {appStatus()?.qwen_reason?.startsWith('Voiceprint verification unavailable')
@@ -132,13 +144,20 @@ const QwenForm: Component<QwenProps> = (props) => {
   let normal: Pick<QwenSettings, 'model' | 'voice' | 'vad_mode'> = omniDefaults;
   let personalVoice = audioVoice;
   const legacy = () => typeof saved()?.has_voiceprint !== 'boolean';
+  // Keep an existing model parameter in sync without rewriting an edited host or path.
+  const withModel = (model: string) => ({
+    model,
+    ws_url: validId(model, 95)
+      ? form.ws_url.replace(/\?model=[a-zA-Z0-9][a-zA-Z0-9._-]{0,94}$/, '?model=' + model)
+      : form.ws_url,
+  });
   const switchMode = (value: boolean) => batch(() => {
     if (value) {
       normal = { model: form.model, voice: form.voice, vad_mode: form.vad_mode };
-      setForm({ model: audioModel, voice: personalVoice, vad_mode: 'smart_turn_v2' });
+      setForm({ ...withModel(audioModel), voice: personalVoice, vad_mode: 'smart_turn_v2' });
     } else {
       personalVoice = form.voice;
-      setForm(normal);
+      setForm({ ...normal, ...withModel(normal.model) });
     }
     setPersonal(value);
     setClearReference(false);
@@ -165,14 +184,17 @@ const QwenForm: Component<QwenProps> = (props) => {
 
   const workspace = () =>
     form.ws_url.match(
-      /^wss:\/\/([a-zA-Z0-9-]+)\.(cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com\//,
+      /^wss:\/\/([a-zA-Z0-9-]+)\.(cn-beijing|ap-southeast-1)\.maas\.aliyuncs\.com\/api-ws\/v1\/realtime(?:\?model=[a-zA-Z0-9][a-zA-Z0-9._-]{0,94})?$/,
     );
   const setWorkspace = (value: string) => {
     const id = value.trim();
+    const region = workspace()?.[2] ??
+      (form.ws_url.startsWith('wss://dashscope-intl.aliyuncs.com/') ? 'ap-southeast-1' : 'cn-beijing');
     const host = id
-      ? id + '.' + (workspace()?.[2] ?? 'cn-beijing') + '.maas.aliyuncs.com'
-      : 'dashscope.aliyuncs.com';
-    setForm('ws_url', 'wss://' + host + '/api-ws/v1/realtime?model=' + form.model);
+      ? id + '.' + region + '.maas.aliyuncs.com'
+      : region === 'cn-beijing' ? 'dashscope.aliyuncs.com' : 'dashscope-intl.aliyuncs.com';
+    const query = validId(form.model, 95) ? '?model=' + form.model : '';
+    setForm('ws_url', 'wss://' + host + '/api-ws/v1/realtime' + query);
   };
   const needsKey = () =>
     !!saved()?.api_key &&
@@ -180,7 +202,8 @@ const QwenForm: Component<QwenProps> = (props) => {
     !form.api_key &&
     form.ws_url.split('?')[0] !== saved()?.ws_url.split('?')[0];
 
-  const missingWorkspace = () => form.model.startsWith('qwen3.8-') && !workspace();
+  const missingWorkspace = () => form.model.startsWith('qwen3.8-') &&
+    !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(workspace()?.[1] ?? '');
   const changingHost = () => form.ws_url.split('?')[0] !== saved()?.ws_url.split('?')[0];
   const deletingReference = () => !!saved()?.has_voiceprint && !personal();
   const referenceError = () => {
@@ -196,13 +219,6 @@ const QwenForm: Component<QwenProps> = (props) => {
     : [omniDefaults.voice, 'Tina', 'Mia'];
   const validMode = () => !referenceError() && validModel() && validVoice() &&
     (form.vad_mode === 'smart_turn_v2') === personal();
-  const useBeijing = () => {
-    setForm({
-      ...omniDefaults,
-      ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=' + omniDefaults.model,
-      api_key: '',
-    });
-  };
 
   const apply = (settings: QwenResponse) =>
     batch(() => {
@@ -241,12 +257,14 @@ const QwenForm: Component<QwenProps> = (props) => {
   const canStart = () =>
     validMode() && !clearKey() && !needsKey() && !missingWorkspace() &&
     !!(form.api_key || saved()?.api_key) && (!showWifi() || wifiValid());
+  const canSave = () =>
+    dirty() && !wifiEdited() && validMode() && !needsKey() && !(form.enabled && missingWorkspace());
 
   const save = async (mode: 'start' | 'wifi' | 'advanced') => {
     if (busy() || !saved()) return;
     if (mode === 'start' && !canStart()) return;
     if (mode === 'wifi' && (!wifiValid() || dirty())) return;
-    if (mode === 'advanced' && (!dirty() || needsKey() || wifiEdited() || !validMode())) return;
+    if (mode === 'advanced' && !canSave()) return;
     setBusy(true);
     setError('');
     let wifiSaved = false;
@@ -255,6 +273,7 @@ const QwenForm: Component<QwenProps> = (props) => {
       if (generation !== configGeneration() || !status.qwen_state || status.qwen_https !== true)
         return;
       if (mode === 'start' && !canStart()) return;
+      if (mode === 'advanced' && !canSave()) return;
       if (mode !== 'advanced' && showWifi()) {
         const reply = await saveQwenWifi(ssid(), password());
         if (reply.ok !== true) throw new Error(t('qwenWifiError'));
@@ -278,7 +297,7 @@ const QwenForm: Component<QwenProps> = (props) => {
         deletingReference() && clearReference(),
       );
       if (generation !== configGeneration()) return;
-      if (!!result.has_voiceprint !== personal() || (personal() && result.model !== audioModel))
+      if (!!result.has_voiceprint !== personal() || result.model !== form.model)
         throw new Error(t('qwenSaveError'));
       if (mode === 'start' && (result.enabled !== true || !result.api_key || result.recovery_required))
         throw new Error(t('qwenSaveError'));
@@ -341,12 +360,40 @@ const QwenForm: Component<QwenProps> = (props) => {
                   onInput={(event) => setPassword(event.currentTarget.value)}
                 />
               </Show>
-              <Show when={missingWorkspace()}>
-                <Banner class="sm:col-span-2">
-                  {t('qwenWorkspaceRequired')}
-                  <Button class="mt-2 block" onClick={useBeijing}>{t('qwenUseBeijing')}</Button>
-                </Banner>
+              <div class="sm:col-span-2 min-w-0 space-y-1 text-sm">
+                <Show when={saved()?.model !== runtimeModel()}>
+                  <p class="flex flex-wrap items-baseline">
+                    <span class="font-semibold mr-2">
+                      {saved()?.enabled && saved()?.api_key && runtimeModel() !== undefined
+                        ? t('qwenPendingModel') : t('qwenConfiguredModel')}
+                    </span>
+                    <code class="break-all">{saved()?.model}</code>
+                  </p>
+                </Show>
+                <Show when={form.model !== saved()?.model}>
+                  <p class="flex flex-wrap items-baseline">
+                    <span class="font-semibold mr-2">{t('qwenDraftModel')}</span>
+                    <code class="break-all">{form.model || '—'}</code>
+                  </p>
+                </Show>
+                <p><span class="font-semibold mr-2">{t('qwenVoice')}</span><code class="break-all">{form.voice}</code></p>
+              </div>
+              <Show when={!personal() && form.model.startsWith('qwen3.5-')}>
+                <Button class="sm:col-span-2" onClick={() => setForm(withModel(omniDefaults.model))}>
+                  {t('qwenUseDefault')}
+                </Button>
               </Show>
+              <TextInput
+                full
+                label={t('qwenWorkspace')}
+                hint={t('qwenWorkspaceHint')}
+                error={missingWorkspace() && t('qwenWorkspaceRequired')}
+                value={workspace()?.[1] ?? ''}
+                maxLength={63}
+                spellcheck={false}
+                autocapitalize="none"
+                onInput={(event) => setWorkspace(event.currentTarget.value)}
+              />
               <TextInput
                 full
                 type="password"
@@ -360,9 +407,6 @@ const QwenForm: Component<QwenProps> = (props) => {
                 value={form.api_key}
                 onInput={(event) => setForm('api_key', event.currentTarget.value.trim())}
               />
-              <p class="sm:col-span-2 text-sm break-all">
-                {form.model} · {form.ws_url.split('/')[2]} · {form.voice}
-              </p>
               <Show when={!legacy()} fallback={<Banner class="sm:col-span-2" message={t('qwenLegacy')} />}>
                 <p class="sm:col-span-2 text-sm">
                   {form.voice === omniDefaults.voice || form.voice === audioVoice
@@ -395,15 +439,6 @@ const QwenForm: Component<QwenProps> = (props) => {
               />
               <TextInput
                 full
-                label={t('qwenWorkspace')}
-                hint={t('qwenWorkspaceHint')}
-                value={workspace()?.[1] ?? ''}
-                maxLength={63}
-                spellcheck={false}
-                onInput={(event) => setWorkspace(event.currentTarget.value)}
-              />
-              <TextInput
-                full
                 label={t('qwenUrl')}
                 hint={t('qwenUrlHint')}
                 value={form.ws_url}
@@ -423,7 +458,8 @@ const QwenForm: Component<QwenProps> = (props) => {
                 />
               </Show>
               <Show when={form.enabled && !form.api_key && (clearKey() || !saved()?.api_key)}>
-                <Banner class="sm:col-span-2" message={t('qwenKeyRequired')} />
+                <Banner class="sm:col-span-2" message={missingWorkspace()
+                  ? t('qwenDisableFirst') : t('qwenKeyRequired')} />
               </Show>
               <Switch
                 class="sm:col-span-2"
@@ -465,7 +501,7 @@ const QwenForm: Component<QwenProps> = (props) => {
                 error={!validModel() && t('qwenInvalidModel')}
                 maxLength={95}
                 value={form.model}
-                onInput={(event) => setForm('model', event.currentTarget.value.trim())}
+                onInput={(event) => setForm(withModel(event.currentTarget.value.trim()))}
               />
               <TextInput
                 label={t('qwenVoice')}
@@ -512,6 +548,7 @@ const QwenForm: Component<QwenProps> = (props) => {
             </Show>
             <SavePanel
               dirty={dirty() && !wifiEdited()}
+              saveDisabled={!canSave()}
               saving={busy()}
               onSave={() => void save('advanced')}
               onDiscard={() => apply(saved()!)}

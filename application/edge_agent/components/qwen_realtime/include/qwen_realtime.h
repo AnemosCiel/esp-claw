@@ -12,8 +12,10 @@ extern "C" {
  * immutable until restart. A missing key leaves both audio and WSS idle. */
 esp_err_t qwen_realtime_start(void);
 
-/** Copy a consistent diagnostic snapshot. Strings never contain credentials. */
-void qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len);
+/** Copy a consistent diagnostic snapshot. Return the running model ID, or ""
+ * before successful startup. The borrowed string is immutable until reset
+ * and must only be exposed on the HTTPS configuration channel. */
+const char *qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len);
 
 /** Service workers may publish fixed diagnostic strings only, never raw
  * endpoint URLs, server payloads, credentials or microphone transcripts. */

@@ -292,8 +292,14 @@ static void request(int method, const char *body, const char *type, int expected
     ++checks;
 }
 
-#define FIELDS "\"enabled\":true,\"voice\":\"Tina\",\"model\":\"qwen3.5-omni-flash-realtime\",\"vad_mode\":\"server_vad\","
-#define ENDPOINT "\"ws_url\":\"wss://dashscope.aliyuncs.com/api-ws/v1/realtime\","
+#define OMNI35 "qwen3.5-omni-flash-realtime"
+#define PUBLIC_WS "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+#define WORKSPACE "wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
+#define FIELDS "\"enabled\":true,\"voice\":\"Tina\",\"model\":\"" OMNI35 "\",\"vad_mode\":\"server_vad\","
+#define ENDPOINT "\"ws_url\":\"" PUBLIC_WS "\","
+#define OMNI38_FORM(ON, HOST, KEY, CLEAR) "{\"enabled\":" ON ",\"model\":\"qwen3.8-omni-flash-realtime\"," \
+    "\"voice\":\"Serena\",\"vad_mode\":\"server_vad\",\"ws_url\":\"" HOST "\",\"api_key\":\"" KEY "\"," \
+    "\"clear_api_key\":" CLEAR "}"
 #define FORM(KEY, CLEAR) "{" FIELDS ENDPOINT "\"api_key\":\"" KEY "\",\"clear_api_key\":" CLEAR "}"
 #define POST(body, wanted) request(HTTP_POST, body, "application/json", wanted)
 #define GET(wanted) request(HTTP_GET, "", NULL, wanted)
@@ -390,11 +396,12 @@ static void test_voiceprint(void)
     fault = V1_BLOB;
     GET(200);
     assert(strstr(req.reply, "\"voice\":\"Serena\"") && !strcmp(stored.voice, "Tina"));
+    assert(strstr(req.reply, "\"model\":\"" OMNI35 "\"") && !strcmp(stored.model, OMNI35));
     strcpy(stored.voice + 64, "semantic_vad");
     GET(200);
     assert(strstr(req.reply, "\"voice\":\"Tina\""));
     strcpy(stored.voice + 64, "server_vad");
-    strcpy(stored.ws_url, "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=" QR_DEFAULT_MODEL);
+    strcpy(stored.ws_url, "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=" OMNI35);
     GET(200);
     assert(strstr(req.reply, "\"voice\":\"Tina\""));
     strcpy(stored.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=custom");
@@ -497,11 +504,14 @@ bool http_server_qwen_tls_ready(void)
     return server_fault != FAIL_TLS;
 }
 
-void qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len)
+static const char *running_model = "";
+
+const char *qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len)
 {
     assert(!http_server_ctx()->storage_readonly);
     snprintf(state, state_len, "standby");
     snprintf(reason, reason_len, "offline");
+    return running_model;
 }
 
 size_t heap_caps_get_total_size(uint32_t caps)
@@ -539,13 +549,52 @@ static void test_status(httpd_handle_t server, bool recovery)
     }
     ++checks;
     if (server == &tls_server && !recovery) {
+        assert(strstr(status.reply, "\"qwen_model\":\"\""));
         assert(strstr(status.reply, "\"internal\":{\"total\":400000,\"free\":200000,\"min_free\":100000,\"largest\":50000}"));
         assert(strstr(status.reply, "\"psram\":{\"total\":16777216,\"free\":8388608,\"min_free\":4194304,\"largest\":2097152}"));
     } else {
-        assert(!strstr(status.reply, "\"memory\""));
+        assert(!strstr(status.reply, "\"memory\"") && !strstr(status.reply, "\"qwen_model\""));
     }
     ++checks;
     ctx->storage_readonly = false;
+}
+
+static void test_workspace_and_runtime_model(void)
+{
+    /* Existing 3.5 credentials stay bound to their original host. */
+    unsigned before = commits;
+    running_model = OMNI35;
+    POST(OMNI38_FORM("true", PUBLIC_WS, "", "false"), 400);
+    POST(OMNI38_FORM("true", WORKSPACE, "", "false"), 400);
+    assert(commits == before && !strcmp(stored.model, OMNI35));
+    POST(OMNI38_FORM("true", WORKSPACE, "dummy-for-test", "false"), 200);
+    assert(commits == before + 1 && !strcmp(stored.ws_url, WORKSPACE "?model=" QR_DEFAULT_MODEL));
+    GET(200);
+    assert(strstr(req.reply, "\"model\":\"qwen3.8-omni-flash-realtime\""));
+
+    /* The live service keeps its old model until reboot. */
+    httpd_req_t status = {.method = HTTP_GET, .handle = &tls_server};
+    assert(status_route.handler(&status) == ESP_OK && status.status == 200);
+    assert(strstr(status.reply, "\"qwen_model\":\"" OMNI35 "\""));
+    assert(!strstr(status.reply, "ws-test") && !strstr(status.reply, "dummy-for-test"));
+    running_model = QR_VOICEPRINT_MODEL;
+    assert(status_route.handler(&status) == ESP_OK && strstr(status.reply, "\"qwen_model\":\"" QR_VOICEPRINT_MODEL "\""));
+    assert(!strstr(status.reply, "voiceprint_url") && !strstr(status.reply, "ws_url"));
+    status.handle = &plain_server;
+    assert(status_route.handler(&status) == ESP_OK && !strstr(status.reply, "qwen_model"));
+    running_model = "";
+    ++checks;
+
+    /* Older builds could persist an enabled 3.8 record on the generic host.
+     * Reading and disabling it remain possible, but it cannot be re-enabled. */
+    strcpy(stored.ws_url, QR_DEFAULT_WS_URL);
+    GET(200);
+    assert(strstr(req.reply, "\"recovery_required\":false") && strstr(req.reply, "sk-****"));
+    assert(qr_config_save(&stored) == ESP_ERR_INVALID_ARG);
+    POST(OMNI38_FORM("false", PUBLIC_WS, "", "false"), 200);
+    assert(!stored.enabled && !strcmp(stored.api_key, "dummy-for-test"));
+    POST(OMNI38_FORM("false", PUBLIC_WS, "", "true"), 200);
+    assert(!stored.api_key[0] && !stored.enabled && commits == before + 3);
 }
 
 static esp_err_t restart(void)
@@ -625,16 +674,19 @@ int main(void)
     ++checks;
     GET(200);
     assert(strstr(req.reply, "\"enabled\":false") && !strstr(req.reply, "****"));
+    assert(strstr(req.reply, "\"model\":\"qwen3.8-omni-flash-realtime\""));
     assert(strstr(req.reply, QR_DEFAULT_WS_URL) && strstr(req.reply, "\"voice\":\"Serena\"") &&
            strstr(req.reply, "\"vad_mode\":\"server_vad\""));
     test_diagnostics();
     test_wifi();
+    POST(OMNI38_FORM("true", PUBLIC_WS, "dummy-for-test", "false"), 400);
+    assert(!has_record && !commits);
     POST(FORM("dummy-for-test", "false"), 200);
     assert(strstr(req.reply, "sk-****"));
-    assert(stored.enabled && !strcmp(stored.ws_url, QR_DEFAULT_WS_URL) && !qr_config_needs_workspace(&stored));
+    assert(stored.enabled && !strcmp(stored.ws_url, PUBLIC_WS "?model=" OMNI35) && !qr_config_needs_workspace(&stored));
     assert(commits == 1 && !strcmp(stored.api_key, "dummy-for-test"));
     GET(200);
-    assert(strstr(req.reply, "sk-****") && strstr(req.reply, "?model=" QR_DEFAULT_MODEL));
+    assert(strstr(req.reply, "sk-****") && strstr(req.reply, "?model=" OMNI35));
     POST(FORM("", "false"), 200);
     assert(commits == 2 && !strcmp(stored.api_key, "dummy-for-test"));
 
@@ -707,6 +759,7 @@ int main(void)
         assert(commits == 6 + i && !strcmp(stored.api_key, "dummy-for-test"));
     }
     test_voiceprint();
+    test_workspace_and_runtime_model();
     printf("Qwen HTTP/NVS: %u/%u checks PASS, %u commits\n", checks, checks, commits);
     return 0;
 }

@@ -680,7 +680,9 @@ def package(names):
         'python -m esptool --chip esp32s31 --port COMx --no-stub write-flash "@flash_args"\n'
         "Connect to the device hotspot (default esp-claw-XXXXXX) and open https://192.168.4.1/#qwen\n"
         "Compare the browser certificate SHA-256 fingerprint with the serial console (115200 baud).\n"
-        "Only if they match, enter your Wi-Fi settings and Beijing Bailian API key.\n"
+        "Only if they match, enter Wi-Fi settings, your Beijing workspace ID and its matching Bailian API key.\n"
+        "首次配置默认 qwen3.8-omni-flash-realtime。核对证书后填写北京业务空间 ID 和匹配的百炼 API Key。\n"
+        "已有配置保留原模型。切换业务空间地址须重新输入密钥，重启后在 HTTPS 页核对当前模型。\n"
         "保存并启用语音后设备自动重启。待机时在本地识别“达妮娅”，不上传麦克风音频。\n"
         "喊“达妮娅”，听到提示音后再说话。对话连接就绪后会持续上传麦克风音频，可连续聊天。\n"
         "试说“把灯改成蓝色”。说“就聊到这吧”“关机”或停止交谈 30 秒会断开并回到本地待机。\n"
@@ -690,8 +692,9 @@ def package(names):
         "V2 显式选择不变。重新保存会写入 V2，旧固件无法直接读取，请在升级前备份。\n"
         "可选 Qwen Audio 本人声纹模式需要填写官方服务可访问的 HTTPS 本人录音链接。\n"
         "云端会读取该录音，唤醒后周围声音仍会上传供云端筛选。声纹模式失败时不会自动降级为普通对话。\n"
-        "The default Qwen 3.5 Omni Flash Realtime needs no workspace ID. Advanced Qwen 3.8 setup\n"
-        "requires a workspace-specific WSS endpoint and a matching API key.\n",
+        "New setups default to Qwen 3.8 Omni Flash Realtime and require a workspace-specific WSS endpoint.\n"
+        "Existing settings keep their model. Re-enter the key when changing hosts, then restart and check\n"
+        "the current model on the HTTPS page.\n",
         encoding="utf-8")
     shutil.copyfile(ESP_SR / "LICENSE", folder / "LICENSE-ESP-SR.txt")
     names += ["RELEASE.json", "README.txt", "LICENSE-ESP-SR.txt"]

@@ -209,6 +209,10 @@ const char *qr_config_prepare(qr_config_t *next, const qr_config_t *saved, bool 
     if (next->voiceprint_url[0] && !next->voice[0]) strcpy(next->voice, QR_VOICEPRINT_VOICE);
     const char *err = validate_fields(next);
     if (err) return err;
+    /* Keep legacy records readable and allow disabling an incomplete setup. */
+    if (next->enabled && qr_config_needs_workspace(next)) {
+        return "Use the workspace-specific MaaS WSS endpoint for Qwen 3.8";
+    }
     size_t len = base_len + sizeof(QR_QUERY) - 1 + strlen(next->model);
     if (len >= sizeof(next->ws_url)) {
         return "Endpoint too long";

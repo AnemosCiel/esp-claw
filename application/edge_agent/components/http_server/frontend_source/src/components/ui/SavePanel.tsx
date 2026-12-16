@@ -5,6 +5,7 @@ import { t } from '../../i18n';
 type SavePanelProps = {
   dirty: boolean;
   saving: boolean;
+  saveDisabled?: boolean;
   onSave: () => void;
   onDiscard?: () => void;
   message?: JSX.Element;
@@ -36,7 +37,7 @@ export const SavePanel: Component<SavePanelProps> = (props) => {
           {props.note}
         </span>
       </Show>
-      <Button variant="primary" onClick={props.onSave} disabled={props.saving || !props.dirty}>
+      <Button variant="primary" onClick={props.onSave} disabled={props.saving || !props.dirty || props.saveDisabled}>
         {props.saving ? '…' : (props.saveLabel ?? (t('saveTabBtn') as string))}
       </Button>
     </div>

@@ -11,6 +11,8 @@ const realtime = process.argv.includes('--realtime');
 const dist = realtime ? '../dist-realtime' : '../dist';
 const html = gunzipSync(readFileSync(join(__dirname, dist, 'index.html.gz'))).toString();
 const endpoint = '/api/qwen-realtime';
+const omni38 = 'qwen3.8-omni-flash-realtime';
+const omni35 = 'qwen3.5-omni-flash-realtime';
 let checks = 0;
 function check(condition, message) {
   assert(condition, message);
@@ -168,6 +170,7 @@ async function testRecording(w, main, mode, link, text) {
 async function test(supported, secure = false, available = true, scenario = 'advanced', lang = 'zh-cn') {
   const text = (zh, en) => lang === 'en' ? en : zh;
   const provision = ['new', 'retry', 'wifi'].includes(scenario);
+  const sleeping = scenario === 'personal' || scenario === 'migration';
   const dom = new JSDOM(html, {
     url: secure
       ? 'https://esp-claw.local/?lang=' + lang + '#start'
@@ -210,6 +213,8 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       qwen_reason: 'Missing API key',
       qwen_https: available,
     });
+  if (supported && secure && available && scenario !== 'oldServer' && scenario !== 'storage')
+    status.qwen_model = '';
   if (realtime && scenario === 'storage') {
     status.readonly_reason = 'storage';
     if (!secure) delete status.qwen_state;
@@ -226,13 +231,13 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     has_voiceprint: false,
     recovery_required: true,
     ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime',
-    model: 'qwen3.8-omni-flash-realtime',
-    voice: ['personal', 'legacy', 'oldServer'].includes(scenario) ? 'Tina' : 'Serena',
+    model: omni38,
+    voice: sleeping || scenario === 'oldServer' ? 'Tina' : 'Serena',
     vad_mode: 'semantic_vad',
   };
-  if (scenario !== 'advanced' && scenario !== 'legacy') {
+  if (scenario !== 'advanced') {
     settings.recovery_required = false;
-    settings.model = 'qwen3.5-omni-flash-realtime';
+    if (sleeping || scenario === 'oldServer') settings.model = omni35;
     settings.ws_url = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=' + settings.model;
     settings.vad_mode = 'server_vad';
   }
@@ -249,9 +254,10 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     status.qwen_state = 'error';
     status.qwen_reason = 'Audio I/O or AEC initialization failed';
   }
-  if (scenario === 'personal') {
+  if (sleeping) {
     settings.api_key = 'sk-****';
     settings.enabled = true;
+    status.qwen_model = settings.model;
     status.qwen_state = 'sleeping';
     status.qwen_reason = 'Say 达妮娅 to start';
   }
@@ -335,13 +341,14 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       return;
     }
     await until(
-      () => d.querySelector('main')?.textContent.includes(scenario === 'personal'
+      () => d.querySelector('main')?.textContent.includes(sleeping
         ? text('等待唤醒 · 达妮娅', 'Waiting for wake word · 达妮娅')
         : scenario === 'oldServer' ? status.qwen_reason : text('未配置 API Key', 'API key not configured')),
       'Qwen status not visible',
     );
     if (!secure || !available) {
       const main = d.querySelector('main');
+      check(!main.textContent.includes('当前运行模型'), 'No runtime model on HTTP or unavailable HTTPS');
       check(
         !main.querySelector('input, select, form, textarea'),
         'No Qwen form outside available HTTPS',
@@ -392,6 +399,14 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     const button = (label) =>
       [...d.querySelectorAll('button')].find((el) => el.textContent.includes(label));
     const key = () => field('DashScope API Key');
+    const workspace = () => field(text('业务空间 ID', 'Workspace ID'));
+    const currentModel = () => [...main.querySelectorAll('span')]
+      .find((el) => el.textContent === text('当前运行模型', 'Current runtime model'))
+      ?.parentElement.querySelector('code')?.textContent;
+    check(currentModel() === (sleeping ? omni35 : scenario === 'oldServer'
+      ? text('设备未上报', 'Not reported by device') : text('暂无模型运行', 'No model running')),
+      'Runtime model comes only from status in ' + scenario);
+    check(!workspace().closest('details'), 'Workspace ID is available without advanced settings');
     const conversation = [...main.querySelectorAll('summary')]
       .find((s) => s.textContent === text('最近一次对话', 'Last conversation'))?.parentElement;
     if (scenario === 'diagnostics') {
@@ -532,6 +547,43 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         'Older firmware preserves normal settings and shows diagnostics');
       return;
     }
+    if (scenario === 'migration') {
+      const start = () => button(text('保存、启用语音并重启', 'Save, enable voice and restart'));
+      const save = () => button(text('保存本页', 'Save Tab'));
+      const change = () => button(text('选择 Qwen 3.8', 'Select Qwen 3.8'));
+      const model = () => field(text('模型', 'Model'));
+      check(model().value === omni35 && !start().disabled && save().disabled,
+        'Existing 3.5 model and key remain usable');
+      change().click();
+      check(!posts.length && !wifiPosts.length && !calls.includes('/api/restart') &&
+        model().value === omni38 && currentModel() === omni35 &&
+        main.textContent.includes(text('待保存模型', 'Unsaved model')),
+        'Selecting 3.8 edits only the draft');
+      check(start().disabled && save().disabled, 'Generic endpoint blocks both ways of enabling 3.8');
+      main.querySelector('details').open = true;
+      button(text('放弃修改', 'Discard')).click();
+      check(model().value === omni35 && !start().disabled, 'Invalid draft can be discarded');
+      change().click();
+      input(workspace(), 'ws-test');
+      check(start().disabled && save().disabled && !key().value, 'New endpoint requires key re-entry');
+      input(key(), 'new-test-only');
+      check(!start().disabled && !save().disabled, 'Workspace and key allow migration');
+      save().click();
+      await until(() => d.querySelector('[role=dialog]'), 'Missing migration restart dialog');
+      button(text('取消', 'Cancel')).click();
+      check(posts.length === 1 && posts[0].obj.model === omni38 && posts[0].obj.voice === 'Tina' &&
+        posts[0].obj.ws_url === 'wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=' + omni38,
+        'Explicit save preserves the voice and targets the Beijing workspace');
+      const pending = text('已保存模型（重启后生效）', 'Saved model (applies after restart)');
+      check(currentModel() === omni35 && !calls.includes('/api/restart') &&
+        main.textContent.includes(pending) && !main.textContent.includes(text('待保存模型', 'Unsaved model')),
+        'A saved model does not replace the runtime model before restart');
+      status.qwen_model = omni38;
+      d.dispatchEvent(new w.Event('visibilitychange'));
+      await until(() => currentModel() === omni38, 'Runtime model did not refresh');
+      check(!main.textContent.includes(pending), 'Matching status clears the pending model label');
+      return;
+    }
     if (scenario === 'personal') {
       main.querySelector('details').open = true;
       const toggle = (name) =>
@@ -599,14 +651,17 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       await save();
       check(posts.length === 1 && posts[0].obj.voiceprint_url === secret && !posts[0].obj.api_key &&
         posts[0].obj.voice === 'xuxiaoqiao_v3.1' && !posts[0].obj.clear_voiceprint, 'Enroll');
+      check(currentModel() === omni35, 'Voiceprint changes do not replace the active Omni model');
       check(!link().value && !d.documentElement.outerHTML.includes('demo%2Babc') &&
         !JSON.stringify(w.localStorage).includes('demo%2Babc'), 'No link replay or persistence in browser');
       input(voice(), 'a'.repeat(128));
       check(start().disabled, 'Limit voice ID to 127 ASCII characters');
       input(voice(), 'a'.repeat(127));
       status.qwen_state = 'error';
+      status.qwen_model = 'qwen-audio-3.1-realtime-flash';
       status.qwen_reason = 'Voiceprint verification unavailable. Check the enrollment recording and wake again';
       await save();
+      check(currentModel() === status.qwen_model, 'Show the active speaker model even on error');
       check(main.textContent.includes(text('声纹验证暂不可用', 'Voiceprint verification unavailable')) &&
         main.textContent.includes(text('百炼能否读取录音', 'Model Studio can read it')),
         'Localized voiceprint recovery steps');
@@ -622,9 +677,13 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       saveButton().click();
       check(start().disabled && posts.length === 2, 'Removal requires explicit confirmation');
       toggle(text('确认清除已保存的本人录音链接', 'Confirm removal')).click();
+      check(start().disabled && saveButton().disabled && model().value === omni38,
+        'Returning to default Omni requires its workspace');
+      input(workspace(), 'ws-other');
+      input(key(), 'new-test-only');
       await save();
       check(posts.length === 3 && posts[2].obj.clear_voiceprint && !posts[2].obj.voiceprint_url &&
-        posts[2].obj.voice === 'Serena' && posts[2].obj.model === 'qwen3.5-omni-flash-realtime' &&
+        posts[2].obj.voice === 'Serena' && posts[2].obj.model === omni38 &&
         posts[2].obj.vad_mode === 'server_vad', 'Clear saved link and restore regular mode');
       check(requests.every((r) => r.target.origin === w.location.origin), 'No browser fetch of recording');
       return;
@@ -634,8 +693,8 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       check(start().disabled && !main.querySelector('details').open, 'Key required, advanced collapsed');
       check(main.textContent.includes('麦克风') && main.textContent.includes('费用'), 'Consent notice');
       if (scenario === 'legacy') {
-        button('改用北京通用地址').click();
-        check(field('WSS 地址').value.endsWith('?model=qwen3.5-omni-flash-realtime'), 'Switch old default');
+        input(field('模型'), omni35);
+        check(field('WSS 地址').value.endsWith('?model=' + omni35), 'Manual 3.5 model remains supported');
       }
       if (provision) {
         const ssid = field('Wi-Fi 名称');
@@ -655,6 +714,11 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         }
       }
       input(key(), 'demo-val');
+      if (scenario !== 'legacy') {
+        check(start().disabled && !button('改用北京通用地址') && !button('选择 Qwen 3.8'),
+          'No fallback to 3.5 when the workspace is missing');
+        input(workspace(), 'ws-test');
+      }
       check(!start().disabled, 'Quick setup available');
       if (scenario === 'retry') {
         start().click();
@@ -679,10 +743,12 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         check(field('Wi-Fi 密码').value === '', 'Password cleared');
         check(d.body.textContent.includes('热点可能暂时断开'), 'Reconnect guidance');
       } else check(!wifiPosts.length, 'Existing Wi-Fi stays unchanged');
+      const requestedModel = scenario === 'legacy' ? omni35 : omni38;
+      const host = scenario === 'legacy' ? 'dashscope.aliyuncs.com' : 'ws-test.cn-beijing.maas.aliyuncs.com';
       assert.deepEqual(posts.at(-1).obj, {
         enabled: true, api_key: 'demo-val', clear_api_key: false,
-        ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-flash-realtime',
-        model: 'qwen3.5-omni-flash-realtime', voice: 'Serena', vad_mode: 'server_vad',
+        ws_url: 'wss://' + host + '/api-ws/v1/realtime?model=' + requestedModel,
+        model: requestedModel, voice: 'Serena', vad_mode: 'server_vad',
       });
       check(key().value === '' && !main.textContent.includes('已就绪'), 'No secret or false ready');
       return;
@@ -704,6 +770,21 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     check(key().type === 'password', 'Password field');
     check(field('语音活动检测').value === 'semantic_vad', 'Default VAD');
     check(button('保存本页').disabled, 'No changes');
+    main.querySelector('input[type=checkbox]').click();
+    check(button('保存本页').disabled, 'Cannot enable a generic 3.8 endpoint even without a key');
+    input(key(), 'demo-val');
+    for (const id of ['-ws', 'ws-', 'a'.repeat(64), 'bad.name']) {
+      input(workspace(), id);
+      check(button('保存本页').disabled && button('保存、启用语音并重启').disabled,
+        'Invalid workspace ID blocks both actions');
+    }
+    const singapore = 'wss://ws-sg.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime';
+    input(field('WSS 地址'), singapore);
+    check(!button('保存本页').disabled && workspace().value === 'ws-sg', 'Singapore workspace supported');
+    input(field('WSS 地址'), singapore + '?model=one&model=two');
+    check(button('保存本页').disabled && button('保存、启用语音并重启').disabled,
+      'A valid host with an invalid query is insufficient');
+    button('放弃修改').click();
     main.querySelector('input[type=checkbox]').click();
     input(field('业务空间 ID'), 'ws-test');
     check(
@@ -734,11 +815,15 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     );
     check(!main.textContent.includes('保存的配置损坏'), 'Recovery finished');
     check(main.textContent.includes('未配置 API Key'), 'No false ready state before reboot');
+    check(currentModel() === '暂无模型运行' && main.textContent.includes('已保存模型（重启后生效）'),
+      'The fresh configuration is pending until reported by the device');
     status.qwen_state = 'ready';
+    status.qwen_model = omni38;
     status.qwen_reason = '';
     d.dispatchEvent(new w.Event('visibilitychange'));
     await until(() => main.textContent.includes('已就绪'), 'Runtime status not refreshed');
     check(!main.textContent.includes('Missing API key'), 'Stale reason removed');
+    check(currentModel() === omni38, 'Ready status displays the complete active model');
     input(field('音色'), 'other-voice');
     await save();
     check(posts.length === 2 && posts[1].obj.api_key === '', 'Keep saved key');
@@ -750,9 +835,15 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       'Changing endpoint requires key re-entry',
     );
     main.querySelectorAll('input[type=checkbox]')[1].click();
+    input(workspace(), '');
+    check(button('保存本页').disabled && main.textContent.includes('请关闭“启用实时语音”'),
+      'Clearing the key still requires disabling 3.8 on a generic endpoint');
+    main.querySelector('input[type=checkbox]').click();
+    check(!button('保存本页').disabled && button('保存、启用语音并重启').disabled,
+      'Disable and clear remain available without a workspace');
     await save();
     check(
-      posts.length === 3 && posts[2].obj.clear_api_key && posts[2].obj.api_key === '',
+      posts.length === 3 && !posts[2].obj.enabled && posts[2].obj.clear_api_key && posts[2].obj.api_key === '',
       'Explicit key deletion',
     );
     check(key().placeholder === '', 'No saved key after deletion');
@@ -821,6 +912,8 @@ testApiGuard()
   .then(() => test(true, true, true, 'wifi'))
   .then(() => test(true, true, true, 'connected'))
   .then(() => test(true, true, true, 'legacy'))
+  .then(() => test(true, true, true, 'migration', 'zh-cn'))
+  .then(() => test(true, true, true, 'migration', 'en'))
   .then(() => test(true, true, true, 'oldServer', 'zh-cn'))
   .then(() => test(true, true, true, 'oldServer', 'en'))
   .then(() => test(true, true, true, 'personal', 'zh-cn'))

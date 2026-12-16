@@ -23,11 +23,13 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 ## 一阶段配置与验收
 
 1. 首次使用手机连接设备热点，默认名称形如 `esp-claw-XXXXXX`，实际热点信息以串口为准；在可信隔离网络内使用串口 115200 查看热点信息与 `HTTPS certificate SHA-256`，打开 `https://192.168.4.1/#qwen`。在浏览器证书详情逐位核对 SHA-256 与串口指纹，不一致或无法确认即停止，勿输入 Key。自签证书会触发警告；证书变化须重新核对。无需经过通用向导，也不要切换开发电脑 Wi-Fi。
-2. 在“配置 Wi-Fi 和语音对话”中填写 Wi-Fi 和有效的北京百炼 API Key，选择“保存、启用语音并重启”。若设备已联网，只需填写 Key；如仅需配网可选择“仅保存 Wi-Fi 并重启”。“高级设置 · 语音开关、模型与密钥”保留高级配置。
-3. 默认使用 `qwen3.5-omni-flash-realtime`、北京通用地址、Serena、`server_vad`。Qwen 3.8 仍需配置对应业务空间专属地址；旧版默认音色迁移规则见下文。参考[阿里云接入文档](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access)和[客户端事件](https://help.aliyun.com/zh/model-studio/client-events)。
+2. 在“配置 Wi-Fi 和语音对话”中填写 Wi-Fi、有效的北京百炼 API Key 和与该 Key 匹配的业务空间 ID，生成北京专属地址后选择“保存、启用语音并重启”。若设备已联网，可保留已有 Wi-Fi；如仅需配网可选择“仅保存 Wi-Fi 并重启”。“高级设置 · 语音开关、模型与密钥”保留高级配置。
+3. 新出厂或空配置默认使用 `qwen3.8-omni-flash-realtime`、Serena、`server_vad`。3.8 需要对应业务空间专属地址。已有 V1/V2 配置保持其原模型与地址，旧 3.5 可一键选择 3.8 草稿，不自动迁移；切换主机时须重新填写 Key，服务不会自动回退到其他模型。旧版默认音色迁移规则见下文。参考[阿里云接入文档](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access)和[客户端事件](https://help.aliyun.com/zh/model-studio/client-events)。
 4. 重启并联网后，确认页面显示“等待唤醒”，先说“达妮娅”，听到本地短提示音再提问。听到与问题对应且可辨认的语音回答才算一阶段达标；允许等待较长、音质一般。当前尚未实板验证。失败时记录脱敏状态及现象，不记录凭据或对话内容。
 
 未联网时页面先向 HTTPS `POST /api/qwen-wifi` 提交 `wifi_ssid`（1–31 字节）和 `wifi_password`（空或 8–63 字节），再提交 `/api/qwen-realtime` 并请求 `/api/restart`。这些请求不是事务，中途失败可能部分保存；按提示检查当前配置再重试。HTTP 不接受 Qwen 配置，HTTPS 不可用时停止。未增加管理口令且 NVS 默认未加密；仅可信隔离网络使用。唤醒进入会话后麦克风音频上传，日志可能含敏感信息。
+
+网页运行状态中的模型来自 HTTPS `/api/status` 的 `qwen_model`，表示本次已启动服务采用的配置，等待唤醒时仍可显示。空字符串表示没有运行的服务，旧版固件或 HTTP 页面可能不提供该字段；页面区分未启用、旧版未报告和保存后未重启。编辑中的表单值和已保存但尚未重启的值不表示已生效。实际调用、免费额度抵扣与费用以百炼控制台记录为准，模型名称本身不能证明已使用免费额度。开发期 fast 和前端检查已通过，最终干净全量门禁及实板确认待完成。
 
 ## 已配置设备升级
 
