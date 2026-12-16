@@ -287,7 +287,7 @@ int main(void)
     CHECK(qwen_realtime_start() == ESP_OK);
     CHECK(borrowed && !strcmp(borrowed->ws_url, quick_start.ws_url));
     CHECK(!strcmp(borrowed->model, "qwen3.8-omni-flash-realtime"));
-    CHECK(!strcmp(borrowed->voice, quick_start.voice) && !strcmp(borrowed->vad_mode, "server_vad"));
+    CHECK(!strcmp(borrowed->voice, "Momo") && !strcmp(borrowed->vad_mode, "semantic_vad"));
     CHECK(starts == 5 && connections == 3 && stops == 2 && audio.open && !health_queries);
     expect_status("ready", "Listening");
     audio.faulted = true;

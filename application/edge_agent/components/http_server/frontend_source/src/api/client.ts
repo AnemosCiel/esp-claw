@@ -170,6 +170,7 @@ export type StatusInfo = {
   qwen_state?: 'disabled' | 'unconfigured' | 'connecting' | 'ready' | 'error' | 'standby' | 'sleeping';
   /** Model selected at service start. Empty if inactive, absent on HTTP and older firmware. */
   qwen_model?: string;
+  qwen_wifi_modes?: boolean;
   qwen_reason?: string;
   qwen_https?: boolean;
   boot_id: string;
@@ -261,19 +262,40 @@ export function fetchStatus(signal?: AbortSignal) {
   return request<StatusInfo>('/api/status', { signal }, 'Failed to load status');
 }
 
-function qwenEndpoint(path: '/api/qwen-realtime' | '/api/qwen-wifi' = '/api/qwen-realtime') {
+function qwenEndpoint(path: '/api/qwen-realtime' | '/api/qwen-wifi' | '/api/qwen-wifi/scan' = '/api/qwen-realtime') {
   if (window.location.protocol !== 'https:') throw new Error('Qwen settings require HTTPS');
   // Resolve against the device origin, independent of the page's base URL.
   return window.location.origin + path;
 }
 
-export function saveQwenWifi(wifi_ssid: string, wifi_password: string) {
+type RouterSettings = { wifi_ssid: string; wifi_password: string };
+type HotspotSettings = { ap_ssid: string; ap_password: string };
+export type QwenWifiSettings =
+  | (RouterSettings & { mode?: 'sta' })
+  | (RouterSettings & HotspotSettings & { mode: 'apsta' })
+  | (HotspotSettings & { mode: 'ap'; confirm_ap_only: true });
+
+export function scanQwenWifi() {
+  return request<{ networks: unknown }>(
+    qwenEndpoint('/api/qwen-wifi/scan'),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(20000),
+      redirect: 'error',
+    },
+    'Failed to scan Wi-Fi networks',
+  );
+}
+
+export function saveQwenWifi(settings: QwenWifiSettings) {
   return request<{ ok: boolean }>(
     qwenEndpoint('/api/qwen-wifi'),
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ wifi_ssid, wifi_password }),
+      body: JSON.stringify(settings),
       signal: AbortSignal.timeout(10000),
       redirect: 'error',
     },

@@ -10,7 +10,8 @@ typedef struct qr_audio *qr_audio_handle_t;
 
 enum { QR_AUDIO_FRAME_SAMPLES = 512 };
 
-/** Boot-lifetime service. Call once, after NVS validation and before connecting. */
+/** Boot-lifetime service. Call once after NVS validation and before connecting.
+ * The immutable voice string must remain valid until qr_audio_stop returns. */
 esp_err_t qr_audio_start(qr_audio_handle_t *out, const char *voice);
 
 /** Thread-safe while the service is alive. NULL or sustained I2S/AEC failure returns true.
@@ -28,14 +29,30 @@ bool qr_audio_playing(qr_audio_handle_t audio);
  * invalid rate mutes and flushes both directions. */
 void qr_audio_set_ready(qr_audio_handle_t audio, bool ready, unsigned output_hz);
 
+/** RX starts protection before consuming deltas. False if a local stop won the race. */
+bool qr_audio_begin(qr_audio_handle_t audio);
+
+/** RX consumes the local stop exactly once. Also reject queued VAD from before release. */
+bool qr_audio_poll(qr_audio_handle_t audio, int64_t arrival_us, bool *blocked, bool *tool_ready);
+
+/** RX signals that cancellation is complete and the local ready cue may play. */
+void qr_audio_resume(qr_audio_handle_t audio);
+
+/** Validate a batch again after encoding and before WS submission. */
+bool qr_audio_can_send(qr_audio_handle_t audio, uint32_t epoch);
+
 /** Single uplink consumer. Reads exactly one 32 ms, 16 kHz mono frame. */
-bool qr_audio_read(qr_audio_handle_t audio, int16_t *pcm, size_t samples, uint32_t timeout_ms);
+bool qr_audio_read(qr_audio_handle_t audio, int16_t *pcm, size_t samples, uint32_t timeout_ms,
+                   uint32_t *epoch);
 
 /** Queue a complete chunk of PCM16 at the negotiated output rate. */
 bool qr_audio_write(qr_audio_handle_t audio, const int16_t *pcm, size_t samples);
 
 /** Drain a response, including short replies below the prebuffer threshold. */
-void qr_audio_finish(qr_audio_handle_t audio);
+void qr_audio_finish(qr_audio_handle_t audio, bool tool_pending);
+
+/** Finish dispatch of a deferred tool batch. Sleep never reopens capture. */
+void qr_audio_tool_done(qr_audio_handle_t audio);
 
 /** Mute the amplifier and discard unplayed samples without stopping microphone capture. */
 void qr_audio_interrupt(qr_audio_handle_t audio);

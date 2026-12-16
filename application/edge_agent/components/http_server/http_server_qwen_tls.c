@@ -191,7 +191,7 @@ esp_err_t http_server_qwen_tls_start(void)
         config.port_secure = 443;
         config.httpd.ctrl_port = HTTP_SERVER_CTRL_PORT + 1;
         config.httpd.stack_size = 12288;
-        config.httpd.max_uri_handlers = 8; // 3 assets, status + restart, 2 Qwen settings, Wi-Fi
+        config.httpd.max_uri_handlers = 9; // 3 assets, status + restart, 2 Qwen settings, Wi-Fi save + scan
         config.httpd.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
         config.httpd.max_open_sockets = 2;
         config.servercert = id->cert;

@@ -34,6 +34,24 @@ bool qr_pcm_write(qr_pcm_ring_t *ring, const int16_t *src, size_t n);
 size_t qr_pcm_read(qr_pcm_ring_t *ring, int16_t *dst, size_t n);
 void qr_pcm_clear(qr_pcm_ring_t *ring);
 
+// Protected by the audio mutex. In-flight reads and TX batches carry epoch.
+typedef enum {
+    QR_MIC_OFFLINE, QR_MIC_LISTEN, QR_MIC_ANSWER, QR_MIC_DRAIN, QR_MIC_STOPPED, QR_MIC_CANCELLING, QR_MIC_HOLD
+} qr_mic_mode_t;
+
+typedef struct {
+    qr_mic_mode_t mode;
+    uint32_t epoch;
+    int64_t listen_since;
+    bool tool_pending; // No mic capture between playback drain and tool dispatch.
+} qr_mic_gate_t;
+
+void qr_mic_switch(qr_mic_gate_t *gate, qr_mic_mode_t mode, qr_pcm_ring_t *uplink);
+bool qr_mic_release(qr_mic_gate_t *gate, bool queued, bool in_flight, bool pa_tail,
+                    int64_t echo_until, int64_t now);
+bool qr_mic_can_send(const qr_mic_gate_t *gate, uint32_t epoch);
+bool qr_mic_accept_vad(const qr_mic_gate_t *gate, int64_t arrival);
+
 // The epoch invalidates inference already in progress at an audio discontinuity.
 typedef struct {
     qr_pcm_ring_t ring;
@@ -44,6 +62,7 @@ typedef struct {
 
 void qr_wake_reset(qr_wake_queue_t *q, bool armed);
 void qr_wake_push(qr_wake_queue_t *q, const int16_t *stereo, size_t frames);
+void qr_wake_push_mono(qr_wake_queue_t *q, const int16_t *mono, size_t frames);
 bool qr_wake_latch(qr_wake_queue_t *q, uint32_t epoch);
 
 enum { QR_CUE_SAMPLES = 16000 * 80 / 1000 };

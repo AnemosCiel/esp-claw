@@ -14,7 +14,7 @@ void qr_config_defaults(qr_config_t *out)
     strcpy(out->ws_url, QR_DEFAULT_WS_URL);
     strcpy(out->model, QR_DEFAULT_MODEL);
     strcpy(out->voice, QR_DEFAULT_VOICE);
-    strcpy(out->vad_mode, "server_vad");
+    strcpy(out->vad_mode, "semantic_vad");
 }
 
 const char *qr_config_masked_key(const qr_config_t *cfg)
@@ -46,9 +46,14 @@ static bool equal_part(const char *start, const char *end, const char *target)
     return strlen(target) == len && memcmp(start, target, len) == 0;
 }
 
+static bool omni38(const char *model)
+{
+    return !strncmp(model, "qwen3.8-", sizeof("qwen3.8-") - 1);
+}
+
 bool qr_config_needs_workspace(const qr_config_t *cfg)
 {
-    if (!cfg || strncmp(cfg->model, "qwen3.8-", sizeof("qwen3.8-") - 1)) {
+    if (!cfg || !omni38(cfg->model)) {
         return false;
     }
     const char local[] = "wss://dashscope.aliyuncs.com/";
@@ -209,6 +214,21 @@ const char *qr_config_prepare(qr_config_t *next, const qr_config_t *saved, bool 
     if (next->voiceprint_url[0] && !next->voice[0]) strcpy(next->voice, QR_VOICEPRINT_VOICE);
     const char *err = validate_fields(next);
     if (err) return err;
+    /* Restrict new choices without invalidating previously stored voice IDs.
+     * An old voice is only portable within its original model. */
+    bool retained = !strcmp(next->voice, saved->voice) && !strcmp(next->model, saved->model);
+    if (!strcmp(next->voice, "Cici") && !omni38(next->model)) {
+        return "Cici requires Qwen 3.8";
+    }
+    if (next->voiceprint_url[0]) {
+        if (!retained && strcmp(next->voice, QR_VOICEPRINT_VOICE) &&
+            strcmp(next->voice, "longwan_v3.1") && strcmp(next->voice, "longanlingxi_v3.1")) {
+            return "Choose a Qwen Audio 3.1 voice preset";
+        }
+    } else if (!retained && strcmp(next->voice, "Momo") && strcmp(next->voice, "Tina") &&
+               strcmp(next->voice, "Cici")) {
+        return "Choose Momo, Tina or Cici (Qwen 3.8 only)";
+    }
     /* Keep legacy records readable and allow disabling an incomplete setup. */
     if (next->enabled && qr_config_needs_workspace(next)) {
         return "Use the workspace-specific MaaS WSS endpoint for Qwen 3.8";

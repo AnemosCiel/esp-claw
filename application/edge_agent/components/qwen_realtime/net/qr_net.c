@@ -103,9 +103,11 @@ typedef struct {
     esp_websocket_client_handle_t client;
     atomic_int fault;
     atomic_uint max_send_ms;
+    atomic_uint pending_packets;
 
     // Callback only.
     char *incoming;
+    int64_t incoming_us;
     qr_fragment_t fragment;
 
     // RX only.
@@ -122,6 +124,7 @@ typedef struct {
     unsigned barges;
     unsigned overflows;
     bool ended_by_tool;
+    qr_action_t pending_tool;
     bool vad_interrupted;
     const char *turn_end;
 } net_t;
@@ -136,9 +139,14 @@ static void collect_fragment(net_t *n, const esp_websocket_event_data_t *d)
     if (d->op_code & 0x08) {
         return;
     }
-    if (!n->incoming && xQueueReceive(n->free_slots, &n->incoming, 0) != pdTRUE) {
-        fail(n, NET_BACKLOG);
-        return;
+    if (!n->incoming) {
+        if (xQueueReceive(n->free_slots, &n->incoming, 0) != pdTRUE) {
+            fail(n, NET_BACKLOG);
+            return;
+        }
+        // Include fragmented messages. TX cannot outrun an unparsed response.created.
+        atomic_fetch_add(&n->pending_packets, 1);
+        n->incoming_us = esp_timer_get_time();
     }
     qr_piece_result_t result = qr_fragment_push(&n->fragment, n->incoming, d->op_code, d->fin,
                                                d->payload_offset, d->payload_len, d->data_ptr, d->data_len);
@@ -152,7 +160,7 @@ static void collect_fragment(net_t *n, const esp_websocket_event_data_t *d)
         packet_t packet = {
             .data = n->incoming,
             .length = n->fragment.used,
-            .arrival_us = esp_timer_get_time(),
+            .arrival_us = n->incoming_us,
         };
         if (xQueueSend(n->packets, &packet, 0) != pdTRUE) {
             xQueueSend(n->free_slots, &n->incoming, 0);
@@ -284,13 +292,17 @@ static void uplink(void *arg)
         buffers_t *b = n->buf;
         memcpy(b->append, prefix, head);
         while (atomic_load(&n->fault) == NET_OK) {
-            if (!qr_audio_read(n->audio, b->mic, QR_AUDIO_FRAME_SAMPLES, POLL_MS)) {
+            uint32_t first, second;
+            if (!qr_audio_read(n->audio, b->mic, QR_AUDIO_FRAME_SAMPLES, POLL_MS, &first)) {
                 continue;
             }
             // Two 32 ms frames still fit one WS write, halving TLS and JSON
             // overhead. Flush a lone frame on timeout instead of padding it.
             bool pair = qr_audio_read(n->audio, b->mic + QR_AUDIO_FRAME_SAMPLES,
-                                      QR_AUDIO_FRAME_SAMPLES, POLL_MS);
+                                      QR_AUDIO_FRAME_SAMPLES, POLL_MS, &second);
+            if (pair && first != second) {
+                continue;
+            }
             size_t bytes = pair ? sizeof(b->mic) : sizeof(b->mic) / 2;
             size_t encoded = 0;
             if (mbedtls_base64_encode((unsigned char *)b->append + head,
@@ -300,6 +312,14 @@ static void uplink(void *arg)
                 break;
             }
             memcpy(b->append + head + encoded, suffix, sizeof(suffix));
+            // Include packets in the RX handler, not just those still queued.
+            // Once empty, this batch predates any subsequent response.created.
+            while (atomic_load(&n->pending_packets) && atomic_load(&n->fault) == NET_OK) {
+                vTaskDelay(1);
+            }
+            if (!qr_audio_can_send(n->audio, first)) {
+                continue;
+            }
             if (!send_text(n, b->append, head + encoded + sizeof(suffix) - 1)) {
                 break;
             }
@@ -320,11 +340,10 @@ static void report_turn(net_t *n, const char *reason)
     n->delta_count = n->max_gap_ms = 0;
 }
 
-static void interrupt_turn(net_t *n, bool cancel)
+static void cancel_turn(net_t *n)
 {
-    qr_audio_interrupt(n->audio);
-    n->buf->session.active = false;
-    if (cancel) {
+    n->pending_tool = QR_IGNORE;
+    if (qr_session_interrupt(&n->buf->session)) {
         // Only control messages use RX. The client serializes complete sends
         // with TX. Mute before touching the network, even on a stalled socket.
         char request[96];
@@ -356,7 +375,8 @@ static void audio_delta(net_t *n, const char *delta, int64_t arrival_us)
     n->last_delta_us = arrival_us;
     if (!qr_audio_write(n->audio, n->rx_pool->decoded, bytes / sizeof(int16_t))) {
         ++n->overflows;
-        interrupt_turn(n, true);
+        qr_audio_interrupt(n->audio);
+        cancel_turn(n);
         n->turn_end = "buffer_full";
     }
 }
@@ -390,6 +410,12 @@ static void handle_packet(net_t *n, const packet_t *packet)
         ESP_LOGI(TAG, "Session ready, 16000 Hz input / %u Hz output", session->output_hz);
         break;
     case QR_BEGIN:
+        if (!qr_audio_begin(n->audio)) {
+            // A stop for the previous reply raced the parser. Never issue an
+            // untargeted cancel for the new ID.
+            qr_session_interrupt(session);
+            break;
+        }
         // A superseding response may arrive without a preceding done event.
         if (n->max_gap_ms) {
             qr_diag_turn(n->max_gap_ms, false);
@@ -404,41 +430,35 @@ static void handle_packet(net_t *n, const packet_t *packet)
     case QR_SPEECH_END:
         n->dialog.last_activity_us = esp_timer_get_time();
         break;
-    case QR_SLEEP:
-        n->ended_by_tool = true;
-        n->dialog.awake = false;
-        fail(n, NET_SLEEP);
-        break;
     case QR_VOICE_ERROR:
         fail(n, NET_VOICE);
         break;
+    case QR_SLEEP:
     case QR_TOOLS:
+        // A response.done may precede seconds of queued sound. A local stop
+        // during that tail must still be able to revoke the command.
+        qr_audio_finish(n->audio, true);
         if (!session->audio_finished) {
-            qr_audio_finish(n->audio);
             n->turn_end = "tool";
         }
-        if (atomic_load(&n->fault) == NET_OK &&
-            !qr_dispatch_tools(session, qr_light_set, send_text, n)) {
-            fail(n, NET_TX);
-        }
+        n->pending_tool = action;
         break;
     case QR_FINISH:
-        qr_audio_finish(n->audio);
+        qr_audio_finish(n->audio, false);
         n->turn_end = "complete";
         break;
     case QR_MUTE:
-    case QR_BARGE: {
-        bool barge = action == QR_BARGE || (session->speaking && qr_audio_playing(n->audio));
-        interrupt_turn(n, false);
-        if (barge) {
-            ++n->barges;
-            n->vad_interrupted = true;
-            n->turn_end = "vad_interrupt";
-        } else if (!session->speaking) {
+        if (!session->speaking) {
+            qr_audio_interrupt(n->audio);
             n->turn_end = "server_cancel";
         }
         break;
-    }
+    case QR_BARGE:
+        // Playback already drained. The server was only missing response.done.
+        ++n->barges;
+        n->vad_interrupted = true;
+        n->turn_end = "vad_interrupt";
+        break;
     case QR_USER_TEXT:
     case QR_ASSISTANT_TEXT:
         // Transcripts may contain private data. Never echo them to UART.
@@ -464,6 +484,32 @@ static void handle_packet(net_t *n, const packet_t *packet)
     qr_event_free(&event);
 }
 
+static void poll_playback(net_t *n, int64_t arrival_us)
+{
+    qr_session_t *s = &n->buf->session;
+    bool tool_ready;
+    if (qr_audio_poll(n->audio, arrival_us, &s->input_blocked, &tool_ready)) {
+        cancel_turn(n);
+        qr_dialog_wake(&n->dialog, esp_timer_get_time());
+        report_turn(n, "local_interrupt");
+        if (atomic_load(&n->fault) == NET_OK) {
+            qr_audio_resume(n->audio);
+        }
+    } else if (tool_ready && n->pending_tool != QR_IGNORE) {
+        qr_action_t action = n->pending_tool;
+        n->pending_tool = QR_IGNORE;
+        if (action == QR_SLEEP) {
+            n->ended_by_tool = true;
+            n->dialog.awake = false;
+            fail(n, NET_SLEEP);
+        } else if (!qr_dispatch_tools(s, qr_light_set, send_text, n)) {
+            fail(n, NET_TX);
+        } else {
+            qr_audio_tool_done(n->audio);
+        }
+    }
+}
+
 static bool sta_up(void)
 {
     esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
@@ -485,6 +531,8 @@ static void run_session(net_t *n)
     n->max_queue_ms = n->max_handler_ms = 0;
     n->delta_count = n->max_gap_ms = 0;
     atomic_store(&n->max_send_ms, 0);
+    atomic_store(&n->pending_packets, 0);
+    n->pending_tool = QR_IGNORE;
     qr_tls_reset_observations(); // also covers failures before the TLS bind
     xQueueReset(n->packets);
     xQueueReset(n->free_slots);
@@ -503,6 +551,9 @@ static void run_session(net_t *n)
         packet_t packet;
         bool received = xQueueReceive(n->packets, &packet, pdMS_TO_TICKS(POLL_MS)) == pdTRUE;
         int64_t start = esp_timer_get_time();
+        if (atomic_load(&n->fault) == NET_OK) {
+            poll_playback(n, received ? packet.arrival_us : start);
+        }
         net_fault_t expired = qr_receive_deadline(&n->dialog, start, n->buf->session.speaking,
                                                   qr_audio_playing(n->audio), n->ready_us ? 0 : deadline);
         if (expired != NET_OK) {
@@ -524,6 +575,7 @@ static void run_session(net_t *n)
                     n->turn_end = NULL;
                 }
             }
+            atomic_fetch_sub(&n->pending_packets, 1);
             xQueueSend(n->free_slots, &packet.data, 0);
         } else if (!sta_up()) {
             fail(n, NET_WIFI);
@@ -602,7 +654,7 @@ static void rx_worker(void *arg)
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
         if (!n->keep_error) {
-            qr_status_set("sleeping", "Say 达妮娅 to start");
+            qr_status_set("sleeping", "Say 茉兔 or Momo to start");
         }
         while (!qr_audio_take_wake(n->audio)) {
             vTaskDelay(pdMS_TO_TICKS(POLL_MS));
@@ -672,6 +724,7 @@ esp_err_t qr_net_start(const qr_config_t *cfg, qr_audio_handle_t audio)
     n->audio = audio;
     atomic_init(&n->fault, NET_OK);
     atomic_init(&n->max_send_ms, 0);
+    atomic_init(&n->pending_packets, 0);
     n->buf = heap_caps_calloc(1, sizeof(*n->buf), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     n->packets = xQueueCreate(QR_RX_SLOTS, sizeof(packet_t));
     n->free_slots = xQueueCreate(QR_RX_SLOTS, sizeof(char *));

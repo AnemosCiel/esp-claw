@@ -76,6 +76,38 @@ void qr_pcm_clear(qr_pcm_ring_t *ring)
     ring->count = 0;
 }
 
+void qr_mic_switch(qr_mic_gate_t *gate, qr_mic_mode_t mode, qr_pcm_ring_t *uplink)
+{
+    ++gate->epoch;
+    gate->mode = mode;
+    gate->tool_pending = false;
+    qr_pcm_clear(uplink);
+}
+
+bool qr_mic_release(qr_mic_gate_t *gate, bool queued, bool in_flight, bool pa_tail,
+                    int64_t echo_until, int64_t now)
+{
+    if ((gate->mode != QR_MIC_DRAIN && gate->mode != QR_MIC_HOLD) ||
+        queued || in_flight || pa_tail || now < echo_until) {
+        return false;
+    }
+    // A read that started under protection may complete after this transition.
+    ++gate->epoch;
+    gate->mode = QR_MIC_LISTEN;
+    gate->listen_since = now;
+    return true;
+}
+
+bool qr_mic_can_send(const qr_mic_gate_t *gate, uint32_t epoch)
+{
+    return gate->mode == QR_MIC_LISTEN && !gate->tool_pending && gate->epoch == epoch;
+}
+
+bool qr_mic_accept_vad(const qr_mic_gate_t *gate, int64_t arrival)
+{
+    return gate->mode == QR_MIC_LISTEN && !gate->tool_pending && arrival >= gate->listen_since;
+}
+
 void qr_wake_reset(qr_wake_queue_t *q, bool armed)
 {
     qr_pcm_clear(&q->ring);
@@ -84,7 +116,7 @@ void qr_wake_reset(qr_wake_queue_t *q, bool armed)
     q->pending = false;
 }
 
-void qr_wake_push(qr_wake_queue_t *q, const int16_t *stereo, size_t frames)
+static void wake_push(qr_wake_queue_t *q, const int16_t *pcm, size_t frames, size_t stride)
 {
     if (!q->armed || !frames) {
         return;
@@ -99,12 +131,22 @@ void qr_wake_push(qr_wake_queue_t *q, const int16_t *stereo, size_t frames)
     }
     size_t dst = (r->head + r->count) % r->capacity;
     for (size_t i = 0; i < frames; ++i) {
-        r->pcm[dst] = stereo[2 * i];
+        r->pcm[dst] = pcm[stride * i];
         if (++dst == r->capacity) {
             dst = 0;
         }
     }
     r->count += frames;
+}
+
+void qr_wake_push(qr_wake_queue_t *q, const int16_t *stereo, size_t frames)
+{
+    wake_push(q, stereo, frames, 2);
+}
+
+void qr_wake_push_mono(qr_wake_queue_t *q, const int16_t *mono, size_t frames)
+{
+    wake_push(q, mono, frames, 1);
 }
 
 bool qr_wake_latch(qr_wake_queue_t *q, uint32_t epoch)

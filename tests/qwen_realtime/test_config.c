@@ -24,8 +24,8 @@ static void test_defaults_and_url(void)
     CHECK(qr_config_valid(&saved));
     CHECK(!saved.enabled && saved.api_key[0] == 0);
     CHECK(!strcmp(qr_config_masked_key(&saved), ""));
-    CHECK(!strcmp(saved.voice, "Serena"));
-    CHECK(!strcmp(saved.vad_mode, "server_vad"));
+    CHECK(!strcmp(saved.voice, "Momo"));
+    CHECK(!strcmp(saved.vad_mode, "semantic_vad"));
     CHECK(!strcmp(saved.model, "qwen3.8-omni-flash-realtime"));
     CHECK(!strcmp(saved.ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime"));
     CHECK(qr_config_needs_workspace(&saved));
@@ -56,6 +56,42 @@ static void test_defaults_and_url(void)
     strcpy(next.ws_url, QR_DEFAULT_WS_URL);
     CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(!qr_config_needs_workspace(&next));
+}
+
+static void test_voice_choices(void)
+{
+    qr_config_t saved, next;
+    qr_config_defaults(&saved);
+    const char *voices[] = {"Momo", "Tina", "Cici"};
+    for (size_t i = 0; i < sizeof(voices) / sizeof(*voices); ++i) {
+        next = saved;
+        next.enabled = true;
+        strcpy(next.ws_url, WORKSPACE);
+        strcpy(next.voice, voices[i]);
+        CHECK(!qr_config_prepare(&next, &saved, false, false));
+        CHECK(!strcmp(next.voice, voices[i]) && !strcmp(next.vad_mode, "semantic_vad"));
+        strcpy(next.vad_mode, "server_vad");
+        CHECK(!qr_config_prepare(&next, &saved, false, false));
+        strcpy(next.model, "qwen3.5-omni-flash-realtime");
+        CHECK(!!qr_config_prepare(&next, &saved, false, false) == !strcmp(voices[i], "Cici"));
+    }
+    const char *rejected[] = {"Serena", "custom", "momo", "CiCi", "tina", QR_VOICEPRINT_VOICE};
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(*rejected); ++i) {
+        next = saved;
+        strcpy(next.voice, rejected[i]);
+        CHECK(qr_config_prepare(&next, &saved, false, false));
+    }
+    // A pre-existing old voice can be retained, but cannot be copied to another model.
+    strcpy(saved.voice, "Serena");
+    CHECK(qr_config_valid(&saved));
+    next = saved;
+    strcpy(next.vad_mode, "server_vad");
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
+    CHECK(!strcmp(next.voice, "Serena") && !strcmp(next.vad_mode, "server_vad"));
+    strcpy(next.model, "qwen3.5-omni-flash-realtime");
+    CHECK(qr_config_prepare(&next, &saved, false, false));
+    strcpy(next.voice, "Tina");
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
 }
 
 static void test_secret(void)
@@ -178,6 +214,12 @@ static void test_voiceprint(void)
     memset(next.voiceprint_url, 'a', sizeof(next.voiceprint_url));
     CHECK(qr_config_prepare(&next, &saved, false, false));
     strcpy(next.voiceprint_url, "https://bucket.oss-cn-beijing.aliyuncs.com:443/a%20b.wav?sig=AB%2Fcd+EF%3D&expires=1");
+    strcpy(next.voice, "custom");
+    CHECK(qr_config_prepare(&next, &saved, false, false));
+    strcpy(next.voice, "longwan_v3.1");
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
+    strcpy(next.voice, "longanlingxi_v3.1");
+    CHECK(!qr_config_prepare(&next, &saved, false, false));
     next.voice[0] = 0;
     CHECK(!qr_config_prepare(&next, &saved, false, false));
     CHECK(!strcmp(next.voice, "xuxiaoqiao_v3.1") && qr_config_valid(&next));
@@ -208,6 +250,7 @@ static void test_voiceprint(void)
 int main(void)
 {
     test_defaults_and_url();
+    test_voice_choices();
     test_secret();
     test_rejections();
     test_voiceprint();

@@ -4,7 +4,7 @@
 #include <stdbool.h>
 
 #define QR_DEFAULT_MODEL "qwen3.8-omni-flash-realtime"
-#define QR_DEFAULT_VOICE "Serena"
+#define QR_DEFAULT_VOICE "Momo"
 /* Disabled template only. A workspace host is required before enabling 3.8. */
 #define QR_DEFAULT_WS_URL "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=" QR_DEFAULT_MODEL
 #define QR_VOICEPRINT_MODEL "qwen-audio-3.1-realtime-flash"

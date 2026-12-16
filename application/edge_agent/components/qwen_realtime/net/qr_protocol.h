@@ -46,6 +46,8 @@ typedef struct {
     bool updated;
     bool registered;
     bool awaiting_reply;
+    bool input_blocked; // RX snapshot for this packet, including its arrival time.
+    bool wait_for_speech; // Reject unsourced continuations after a local stop.
     char registration_id[QR_ID_CAP];
     char speech_id[QR_ID_CAP];
     bool active;
@@ -82,6 +84,9 @@ bool qr_session_update(char *dst, size_t cap, const char *model, const char *voi
                        const char *voiceprint_url);
 void qr_session_update_sent(qr_session_t *s);
 void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint);
+
+/* Invalidate a reply and its staged commands. True authorizes one cancel request. */
+bool qr_session_interrupt(qr_session_t *s);
 
 /* Consume a QR_TOOLS batch exactly once. A QR_SLEEP never waits for a network reply. */
 bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t),

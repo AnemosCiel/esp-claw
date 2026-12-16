@@ -43,15 +43,8 @@ export default function RealtimeApp() {
   const memory = () => appStatus()?.memory;
   return (
     <>
-      <main class="max-w-5xl mx-auto w-full p-4 sm:p-6">
+      <main class="max-w-[1180px] mx-auto w-full sm:p-4">
         <Show when={appStatus()}>
-          <div class="flex flex-wrap items-center gap-3 mb-4 text-sm">
-            <strong>{t(appStatus()?.wifi_connected ? 'statusOnline' : 'statusOffline')}</strong>
-            <span class="font-mono">{appStatus()?.ip}</span>
-            <Show when={appStatus()?.ap_active}>
-              <span>{t('statusApActive')} · {appStatus()?.ap_ssid} {appStatus()?.ap_ip}</span>
-            </Show>
-          </div>
           <Show when={configGeneration() + 1} keyed>
             {(_generation) => (
               <fieldset class="min-w-0 border-0 m-0 p-0" disabled={!deviceConnected()}>

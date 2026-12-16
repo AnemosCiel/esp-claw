@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_wake.h"
+#include "qr_wake_words.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -14,8 +15,7 @@ static const char *TAG = "qr_wake";
 extern const uint8_t wake_start[] asm("_binary_qr_mn7_z_start");
 extern const uint8_t wake_end[] asm("_binary_qr_mn7_z_end");
 
-enum { WAKE_ID = 1, MAX_MODEL_BYTES = 3 * 1024 * 1024 };
-static const char WAKE_PHRASE[] = "da ni ya";
+enum { MAX_MODEL_BYTES = 3 * 1024 * 1024 };
 
 struct qr_wake {
     void *image;
@@ -52,15 +52,22 @@ static esp_err_t load_model(qr_wake_handle_t w, size_t *chunk)
     // MN7 create/destroy own the global registry used to resolve recognition
     // results. Updating a private phrase list leaves those lookups stale.
     ESP_RETURN_ON_ERROR(esp_mn_commands_clear(), TAG, "wake registry");
-    ESP_RETURN_ON_ERROR(esp_mn_commands_add(WAKE_ID, WAKE_PHRASE), TAG, "wake syllables");
-    esp_mn_phrase_t *phrase = esp_mn_commands_get_from_string(WAKE_PHRASE);
-    ESP_RETURN_ON_FALSE(phrase && phrase->command_id == WAKE_ID &&
-                        esp_mn_commands_get_from_index(0) == phrase && !esp_mn_commands_get_from_index(1),
-                        ESP_ERR_INVALID_STATE, TAG, "expected one wake phrase");
+    for (int i = 0; i < QR_WAKE_WORD_COUNT; ++i) {
+        ESP_RETURN_ON_ERROR(esp_mn_commands_add(qr_wake_words[i].id, qr_wake_words[i].syllables),
+                            TAG, "wake syllables");
+    }
+    for (int i = 0; i < QR_WAKE_WORD_COUNT; ++i) {
+        esp_mn_phrase_t *phrase = esp_mn_commands_get_from_string(qr_wake_words[i].syllables);
+        ESP_RETURN_ON_FALSE(phrase && phrase->command_id == qr_wake_words[i].id &&
+                            esp_mn_commands_get_from_index(i) == phrase,
+                            ESP_ERR_INVALID_STATE, TAG, "wake phrase or ID mismatch");
+    }
+    ESP_RETURN_ON_FALSE(!esp_mn_commands_get_from_index(QR_WAKE_WORD_COUNT),
+                        ESP_ERR_INVALID_STATE, TAG, "unexpected wake phrase");
     // Unlike the raw model method, the registry API returns NULL on success.
     ESP_RETURN_ON_FALSE(!esp_mn_commands_update(), ESP_ERR_INVALID_STATE, TAG, "wake grammar");
     *chunk = samples;
-    ESP_LOGI(TAG, "offline MultiNet7 da ni ya, 16kHz frame=%d", samples);
+    ESP_LOGI(TAG, "offline MultiNet7 mo tu / mo mo; stop: deng yi xia / zan ting / ting yi xia, 16kHz frame=%d", samples);
     return ESP_OK;
 }
 
@@ -79,7 +86,7 @@ esp_err_t qr_wake_open(qr_wake_handle_t *out, size_t *chunk)
     return ESP_OK;
 }
 
-bool qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset)
+bool qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, bool interrupt)
 {
     if (reset) {
         w->iface->clean(w->data);
@@ -89,7 +96,7 @@ bool qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset)
         return false;
     }
     esp_mn_results_t *result = state == ESP_MN_STATE_DETECTED ? w->iface->get_results(w->data) : NULL;
-    bool hit = result && result->num > 0 && result->command_id[0] == WAKE_ID;
+    bool hit = result && qr_wake_matches(result->num, result->command_id, interrupt);
     w->iface->clean(w->data);
     return hit;
 }

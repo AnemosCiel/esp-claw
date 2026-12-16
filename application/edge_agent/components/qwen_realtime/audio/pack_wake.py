@@ -19,9 +19,11 @@ def pack(sr: Path, output: Path) -> None:
         # MN7 creates its initial registry from this memory-mapped text. End
         # explicitly at NUL and keep the following model data word aligned.
         (root / "fst").mkdir()
-        (root / "fst" / "commands_cn.txt").write_bytes(b"1,da ni ya\n\0")
-        vocab = (root / "mn7_cn" / "vocab").read_text(encoding="utf-8").split()
-        if not all("▁" + syllable in vocab for syllable in ("da", "ni", "ya")):
+        phrases = ("mo tu", "mo mo", "deng yi xia", "zan ting", "ting yi xia")
+        commands = "".join(f"{i},{phrase}\n" for i, phrase in enumerate(phrases, 1)).encode("ascii")
+        (root / "fst" / "commands_cn.txt").write_bytes(commands + bytes(4 - len(commands) % 4))
+        vocab = set((root / "mn7_cn" / "vocab").read_text(encoding="utf-8").split())
+        if not all("▁" + syllable in vocab for phrase in phrases for syllable in phrase.split()):
             raise ValueError("Missing Chinese wake syllable")
         pack_models(str(root))
         raw = (root / "srmodels.bin").read_bytes()

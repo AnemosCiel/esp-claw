@@ -13,13 +13,14 @@
 #include "qwen_realtime.h"
 #include "qr_config.h"
 #include "qr_diag.h"
+#include "wifi_manager.h"
 
 #ifdef NDEBUG
 #error "This test requires active assertions"
 #endif
 
-enum { WIFI_POST = 2 };
-static httpd_uri_t routes[3], status_route, restart_route;
+enum { WIFI_POST = 2, WIFI_SCAN };
+static httpd_uri_t routes[4], status_route, restart_route;
 static int plain_server, tls_server;
 static httpd_req_t req;
 static qr_config_t pending, stored;
@@ -29,9 +30,14 @@ static enum { NO_FAULT, SHORT_BLOB, LONG_BLOB, V1_BLOB, V1_SHORT, V1_EXTRA, READ
 static app_config_t app = {
     .ap_ssid = "test-ap-unchanged",
     .ap_password = "test-ap-private",
-    .ap_behavior = "auto",
+    .ap_behavior = "keep",
 };
 static unsigned wifi_saves;
+static unsigned scan_calls;
+static const char *voice_state = "standby";
+static const char *running_model = "";
+static bool status_fail, network_off;
+static enum { SCAN_SAMPLE, SCAN_ERROR, SCAN_EMPTY, SCAN_FULL, SCAN_OVERRUN } scan_mode;
 static unsigned diag_reads;
 static qr_diag_t snapshot;
 
@@ -52,21 +58,55 @@ esp_err_t app_config_validate_wifi(const app_config_t *config, const char **mess
 {
     (void)message;
     size_t len = strlen(config->wifi_password);
-    return strlen(config->wifi_ssid) < 32 && (!len || (len >= 8 && len <= 63))
+    size_t ap_len = strlen(config->ap_password);
+    return strlen(config->wifi_ssid) < 32 && (!len || (len >= 8 && len <= 63)) &&
+           strlen(config->ap_ssid) <= 32 && (!ap_len || (ap_len >= 8 && ap_len <= 63)) &&
+           (!strcmp(config->ap_behavior, "keep") || !strcmp(config->ap_behavior, "close_on_sta"))
            ? ESP_OK : ESP_ERR_INVALID_ARG;
 }
 
 static esp_err_t save_config(const app_config_t *config)
 {
     assert(!http_server_config_try_lock());
-    assert(!strcmp(config->ap_ssid, "test-ap-unchanged"));
-    assert(!strcmp(config->ap_password, "test-ap-private"));
-    assert(!strcmp(config->ap_behavior, "auto"));
     if (fault == WRITE_ERROR) {
         return ESP_ERR_INVALID_ARG;
     }
     app = *config;
     ++wifi_saves;
+    return ESP_OK;
+}
+
+esp_err_t wifi_manager_scan_aps(wifi_manager_scan_record_t *records, uint16_t max_records, uint16_t *out_count)
+{
+    assert(!http_server_config_try_lock() && max_records == 24);
+    ++scan_calls;
+    *out_count = 0;
+    if (scan_mode == SCAN_ERROR) return ESP_ERR_INVALID_STATE;
+    if (scan_mode == SCAN_EMPTY) return ESP_OK;
+    if (scan_mode == SCAN_OVERRUN) {
+        *out_count = max_records + 1;
+        return ESP_OK;
+    }
+    if (scan_mode == SCAN_FULL) {
+        for (unsigned i = 0; i < max_records; ++i) {
+            snprintf(records[i].ssid, sizeof(records[i].ssid), "AP%02u", i);
+            records[i].rssi = -80 + (int)i;
+        }
+        *out_count = max_records;
+        return ESP_OK;
+    }
+    static const wifi_manager_scan_record_t sample[] = {
+        {.ssid = "Guest", .rssi = -80}, {.ssid = "", .rssi = -10},
+        {.ssid = "Guest", .rssi = -44, .authmode = WIFI_AUTH_WPA2_PSK, .primary = 6},
+        {.ssid = "Cafe \xe4\xb8\xad", .rssi = -60},
+        {.ssid = "1234567890123456789012345678901", .rssi = -70},
+        {.ssid = "12345678901234567890123456789012", .rssi = -20},
+        {.ssid = "bad\nssid"}, {.ssid = "\xc0\x80"}, {.ssid = "\xe0\x80\x80"},
+        {.ssid = "\xed\xa0\x80"}, {.ssid = "\xf4\x90\x80\x80"}, {.ssid = "\xe4\xb8"},
+        {.ssid = "\x80"}, {.ssid = "\xc2\x80"}, {.ssid = "\xf0\x80\x80\x80"},
+    };
+    memcpy(records, sample, sizeof(sample));
+    *out_count = sizeof(sample) / sizeof(sample[0]);
     return ESP_OK;
 }
 
@@ -205,7 +245,10 @@ esp_err_t httpd_register_uri_handler(httpd_handle_t server, const httpd_uri_t *r
     }
     assert(server == &tls_server);
     assert(route->method == HTTP_GET || route->method == HTTP_POST);
-    if (!strcmp(route->uri, "/api/qwen-wifi")) {
+    if (!strcmp(route->uri, "/api/qwen-wifi/scan")) {
+        assert(route->method == HTTP_POST && !routes[WIFI_SCAN].handler);
+        routes[WIFI_SCAN] = *route;
+    } else if (!strcmp(route->uri, "/api/qwen-wifi")) {
         assert(route->method == HTTP_POST && !routes[WIFI_POST].handler);
         routes[WIFI_POST] = *route;
     } else {
@@ -276,7 +319,8 @@ void nvs_close(nvs_handle_t handle)
 static void request(int method, const char *body, const char *type, int expected)
 {
     unsigned reads = diag_reads;
-    req = (httpd_req_t){.method = routes[method].method, .content_len = strlen(body), .body = body, .type = type};
+    req = (httpd_req_t){.method = routes[method].method, .handle = &tls_server,
+                        .content_len = strlen(body), .body = body, .type = type};
     assert(routes[method].handler(&req) == ESP_OK);
     assert(!opened);
     if (req.status != expected) {
@@ -297,9 +341,10 @@ static void request(int method, const char *body, const char *type, int expected
 #define WORKSPACE "wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime"
 #define FIELDS "\"enabled\":true,\"voice\":\"Tina\",\"model\":\"" OMNI35 "\",\"vad_mode\":\"server_vad\","
 #define ENDPOINT "\"ws_url\":\"" PUBLIC_WS "\","
-#define OMNI38_FORM(ON, HOST, KEY, CLEAR) "{\"enabled\":" ON ",\"model\":\"qwen3.8-omni-flash-realtime\"," \
-    "\"voice\":\"Serena\",\"vad_mode\":\"server_vad\",\"ws_url\":\"" HOST "\",\"api_key\":\"" KEY "\"," \
+#define MODEL_FORM(ON, MODEL, VOICE, HOST, KEY, CLEAR) "{\"enabled\":" ON ",\"model\":\"" MODEL "\"," \
+    "\"voice\":\"" VOICE "\",\"vad_mode\":\"semantic_vad\",\"ws_url\":\"" HOST "\",\"api_key\":\"" KEY "\"," \
     "\"clear_api_key\":" CLEAR "}"
+#define OMNI38_FORM(ON, HOST, KEY, CLEAR) MODEL_FORM(ON, QR_DEFAULT_MODEL, "Momo", HOST, KEY, CLEAR)
 #define FORM(KEY, CLEAR) "{" FIELDS ENDPOINT "\"api_key\":\"" KEY "\",\"clear_api_key\":" CLEAR "}"
 #define POST(body, wanted) request(HTTP_POST, body, "application/json", wanted)
 #define GET(wanted) request(HTTP_GET, "", NULL, wanted)
@@ -377,25 +422,141 @@ static void test_wifi(void)
     assert(wifi_saves == 3 && strlen(app.wifi_ssid) == 31 && strlen(app.wifi_password) == 63);
     SAVE_WIFI(WIFI("Cafe", "dummy-for-test"), 200);
     assert(wifi_saves == 4 && !strcmp(app.wifi_password, "dummy-for-test") && !has_record);
+    assert(!strcmp(app.ap_ssid, "test-ap-unchanged") && !strcmp(app.ap_password, "test-ap-private"));
+    assert(!strcmp(app.ap_behavior, "keep"));
+}
+
+#define ROUTER "\"wifi_ssid\":\"Home\",\"wifi_password\":\"dummy-for-test\""
+#define HOTSPOT "\"ap_ssid\":\"Setup\",\"ap_password\":\"test-ap-private\""
+#define AP_ONLY "{\"mode\":\"ap\"," HOTSPOT ",\"confirm_ap_only\":true}"
+
+static void test_wifi_modes(void)
+{
+    unsigned before = wifi_saves;
+    SAVE_WIFI("{\"mode\":\"sta\"," ROUTER "}", 200);
+    assert(!strcmp(app.wifi_ssid, "Home") && !strcmp(app.ap_behavior, "close_on_sta"));
+    assert(!strcmp(app.ap_ssid, "test-ap-unchanged") && !strcmp(app.ap_password, "test-ap-private"));
+    SAVE_WIFI(WIFI("Guest", ""), 200);
+    assert(!strcmp(app.ap_behavior, "close_on_sta") && !strcmp(app.ap_ssid, "test-ap-unchanged"));
+    SAVE_WIFI("{\"mode\":\"apsta\"," ROUTER "," HOTSPOT "}", 200);
+    assert(!strcmp(app.wifi_ssid, "Home") && !strcmp(app.wifi_password, "dummy-for-test"));
+    assert(!strcmp(app.ap_ssid, "Setup") && !strcmp(app.ap_password, "test-ap-private"));
+    assert(!strcmp(app.ap_behavior, "keep") && wifi_saves == before + 3);
+
+    const char *bad[] = {
+        "{\"mode\":null," ROUTER "}", "{\"mode\":\"off\"," ROUTER "}",
+        "{\"mode\":\"sta\",\"mode\":\"ap\"," ROUTER "}", "{\"mode\":\"sta\"," HOTSPOT "}",
+        "{\"mode\":\"sta\"," ROUTER ",\"confirm_ap_only\":true}",
+        "{\"mode\":\"sta\",\"wifi_ssid\":\"Home\",\"wifi_password\":\"1234567\"}",
+        "{\"mode\":\"sta\",\"wifi_ssid\":\"A\\nB\",\"wifi_password\":\"\"}",
+        "{\"mode\":\"apsta\"," ROUTER "}", "{\"mode\":\"apsta\"," HOTSPOT "}",
+        "{\"mode\":\"apsta\"," ROUTER ",\"ap_ssid\":\"Home\",\"ap_password\":\"12345678\"}",
+        "{\"mode\":\"apsta\"," ROUTER ",\"ap_ssid\":\"Setup\",\"ap_password\":\"\"}",
+        "{\"mode\":\"apsta\"," ROUTER ",\"ap_ssid\":\"Setup\",\"ap_ssid\":\"Other\"}",
+        "{\"mode\":\"ap\"," HOTSPOT "}", "{\"mode\":\"ap\"," HOTSPOT ",\"confirm_ap_only\":false}",
+        "{\"mode\":\"ap\"," HOTSPOT ",\"confirm_ap_only\":\"true\"}",
+        "{\"mode\":\"ap\"," HOTSPOT ",\"confirm_ap_only\":1}",
+        "{\"mode\":\"ap\"," HOTSPOT ",\"confirm_ap_only\":true,\"confirm_ap_only\":true}",
+        "{\"mode\":\"ap\"," HOTSPOT ",\"confirm_ap_only\":true," ROUTER "}",
+        "{\"mode\":\"ap\",\"ap_ssid\":\"\",\"ap_password\":\"12345678\",\"confirm_ap_only\":true}",
+        "{\"mode\":\"ap\",\"ap_ssid\":\"Setup\",\"ap_password\":\"1234567\",\"confirm_ap_only\":true}",
+        "{\"mode\":\"ap\",\"ap_ssid\":\"Setup\",\"ap_password\":\"1234\\u00005678\",\"confirm_ap_only\":true}",
+        "{\"mode\":\"ap\",\"ap_ssid\":\"123456789012345678901234567890123\","
+        "\"ap_password\":\"12345678\",\"confirm_ap_only\":true}",
+        "{\"mode\":\"ap\",\"ap_ssid\":\"Setup\",\"confirm_ap_only\":true,"
+        "\"ap_password\":\"1234567890123456789012345678901234567890123456789012345678901234\"}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) SAVE_WIFI(bad[i], 400);
+    fault = READ_ERROR;
+    SAVE_WIFI(AP_ONLY, 500);
+    fault = WRITE_ERROR;
+    SAVE_WIFI(AP_ONLY, 500);
+    fault = NO_FAULT;
+    assert(wifi_saves == before + 3 && !strcmp(app.wifi_ssid, "Home") && !strcmp(app.ap_ssid, "Setup"));
+    SAVE_WIFI(AP_ONLY, 200);
+    assert(!memcmp(app.wifi_ssid, (char[sizeof(app.wifi_ssid)]){0}, sizeof(app.wifi_ssid)));
+    assert(!memcmp(app.wifi_password, (char[sizeof(app.wifi_password)]){0}, sizeof(app.wifi_password)));
+    assert(!strcmp(app.ap_ssid, "Setup") && !strcmp(app.ap_behavior, "keep"));
+    SAVE_WIFI("{\"mode\":\"ap\",\"ap_ssid\":\"12345678901234567890123456789012\","
+              "\"ap_password\":\"12345678\",\"confirm_ap_only\":true}", 200);
+    assert(wifi_saves == before + 5 && strlen(app.ap_ssid) == 32 && strlen(app.ap_password) == 8);
+}
+
+#define SCAN(body, wanted) request(WIFI_SCAN, body, "application/json", wanted)
+
+static void test_wifi_scan(void)
+{
+    unsigned before = wifi_saves;
+    assert(routes[WIFI_SCAN].handler && !scan_calls);
+    SCAN("", 400);
+    SCAN("[]", 400);
+    SCAN("{\"scan\":true}", 400);
+    request(WIFI_SCAN, "{}", "text/plain", 400);
+    assert(http_server_config_try_lock());
+    SCAN("{}", 500);
+    http_server_config_unlock();
+    voice_state = "ready";
+    SCAN("{}", 500);
+    voice_state = "connecting";
+    SCAN("{}", 500);
+    voice_state = "unknown";
+    SCAN("{}", 500);
+    voice_state = "error";
+    running_model = QR_DEFAULT_MODEL;
+    SCAN("{}", 500);
+    running_model = "";
+    voice_state = "disabled";
+    status_fail = true;
+    SCAN("{}", 500);
+    status_fail = false;
+    network_off = true;
+    SCAN("{}", 500);
+    network_off = false;
+    assert(!scan_calls);
+    SCAN("{}", 200);
+    assert(!strcmp(req.reply, "{\"networks\":[{\"ssid\":\"Guest\",\"rssi\":-44,\"secure\":true},"
+                             "{\"ssid\":\"Cafe \xe4\xb8\xad\",\"rssi\":-60,\"secure\":false},"
+                             "{\"ssid\":\"1234567890123456789012345678901\",\"rssi\":-70,\"secure\":false}]}"));
+    voice_state = "sleeping";
+    scan_mode = SCAN_ERROR;
+    SCAN("{}", 500);
+    scan_mode = SCAN_OVERRUN;
+    SCAN("{}", 500);
+    scan_mode = SCAN_EMPTY;
+    SCAN("{}", 200);
+    assert(!strcmp(req.reply, "{\"networks\":[]}"));
+    voice_state = "error";
+    SCAN("{}", 200);
+    voice_state = "unconfigured";
+    scan_mode = SCAN_FULL;
+    SCAN("{}", 200);
+    cJSON *root = cJSON_Parse(req.reply);
+    cJSON *networks = cJSON_GetObjectItemCaseSensitive(root, "networks");
+    assert(cJSON_IsArray(networks) && cJSON_GetArraySize(networks) == 12);
+    assert(strstr(req.reply, "AP23") && strstr(req.reply, "AP12") && !strstr(req.reply, "AP11"));
+    cJSON_Delete(root);
+    assert(scan_calls == 6 && before == wifi_saves && !commits && http_server_config_try_lock());
+    http_server_config_unlock();
+    voice_state = "standby";
 }
 
 #define PRIVATE_URL "https://bucket.example.org/owner.wav?sig=private-signature%2F123&expires=1"
-#define OWNER_FIELDS "\"enabled\":true,\"voice\":\"\",\"model\":\"" QR_VOICEPRINT_MODEL "\"," \
+#define OWNER_VOICE(VOICE) "\"enabled\":true,\"voice\":\"" VOICE "\",\"model\":\"" QR_VOICEPRINT_MODEL "\"," \
                      "\"vad_mode\":\"" QR_VOICEPRINT_VAD "\","
+#define OWNER_FIELDS OWNER_VOICE("")
 #define OWNER_FORM(EXTRA) "{" OWNER_FIELDS ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false" EXTRA "}"
 #define URL_FIELD ",\"voiceprint_url\":\"" PRIVATE_URL "\""
 
 static void test_voiceprint(void)
 {
     unsigned before = commits;
-    /* The current record explicitly chose Tina; only an exact V1 factory
-     * combination may map to Serena. The record must stay untouched. */
+    /* Even the old V1 factory combination keeps Tina, without a write. */
     GET(200);
     assert(strstr(req.reply, "\"voice\":\"Tina\""));
     strcpy(stored.voice + 64, "server_vad");
     fault = V1_BLOB;
     GET(200);
-    assert(strstr(req.reply, "\"voice\":\"Serena\"") && !strcmp(stored.voice, "Tina"));
+    assert(strstr(req.reply, "\"voice\":\"Tina\"") && !strcmp(stored.voice, "Tina"));
     assert(strstr(req.reply, "\"model\":\"" OMNI35 "\"") && !strcmp(stored.model, OMNI35));
     strcpy(stored.voice + 64, "semantic_vad");
     GET(200);
@@ -462,6 +623,11 @@ static void test_voiceprint(void)
          "\"api_key\":\"replacement\",\"clear_api_key\":false}", 400);
     POST(FORM("", "false"), 400);
     assert(commits == before + 3 && !strcmp(stored.voiceprint_url, PRIVATE_URL));
+    POST("{" OWNER_VOICE("Momo") ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false}", 400);
+    POST("{" OWNER_VOICE("longwan_v3.1") ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false}", 200);
+    assert(!strcmp(stored.voice, "longwan_v3.1") && !strcmp(stored.voiceprint_url, PRIVATE_URL));
+    POST("{" OWNER_VOICE("longanlingxi_v3.1") ENDPOINT "\"api_key\":\"\",\"clear_api_key\":false}", 200);
+    assert(!strcmp(stored.voice, "longanlingxi_v3.1") && !strcmp(stored.voiceprint_url, PRIVATE_URL));
     char body[3073], url[1025];
     memset(url, 'a', sizeof(url));
     memcpy(url, PRIVATE_URL, strlen(PRIVATE_URL));
@@ -489,8 +655,8 @@ static void test_voiceprint(void)
 
 static esp_err_t wifi_status(http_server_wifi_status_t *status)
 {
-    *status = (http_server_wifi_status_t){.ap_active = true, .ap_ip = "192.168.4.1"};
-    return ESP_OK;
+    *status = (http_server_wifi_status_t){.ap_active = !network_off, .ap_ip = "192.168.4.1"};
+    return status_fail ? ESP_ERR_INVALID_STATE : ESP_OK;
 }
 
 void http_server_json_add_string(cJSON *root, const char *key, const char *value)
@@ -504,13 +670,11 @@ bool http_server_qwen_tls_ready(void)
     return server_fault != FAIL_TLS;
 }
 
-static const char *running_model = "";
-
 const char *qr_status_get(char *state, size_t state_len, char *reason, size_t reason_len)
 {
     assert(!http_server_ctx()->storage_readonly);
-    snprintf(state, state_len, "standby");
-    snprintf(reason, reason_len, "offline");
+    snprintf(state, state_len, "%s", voice_state);
+    if (reason && reason_len) snprintf(reason, reason_len, "offline");
     return running_model;
 }
 
@@ -550,10 +714,12 @@ static void test_status(httpd_handle_t server, bool recovery)
     ++checks;
     if (server == &tls_server && !recovery) {
         assert(strstr(status.reply, "\"qwen_model\":\"\""));
+        assert(strstr(status.reply, "\"qwen_wifi_modes\":true"));
         assert(strstr(status.reply, "\"internal\":{\"total\":400000,\"free\":200000,\"min_free\":100000,\"largest\":50000}"));
         assert(strstr(status.reply, "\"psram\":{\"total\":16777216,\"free\":8388608,\"min_free\":4194304,\"largest\":2097152}"));
     } else {
         assert(!strstr(status.reply, "\"memory\"") && !strstr(status.reply, "\"qwen_model\""));
+        assert(!strstr(status.reply, "\"qwen_wifi_modes\""));
     }
     ++checks;
     ctx->storage_readonly = false;
@@ -600,6 +766,31 @@ static void test_workspace_and_runtime_model(void)
 static esp_err_t restart(void)
 {
     return ESP_OK;
+}
+
+static void test_voice_choices(void)
+{
+    unsigned before = commits;
+    POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Momo", WORKSPACE, "dummy-for-test", "false"), 200);
+    assert(!strcmp(stored.voice, "Momo") && !strcmp(stored.vad_mode, "semantic_vad"));
+    POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Cici", WORKSPACE, "", "false"), 200);
+    assert(!strcmp(stored.voice, "Cici"));
+    POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Tina", WORKSPACE, "", "false"), 200);
+    assert(!strcmp(stored.voice, "Tina"));
+    POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Serena", WORKSPACE, "", "false"), 400);
+    POST(MODEL_FORM("true", OMNI35, "Cici", PUBLIC_WS, "dummy-for-test", "false"), 400);
+    assert(commits == before + 3 && !strcmp(stored.voice, "Tina"));
+    POST(MODEL_FORM("true", OMNI35, "Momo", PUBLIC_WS, "dummy-for-test", "false"), 200);
+    assert(!strcmp(stored.voice, "Momo") && !strcmp(stored.model, OMNI35));
+    POST(MODEL_FORM("true", OMNI35, "Tina", PUBLIC_WS, "", "false"), 200);
+    assert(!strcmp(stored.voice, "Tina"));
+    /* Simulate a previously persisted voice no longer offered by the UI. */
+    strcpy(stored.voice, "Serena");
+    GET(200);
+    assert(strstr(req.reply, "\"voice\":\"Serena\"") && commits == before + 5);
+    POST(MODEL_FORM("true", OMNI35, "Serena", PUBLIC_WS, "", "false"), 200);
+    POST(MODEL_FORM("true", QR_DEFAULT_MODEL, "Serena", WORKSPACE, "dummy-for-test", "false"), 400);
+    assert(commits == before + 6 && !strcmp(stored.voice, "Serena") && !strcmp(stored.model, OMNI35));
 }
 
 static void test_server_lifecycle(void)
@@ -668,17 +859,20 @@ int main(void)
     assert(http_server_register_qwen_routes(NULL) == ESP_ERR_INVALID_ARG);
     ++checks;
     assert(http_server_register_qwen_routes(&plain_server) == ESP_ERR_INVALID_ARG);
-    assert(!routes[HTTP_GET].handler && !routes[HTTP_POST].handler && !routes[WIFI_POST].handler);
+    assert(!routes[HTTP_GET].handler && !routes[HTTP_POST].handler && !routes[WIFI_POST].handler &&
+           !routes[WIFI_SCAN].handler);
     ++checks;
     assert(http_server_register_qwen_routes(&tls_server) == ESP_OK);
     ++checks;
     GET(200);
     assert(strstr(req.reply, "\"enabled\":false") && !strstr(req.reply, "****"));
     assert(strstr(req.reply, "\"model\":\"qwen3.8-omni-flash-realtime\""));
-    assert(strstr(req.reply, QR_DEFAULT_WS_URL) && strstr(req.reply, "\"voice\":\"Serena\"") &&
-           strstr(req.reply, "\"vad_mode\":\"server_vad\""));
+    assert(strstr(req.reply, QR_DEFAULT_WS_URL) && strstr(req.reply, "\"voice\":\"Momo\"") &&
+           strstr(req.reply, "\"vad_mode\":\"semantic_vad\""));
     test_diagnostics();
     test_wifi();
+    test_wifi_modes();
+    test_wifi_scan();
     POST(OMNI38_FORM("true", PUBLIC_WS, "dummy-for-test", "false"), 400);
     assert(!has_record && !commits);
     POST(FORM("dummy-for-test", "false"), 200);
@@ -760,6 +954,7 @@ int main(void)
     }
     test_voiceprint();
     test_workspace_and_runtime_model();
+    test_voice_choices();
     printf("Qwen HTTP/NVS: %u/%u checks PASS, %u commits\n", checks, checks, commits);
     return 0;
 }

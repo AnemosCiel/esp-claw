@@ -218,7 +218,7 @@ const App: Component = () => {
               >
                 <Match when={dedicatedQwen()}>
                   <main class="h-screen overflow-auto">
-                    <div class="max-w-5xl mx-auto w-full p-4 sm:p-6">
+                    <div class="max-w-[1180px] mx-auto w-full sm:p-4">
                       <Suspense fallback={<div class="p-6">{t('statusLoading')}</div>}>
                         <QwenPage
                           onRestartRequest={(wifiChange) => void handleRestartRequest({ reloadOnSuccess: true, wifiChange })}

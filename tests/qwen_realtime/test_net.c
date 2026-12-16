@@ -544,6 +544,7 @@ static void update(void)
     CHECK(!qr_session_update(message, 10, advanced, "Tina", "semantic_vad", ""));
     CHECK(!qr_session_update(message, sizeof(message), advanced, "Tina\"", "semantic_vad", ""));
     CHECK(!qr_session_update(message, sizeof(message), advanced, "Tina", "manual", ""));
+    CHECK(!qr_session_update(message, sizeof(message), standard, "Cici", "server_vad", ""));
     CHECK(!qr_session_update(message, sizeof(message), NULL, "Tina", "server_vad", ""));
     CHECK(qr_session_update(message, sizeof(message), advanced, "Tina", "semantic_vad", ""));
     cJSON *root = cJSON_Parse(message);
@@ -568,6 +569,17 @@ static void update(void)
     ASSERT_STR(out, "type", "pcm");
     CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == 24000);
     cJSON_Delete(root);
+    const char *voices[] = {"Momo", "Cici"};
+    for (size_t i = 0; i < sizeof(voices) / sizeof(*voices); ++i) {
+        CHECK(qr_session_update(message, QR_UPDATE_CAP, advanced, voices[i], "semantic_vad", ""));
+        root = cJSON_Parse(message);
+        session = ITEM(root, "session");
+        ASSERT_STR(session, "voice", voices[i]);
+        ASSERT_STR(ITEM(ITEM(session, "audio"), "output"), "voice", voices[i]);
+        ASSERT_STR(ITEM(session, "turn_detection"), "type", "semantic_vad");
+        CHECK(!ITEM(ITEM(session, "turn_detection"), "voiceprint_audio_urls"));
+        cJSON_Delete(root);
+    }
     CHECK(qr_session_update(message, QR_UPDATE_CAP, standard, "Tina", "server_vad", ""));
     root = cJSON_Parse(message);
     session = ITEM(root, "session");
@@ -575,7 +587,9 @@ static void update(void)
     ASSERT_STR(ITEM(session, "turn_detection"), "type", "server_vad");
     CHECK(cJSON_GetNumberValue(ITEM(ITEM(session, "turn_detection"), "silence_duration_ms")) == 650);
     CHECK(!ITEM(ITEM(session, "turn_detection"), "idle_timeout_ms"));
-    CHECK(strstr(cJSON_GetStringValue(ITEM(session, "instructions")), "达妮娅"));
+    const char *instructions = cJSON_GetStringValue(ITEM(session, "instructions"));
+    CHECK(instructions && strstr(instructions, "茉兔") && strstr(instructions, "Momo"));
+    CHECK(!strstr(instructions, "达妮娅") && !strstr(instructions, "漂泊者"));
     cJSON *tools = ITEM(session, "tools");
     CHECK(cJSON_GetArraySize(tools) == 2);
     ASSERT_STR(cJSON_GetArrayItem(tools, 0), "type", "function");
@@ -823,6 +837,49 @@ static void finish_turn(qr_session_t *s, const char *status, qr_action_t action)
 static bool dispatch(qr_session_t *s)
 {
     return qr_dispatch_tools(s, fake_light, fake_send, &light_calls);
+}
+
+static void local_interrupt(void)
+{
+    qr_session_t s = {.phase = QR_READY};
+    const char *color = "{\"red\":1,\"green\":2,\"blue\":3}";
+    new_turn(&s, "protected");
+    s.input_blocked = true;
+    receive(&s, speech, QR_IGNORE, NULL);
+    receive(&s, quiet, QR_IGNORE, NULL);
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"unsolicited\"}}", QR_IGNORE, NULL);
+    CHECK(s.active && !s.speaking && s.tools_allowed && !strcmp(s.response_id, "protected"));
+    call_event(&s, "protected", "light", "set_light", color, QR_IGNORE);
+    call_event(&s, "protected", "sleep", "end_conversation", "{}", QR_IGNORE);
+    CHECK(s.call_count == 2);
+    CHECK(qr_session_interrupt(&s));
+    CHECK(!qr_session_interrupt(&s)); // no second cancel
+    CHECK(!s.active && !s.tools_allowed && !s.call_count && !dispatch(&s));
+    receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"protected\",\"delta\":\"AQA=\"}",
+            QR_IGNORE, NULL);
+    call_event(&s, "protected", "late_sleep", "end_conversation", "{}", QR_IGNORE);
+    finish_turn(&s, "completed", QR_IGNORE);
+    receive(&s, speech, QR_IGNORE, NULL); // while ready cue plays
+    s.input_blocked = false;
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"tail\"}}", QR_IGNORE, NULL);
+    new_turn(&s, "next");
+    CHECK(!s.wait_for_speech && s.active && s.tools_allowed);
+    receive(&s, "{\"type\":\"response.done\",\"response\":{\"id\":\"protected\",\"status\":\"cancelled\"}}",
+            QR_IGNORE, NULL);
+    CHECK(s.active && !strcmp(s.response_id, "next"));
+    receive(&s, "{\"type\":\"response.audio.done\",\"response_id\":\"next\"}", QR_FINISH, NULL);
+    s.input_blocked = true;
+    receive(&s, speech, QR_IGNORE, NULL); // still draining
+    call_event(&s, "next", "pending", "set_light", color, QR_IGNORE);
+    finish_turn(&s, "completed", QR_TOOLS);
+    CHECK(!qr_session_interrupt(&s)); // done already arrived, only local tail remained
+    CHECK(!dispatch(&s) && !s.call_count && !light_calls && !resume_calls);
+    s.input_blocked = false;
+    new_turn(&s, "text_only");
+    finish_turn(&s, "completed", QR_FINISH);
+    CHECK(!s.active);
+    qr_session_reset(&s, "qwen3.8-omni-flash-realtime", false);
+    CHECK(!s.input_blocked && !s.wait_for_speech && !s.active && !s.call_count);
 }
 
 static void tool_flow(void)
@@ -1270,6 +1327,7 @@ int main(void)
     output_rates();
     protocol();
     inactivity();
+    local_interrupt();
     tool_flow();
     tool_errors();
     voice_update();

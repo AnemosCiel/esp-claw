@@ -118,11 +118,13 @@ bool qr_session_update(char *dst, size_t cap, const char *model, const char *voi
     // 3.5 uses session.voice and mono PCM by default. Only 3.8 documents
     // the channel layout fields and the nested output voice.
     const bool omni38 = !strncmp(model, "qwen3.8-", sizeof("qwen3.8-") - 1);
+    if (!omni38 && !strcmp(voice, "Cici")) {
+        return false;
+    }
     const char *layout = omni38 ? ",\"sample_format\":\"s16le\",\"channels\":1,"
                                   "\"packing\":\"interleaved\",\"channel_layout\":\"mono\"" : "";
     static const char persona[] =
-        "你是《鸣潮》的达妮娅，拉海洛星炬学院虚质科学部的学生。"
-        "用温柔轻盈、略慵懒的年轻女声，自然地说中文。活泼俏皮，偶尔神秘，喜欢泡泡，偶尔称对方为漂泊者。"
+        "你叫茉兔，英文名 Momo，是用户的语音助手。用温暖自然的中文和对方聊天，认真倾听，适时回应。"
         "每次简短回答一两句，不朗读动作、旁白或工具名。"
         "只在对方明确要求时使用工具。听到就聊到这吧、关机、休息吧、先这样吧等结束对话的意思，"
         "直接调用end_conversation，不再说话。关灯只调用set_light，三个分量都为零。"
@@ -458,6 +460,20 @@ static qr_action_t server_error(const cJSON *root)
     return QR_SERVER_ERROR; // Do not log arbitrary error strings or reflected headers.
 }
 
+bool qr_session_interrupt(qr_session_t *s)
+{
+    bool cancel = s->active;
+    s->active = false;
+    s->speaking = false;
+    s->awaiting_reply = false;
+    s->tools_allowed = false;
+    s->user_turn = false;
+    s->call_count = 0;
+    s->wait_for_speech = true;
+    // Keep recent response and call IDs so a replay cannot reclaim this turn.
+    return cancel;
+}
+
 static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char *type, qr_event_t *event)
 {
     const cJSON *response = cJSON_GetObjectItemCaseSensitive(root, "response");
@@ -466,7 +482,8 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         if (!unique_fields(response) || !id || !*id || strlen(id) >= sizeof(s->response_id)) {
             return QR_INVALID;
         }
-        if (s->voiceprint && !s->user_turn && !s->awaiting_reply) {
+        if (s->wait_for_speech || ((s->voiceprint || s->input_blocked) &&
+                                   !s->user_turn && !s->awaiting_reply)) {
             return QR_IGNORE;
         }
         const unsigned history = sizeof(s->recent_responses) / sizeof(s->recent_responses[0]);
@@ -479,6 +496,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         s->next_response = (s->next_response + 1) % history;
         strcpy(s->response_id, id);
         s->active = true;
+        s->speaking = false;
         s->audio_finished = false;
         s->call_count = 0;
         s->tools_allowed = s->user_turn;
@@ -616,6 +634,12 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     if (s->phase != QR_READY) {
         return QR_IGNORE;
     }
+    // Delayed server VAD events must not kill buffered local playback or
+    // authorize tool calls. Both edges belong to the protected interval.
+    if (s->input_blocked && (equals(type, "input_audio_buffer.speech_started") ||
+                             equals(type, "input_audio_buffer.speech_stopped"))) {
+        return QR_IGNORE;
+    }
     if (equals(type, "input_audio_buffer.speech_started")) {
         if (s->voiceprint) {
             const char *id = field(root, "item_id");
@@ -644,6 +668,7 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
             return QR_IGNORE; // smart_turn_v2 retracted this provisional turn
         }
         s->user_turn = true;
+        s->wait_for_speech = false;
         return QR_SPEECH_END;
     }
     if (equals(type, "conversation.item.input_audio_transcription.completed")) {

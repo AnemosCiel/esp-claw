@@ -10,5 +10,5 @@ typedef struct qr_wake *qr_wake_handle_t;
 
 // One boot-lifetime ESP-SR model registry. Only the wake worker runs inference.
 esp_err_t qr_wake_open(qr_wake_handle_t *out, size_t *chunk);
-bool qr_wake_detect(qr_wake_handle_t wake, int16_t *mono, bool reset);
+bool qr_wake_detect(qr_wake_handle_t wake, int16_t *mono, bool reset, bool interrupt);
 void qr_wake_close(qr_wake_handle_t wake);

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -210,6 +211,8 @@ def host_tally(name, result):
     # A soak line reports balanced cJSON allocations, not test assertions.
     formats = {
         "audio": r"audio: {} PASS",
+        "ack": r"ack: {} checks PASS",
+        "render_ack": r"render_ack: {} checks PASS",
         "config": r"Qwen config: {} checks PASS",
         "app_config": r"app_config: {} checks PASS",
         "config_api": r"Qwen HTTP/NVS: {} checks PASS, [0-9]+ commits",
@@ -256,6 +259,10 @@ def host():
         run(f"compile_{name}", [*common, TEST / f"test_{name}.c", *args, "-o", exe], env=env)
         result = run(f"test_{name}", [exe], env=env)
         counts[name] = host_tally(name, result)
+    ack = run("test_ack", [PY, "-B", TEST / "test_ack.py", cc.resolve()], env=env)
+    counts["ack"] = host_tally("ack", ack)
+    rendered = run("test_render_ack", [PY, "-B", TEST / "test_render_ack.py"], env=env)
+    counts["render_ack"] = host_tally("render_ack", rendered)
     REPORT["host_checks_passed"] = sum(counts.values())
 
 
@@ -384,6 +391,30 @@ def verify_embedded_eq(app_path):
     REPORT["embedded_voice_eq"] = matched
 
 
+def verify_embedded_ack(app_path):
+    audio = QR / "audio"
+    recordings = [(voice, event) for voice in ("Momo", "Cici", "Tina") for event in ("wake", "interrupt")]
+    bundle = (BUILD / "esp-idf/qwen_realtime/qr_ack.bin").read_bytes()
+    expected = runpy.run_path(str(audio / "pack_ack.py"))["build"](audio / "ack")
+    require(bundle == expected and len(bundle) <= 61440, "Missing, stale or oversized local acknowledgments")
+    require(bundle.startswith(b"QRA1") and len(bundle) >= 16, "Firmware requires six official acknowledgments")
+    clips = []
+    pos = 16
+    for (voice, event), samples in zip(recordings, struct.unpack_from("<6H", bundle, 4)):
+        digest = hashlib.sha256((audio / "ack" / f"{voice}-{event}.wav").read_bytes()).hexdigest()
+        require(1280 <= samples <= 19200, "Invalid acknowledgment duration")
+        size = ((samples + 255) // 256) * 132
+        clips.append(dict(voice=voice, event=event, samples=samples, size_bytes=size,
+                          wav_sha256=digest, sha256=hashlib.sha256(bundle[pos:pos + size]).hexdigest()))
+        pos += size
+    require(len(clips) == 6 and pos == len(bundle), "Incomplete or trailing acknowledgment data")
+    offset = app_path.read_bytes().find(bundle)
+    require(offset >= 0, "Missing embedded acknowledgment pack")
+    REPORT["embedded_ack"] = dict(offset_bytes=offset, size_bytes=len(bundle),
+                                  sha256=hashlib.sha256(bundle).hexdigest(), clip_count=len(clips),
+                                  clips=clips, fallback_tone_ms=80)
+
+
 def verify_embedded_wake(app_path):
     bundle = (BUILD / "esp-idf/qwen_realtime/qr_mn7.z").read_bytes()
     app = app_path.read_bytes()
@@ -399,7 +430,8 @@ def verify_embedded_wake(app_path):
     require(stream.eof and not stream.unused_data and len(raw) == size, "Wake model length mismatch")
     source = ESP_SR / "model/multinet_model"
     expected = {f"mn7_cn/{p.name}": p.read_bytes() for p in (source / "mn7_cn").iterdir() if p.is_file()}
-    expected["fst/commands_cn.txt"] = b"1,da ni ya\n\0"
+    # Independent of the packer: all five IDs and phrases, a terminating NUL and word alignment.
+    expected["fst/commands_cn.txt"] = b"1,mo tu\n2,mo mo\n3,deng yi xia\n4,zan ting\n5,ting yi xia\n\0"
     require(struct.unpack_from("<I", raw)[0] == 2, "Unexpected wake model count")
     pos, ranges, hashes = 4, [], {}
     for _ in range(2):
@@ -422,7 +454,9 @@ def verify_embedded_wake(app_path):
     require(not expected and pos == size, "Incomplete embedded wake model")
     REPORT["embedded_wake"] = dict(offset_bytes=offset, size_bytes=len(bundle), sha256=digest,
                                    compressed_bytes=packed, uncompressed_bytes=size,
-                                   commands=[dict(id=1, phrase="da ni ya")],
+                                   commands=[dict(id=1, phrase="mo tu"), dict(id=2, phrase="mo mo"),
+                                             dict(id=3, phrase="deng yi xia"), dict(id=4, phrase="zan ting"),
+                                             dict(id=5, phrase="ting yi xia")],
                                    uncompressed_sha256=hashlib.sha256(raw).hexdigest(), files=hashes)
 
 
@@ -622,6 +656,8 @@ def inspect_build():
     binary = artifact(app_path)
     with step("verify_embedded_wake"):
         verify_embedded_wake(app_path)
+    with step("verify_embedded_ack"):
+        verify_embedded_ack(app_path)
     with step("verify_embedded_voice_eq"):
         verify_embedded_eq(app_path)
     with step("verify_embedded_frontend"):
@@ -664,7 +700,7 @@ def package(names):
     for image in REPORT["flash_images"]:
         require(artifact(folder / image["path"])["sha256"] == image["sha256"], "Image changed after validation")
     manifest = {k: REPORT[k] for k in ("project", "target", "board", "idf_version", "git_head",
-                                      "git_dirty", "timestamp", "flash_images", "embedded_wake",
+                                      "git_dirty", "timestamp", "flash_images", "embedded_wake", "embedded_ack",
                                       "embedded_voice_eq", "embedded_frontend", "resource_budget",
                                       "static_psram", "realtime_allocations")}
     manifest.update(profile=REPORT["runtime"]["profile"],
@@ -683,16 +719,20 @@ def package(names):
         "Only if they match, enter Wi-Fi settings, your Beijing workspace ID and its matching Bailian API key.\n"
         "首次配置默认 qwen3.8-omni-flash-realtime。核对证书后填写北京业务空间 ID 和匹配的百炼 API Key。\n"
         "已有配置保留原模型。切换业务空间地址须重新输入密钥，重启后在 HTTPS 页核对当前模型。\n"
-        "保存并启用语音后设备自动重启。待机时在本地识别“达妮娅”，不上传麦克风音频。\n"
-        "喊“达妮娅”，听到提示音后再说话。对话连接就绪后会持续上传麦克风音频，可连续聊天。\n"
+        "保存并启用语音后设备自动重启。待机时只做本地唤醒识别，不上传麦克风音频。\n"
+        "说“茉兔”或“Momo”（按普通话 mo mo 发音），听完“在哦”再开口。仅聆听时上传麦克风音频。\n"
+        "回答时不上传麦克风音频。说“等一下”“暂停”或“停一下”可在本地打断，听完“你说”再开口。\n"
+        f"固件预制反馈语音 {REPORT['embedded_ack']['clip_count']} 条。没有匹配音色时使用 80 毫秒短提示音。\n"
         "试说“把灯改成蓝色”。说“就聊到这吧”“关机”或停止交谈 30 秒会断开并回到本地待机。\n"
-        "内置达妮娅调音只对百炼女声 Serena 和徐小俏应用板端均衡。安装包不包含参考录音。\n"
-        "上行固定 16 kHz。Qwen 3.5 Omni 请求 16 kHz 下行，Qwen Audio 3.1 默认按 24 kHz 接收，下行按会话确认值处理。\n"
-        "保留配置升级时，仅 V1 的北京通用地址、3.5 Omni Flash、server_vad、Tina 整套旧默认在读取时于内存中改用 Serena。\n"
-        "V2 显式选择不变。重新保存会写入 V2，旧固件无法直接读取，请在升级前备份。\n"
+        "新配置默认 Momo 和 semantic_vad，可改用 server_vad。Momo、Tina 和仅限 3.8 的 Cici 均不套用板端音色均衡。\n"
+        "上行固定 16 kHz。Qwen 3.5 Omni 请求 16 kHz 下行，3.8 Omni 和 Audio 3.1 默认按 24 kHz 接收，以会话确认值为准。\n"
+        "已有 V1 和 V2 配置保留原音色和断句模式。重新保存会写入 V2，旧固件无法直接读取，请在升级前备份。\n"
         "可选 Qwen Audio 本人声纹模式需要填写官方服务可访问的 HTTPS 本人录音链接。\n"
-        "云端会读取该录音，唤醒后周围声音仍会上传供云端筛选。声纹模式失败时不会自动降级为普通对话。\n"
-        "New setups default to Qwen 3.8 Omni Flash Realtime and require a workspace-specific WSS endpoint.\n"
+        "云端会读取该录音，聆听时周围声音仍会上传供云端筛选。声纹模式失败时不会自动降级为普通对话。\n"
+        "New setups use Qwen 3.8 Omni Flash Realtime, Momo and semantic_vad. Use a workspace-specific WSS endpoint.\n"
+        "Wake locally with Mandarin mo tu or mo mo. Wait for the local reply (在哦) to finish.\n"
+        "Mic uploads pause during replies. Say deng yi xia, zan ting or ting yi xia, then wait for 你说.\n"
+        "Voices without matching recordings use a short tone for both cues.\n"
         "Existing settings keep their model. Re-enter the key when changing hosts, then restart and check\n"
         "the current model on the HTTPS page.\n",
         encoding="utf-8")

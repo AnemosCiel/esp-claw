@@ -25,4 +25,16 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
         DEPENDS "${pack_script}" "${sr_dir}/model/pack_model.py" "${sr_dir}/LICENSE" ${wake_files}
         VERBATIM)
     target_add_binary_data(${COMPONENT_LIB} "${wake_bin}" BINARY)
+
+    # Including the file list in the command invalidates a stale package when
+    # an input is removed, even if the entire optional set disappears.
+    set(ack_dir "${CMAKE_CURRENT_SOURCE_DIR}/audio/ack")
+    set(ack_script "${CMAKE_CURRENT_SOURCE_DIR}/audio/pack_ack.py")
+    set(ack_bin "${CMAKE_CURRENT_BINARY_DIR}/qr_ack.bin")
+    file(GLOB ack_files CONFIGURE_DEPENDS "${ack_dir}/*")
+    add_custom_command(OUTPUT "${ack_bin}"
+        COMMAND "${python}" -B "${ack_script}" "${ack_dir}" "${ack_bin}" ${ack_files}
+        DEPENDS "${ack_script}" ${ack_files}
+        VERBATIM)
+    target_add_binary_data(${COMPONENT_LIB} "${ack_bin}" BINARY)
 endif()

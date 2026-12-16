@@ -5,6 +5,7 @@
 #include <string.h>
 #include "qr_audio_dsp.h"
 #include "qr_pcm_layout.h"
+#include "qr_wake_words.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static unsigned checks;
@@ -35,7 +36,7 @@ static void check_voice_filter(void)
     qr_voice_filter(&test, &state, impulse, COUNT(impulse));
     CHECK(!memcmp(impulse, expected, sizeof(expected)));
 
-    const char *bypass[] = {NULL, "", "Tina", "Serena ", "serena", "xuxiaoqiao_v3.10", "custom"};
+    const char *bypass[] = {NULL, "", "Momo", "Cici", "Tina", "Serena ", "serena", "xuxiaoqiao_v3.10", "custom"};
     const int16_t raw[] = {INT16_MIN, -1, 0, 1, INT16_MAX};
     qr_voice_state_t saved = state;
     for (size_t i = 0; i < COUNT(bypass); ++i) {
@@ -315,6 +316,24 @@ static void check_reference(void)
     CHECK(!qr_above_threshold(extrema, 0, 0));
 }
 
+static void check_wake_words(void)
+{
+    const char *phrases[] = {"mo tu", "mo mo", "deng yi xia", "zan ting", "ting yi xia"};
+    CHECK(QR_WAKE_WORD_COUNT == COUNT(phrases));
+    for (int i = 0; i < QR_WAKE_WORD_COUNT; ++i) {
+        int id = i + 1;
+        CHECK(qr_wake_words[i].id == id && !strcmp(qr_wake_words[i].syllables, phrases[i]));
+        CHECK(qr_wake_matches(1, &id, false) == (i < 2));
+        CHECK(qr_wake_matches(1, &id, true) == (i >= 2));
+    }
+    CHECK(!qr_wake_matches(1, NULL, true));
+    CHECK(!qr_wake_matches(0, (int[]){1}, false));
+    CHECK(!qr_wake_matches(1, (int[]){0}, false));
+    CHECK(!qr_wake_matches(1, (int[]){6}, true));
+    CHECK(!qr_wake_matches(2, (int[]){3, 1}, false));
+    CHECK(!qr_wake_matches(2, (int[]){1, 5}, true));
+}
+
 static void check_wake_queue(void)
 {
     int16_t storage[7], out[5];
@@ -343,6 +362,81 @@ static void check_wake_queue(void)
     CHECK(!q.pending && !qr_wake_latch(&q, q.epoch));
     qr_wake_reset(&q, true);
     CHECK(!qr_wake_latch(&q, epoch) && qr_wake_latch(&q, q.epoch));
+}
+
+static void check_mic_gate(void)
+{
+    int16_t storage[8], out[8];
+    int16_t clean[] = {10, 20, 30, 40, 50};
+    qr_pcm_ring_t up = {.pcm = storage, .capacity = COUNT(storage)};
+    qr_mic_gate_t gate = {0};
+    CHECK(!qr_mic_can_send(&gate, gate.epoch));
+    qr_mic_switch(&gate, QR_MIC_HOLD, &up);
+    CHECK(!qr_mic_release(&gate, true, false, false, 0, 1)); // wake cue
+    CHECK(qr_mic_release(&gate, false, false, false, 0, 2));
+    uint32_t first = gate.epoch;
+    CHECK(qr_mic_can_send(&gate, first));
+    CHECK(qr_pcm_write(&up, clean, COUNT(clean)));
+    // A captured half frame, a dequeued TX frame and a queued frame all expire.
+    qr_mic_switch(&gate, QR_MIC_ANSWER, &up);
+    CHECK(!up.count && !qr_mic_can_send(&gate, first));
+    CHECK(!qr_mic_can_send(&gate, gate.epoch));
+    CHECK(!qr_mic_release(&gate, false, false, false, 0, 3)); // prebuffer or starvation
+    CHECK(!qr_mic_accept_vad(&gate, 4));
+    gate.mode = QR_MIC_DRAIN;
+    uint32_t in_flight = gate.epoch;
+    CHECK(!qr_mic_release(&gate, true, false, false, 0, 5));  // queued or RX DMA
+    CHECK(!qr_mic_release(&gate, false, true, false, 0, 6));  // in-flight I2S
+    CHECK(!qr_mic_release(&gate, false, false, true, 0, 7));  // PA drain
+    CHECK(!qr_mic_release(&gate, false, false, false, 9, 8)); // AEC residual
+    CHECK(qr_mic_release(&gate, false, false, false, 9, 9));
+    CHECK(!qr_mic_can_send(&gate, first) && !qr_mic_can_send(&gate, in_flight));
+    CHECK(!qr_mic_accept_vad(&gate, 8) && qr_mic_accept_vad(&gate, 9));
+    CHECK(qr_mic_can_send(&gate, gate.epoch) && !qr_pcm_read(&up, out, COUNT(out)));
+
+    qr_wake_queue_t local = {.ring = {.pcm = storage, .capacity = COUNT(storage)}};
+    qr_wake_reset(&local, true);
+    qr_mic_switch(&gate, QR_MIC_ANSWER, &up);
+    uint32_t stale = local.epoch;
+    qr_wake_push_mono(&local, clean, COUNT(clean));
+    qr_wake_push_mono(&local, clean, COUNT(clean)); // reset on missed inference
+    CHECK(!qr_wake_latch(&local, stale));
+    CHECK(qr_pcm_read(&local.ring, out, COUNT(out)) == COUNT(clean));
+    CHECK(!memcmp(out, clean, sizeof(clean)));
+    uint32_t hit = local.epoch;
+    CHECK(qr_wake_latch(&local, hit) && !qr_wake_latch(&local, hit));
+    qr_mic_switch(&gate, QR_MIC_STOPPED, &up);
+    CHECK(!qr_mic_release(&gate, false, false, false, 0, 10));
+    qr_mic_switch(&gate, QR_MIC_CANCELLING, &up);
+    CHECK(!qr_mic_release(&gate, false, false, false, 0, 11));
+    qr_mic_switch(&gate, QR_MIC_HOLD, &up);
+    CHECK(!qr_mic_release(&gate, true, false, false, 0, 12)); // interrupt cue
+    CHECK(qr_mic_release(&gate, false, false, false, 13, 13));
+    CHECK(!qr_mic_can_send(&gate, first) && qr_mic_can_send(&gate, gate.epoch));
+
+    // A completed command may still be revoked before its audio drains. Never
+    // send a frame between drain completion and sleep or a light-tool followup.
+    qr_mic_switch(&gate, QR_MIC_DRAIN, &up);
+    gate.tool_pending = true;
+    CHECK(qr_mic_release(&gate, false, false, false, 0, 14));
+    CHECK(gate.tool_pending && !qr_mic_can_send(&gate, gate.epoch));
+    CHECK(!qr_mic_accept_vad(&gate, 14));
+    qr_mic_switch(&gate, QR_MIC_HOLD, &up);
+    CHECK(!gate.tool_pending && qr_mic_release(&gate, false, false, false, 0, 15));
+    CHECK(qr_mic_can_send(&gate, gate.epoch));
+    qr_mic_switch(&gate, QR_MIC_DRAIN, &up);
+    gate.tool_pending = true;
+    qr_mic_switch(&gate, QR_MIC_STOPPED, &up);
+    CHECK(!gate.tool_pending && !qr_mic_can_send(&gate, gate.epoch));
+
+    uint32_t previous = gate.epoch;
+    qr_mic_switch(&gate, QR_MIC_OFFLINE, &up);
+    qr_wake_reset(&local, true);
+    CHECK(!qr_wake_latch(&local, hit));
+    CHECK(!qr_mic_can_send(&gate, previous));
+    qr_mic_switch(&gate, QR_MIC_HOLD, &up);
+    CHECK(qr_mic_release(&gate, false, false, false, 0, 16));
+    CHECK(!qr_mic_can_send(&gate, previous) && qr_mic_can_send(&gate, gate.epoch));
 }
 
 static void check_ready_cue(void)
@@ -888,7 +982,9 @@ int main(void)
     }
     check_voice_filter();
     check_voice_profiles();
+    check_wake_words();
     check_wake_queue();
+    check_mic_gate();
     check_ready_cue();
     check_audio_health();
     check_stream_resampling();

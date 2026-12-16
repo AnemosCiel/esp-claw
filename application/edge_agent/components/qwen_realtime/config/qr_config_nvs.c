@@ -26,16 +26,8 @@ static bool decode_record(qr_config_t *out, size_t size)
     } else if (size != sizeof(*out)) {
         return false;
     }
-    if (!qr_config_valid(out)) return false;
-    /* Only the original V1 factory combination follows the new voice.
-     * Never write during load, or reinterpret an explicit V2 selection. */
-    if (size == V1_SIZE && !strcmp(out->voice, "Tina") &&
-        !strcmp(out->vad_mode, "server_vad") &&
-        !strcmp(out->model, "qwen3.5-omni-flash-realtime") &&
-        !strcmp(out->ws_url, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-flash-realtime")) {
-        strcpy(out->voice, QR_DEFAULT_VOICE);
-    }
-    return true;
+    /* Both layouts preserve the original voice, including V1 Tina. */
+    return qr_config_valid(out);
 }
 
 esp_err_t qr_config_load(qr_config_t *out)

@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pack optional official wake/interrupt WAVs as independently seekable IMA blocks."""
+
+from bisect import bisect_left
+from pathlib import Path
+import struct
+import sys
+import wave
+
+
+NAMES = tuple(f"{voice}-{event}.wav" for voice in ("Momo", "Cici", "Tina")
+              for event in ("wake", "interrupt"))
+FRAME = 256
+MAX_BYTES = 60 * 1024
+STEPS = (
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
+    598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
+    2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
+    6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+    18500, 20350, 22385, 24623, 27086, 29794, 32767,
+)
+ADJUST = (-1, -1, -1, -1, 2, 4, 6, 8)
+
+
+def read_pcm(path: Path) -> tuple:
+    if not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError(f"{path.name}: expected a WAV file of at most 64 KiB")
+    with wave.open(str(path), "rb") as wav:
+        n = wav.getnframes()
+        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (1, 2, 16000, "NONE"):
+            raise ValueError(f"{path.name}: expected mono PCM16 at 16000 Hz")
+        if not 1280 <= n <= 19200:
+            raise ValueError(f"{path.name}: expected 80–1200 ms")
+        data = wav.readframes(n + 1)
+    if len(data) != 2 * n:
+        raise ValueError(f"{path.name}: malformed or truncated PCM")
+    samples = struct.unpack(f"<{n}h", data)
+    # Reject silence and DC-only recordings. Integer variance is deterministic.
+    if n * sum(x * x for x in samples) - sum(samples) ** 2 < (32 * n) ** 2:
+        raise ValueError(f"{path.name}: silent recording")
+    return samples
+
+
+def encode_block(samples: tuple) -> bytes:
+    # The first PCM sample and initial step index are local to this block.
+    # 255 low-nibble-first codes follow, with a zero high nibble at the end.
+    predictor = samples[0]
+    index = min(88, bisect_left(STEPS, abs(samples[1] - predictor))) if len(samples) > 1 else 0
+    block = bytearray(132)
+    struct.pack_into("<hB", block, 0, predictor, index)
+    for i, sample in enumerate(samples[1:]):
+        delta = abs(sample - predictor)
+        code = 8 if sample < predictor else 0
+        step = STEPS[index]
+        change = step >> 3
+        for bit in (4, 2, 1):
+            if delta >= step:
+                delta -= step
+                change += step
+                code |= bit
+            step >>= 1
+        predictor = max(-32768, min(32767, predictor + (-change if code & 8 else change)))
+        index = max(0, min(88, index + ADJUST[code & 7]))
+        block[4 + i // 2] |= code << (4 * (i % 2))
+    return bytes(block)
+
+
+def build(source: Path) -> bytes:
+    names = {p.name for p in source.iterdir()} if source.exists() else set()
+    if not names:
+        return b"QRA0"
+    if names != set(NAMES):
+        raise ValueError("Expected exactly the six official acknowledgement WAV names: " + ", ".join(NAMES))
+    clips = [read_pcm(source / name) for name in NAMES]
+    if len(set(clips)) != len(clips):
+        raise ValueError("Identical PCM reused across voices or events")
+    package = bytearray(struct.pack("<4s6H", b"QRA1", *(len(clip) for clip in clips)))
+    for clip in clips:
+        for i in range(0, len(clip), FRAME):
+            package.extend(encode_block(clip[i:i + FRAME]))
+    if len(package) > MAX_BYTES:
+        raise ValueError("Acknowledgement package exceeds 60 KiB")
+    return bytes(package)
+
+
+if __name__ == "__main__":
+    directory, output = map(Path, sys.argv[1:3])
+    payload = build(directory)
+    Path(output).write_bytes(payload)
+    print("Acknowledgements: tone fallback" if payload == b"QRA0" else
+          f"Acknowledgements: six clips, {len(payload)} bytes in flash")

@@ -70,7 +70,9 @@ static esp_err_t status_handler(httpd_req_t *req)
     const char *model = qr_status_get(state, sizeof(state), reason, sizeof(reason));
     http_server_json_add_string(root, "qwen_state", state);
     http_server_json_add_string(root, "qwen_reason", reason);
-    if (httpd_get_global_transport_ctx(req->handle) && !cJSON_AddStringToObject(root, "qwen_model", model)) {
+    if (httpd_get_global_transport_ctx(req->handle) &&
+        (!cJSON_AddStringToObject(root, "qwen_model", model) ||
+         !cJSON_AddBoolToObject(root, "qwen_wifi_modes", true))) {
         cJSON_Delete(root);
         return httpd_resp_send_500(req);
     }

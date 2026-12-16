@@ -22,11 +22,6 @@ config QR_AEC_DELAY_MS
     range 0 160
     default 80
 
-config QR_AEC_RESIDUAL_THRESHOLD
-    int "Far-end residual gate (mean absolute PCM16 amplitude)"
-    range 0 32767
-    default 120
-
 config QR_PLAYBACK_GAIN_PERCENT
     int "Playback gain in percent before resampling"
     range 1 100

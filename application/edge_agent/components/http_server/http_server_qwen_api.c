@@ -2,6 +2,8 @@
 #include "http_server_priv.h"
 #include "qr_config.h"
 #include "qr_diag.h"
+#include "qwen_realtime.h"
+#include "wifi_manager.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -224,16 +226,82 @@ static esp_err_t settings_handler(httpd_req_t *req)
     return result;
 }
 
+/* An SSID can be arbitrary octets. Only return names representable as
+ * editable, unambiguous UTF-8 text in the JSON provisioning form. */
+static bool wifi_text_valid(const char *text)
+{
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p) {
+        unsigned first = *p++;
+        if (first < 0x20 || first == 0x7f) return false;
+        if (first < 0x80) continue;
+        if (first < 0xc2 || first > 0xf4) return false;
+        /* Reject C1 controls, overlong encodings, surrogates and > U+10FFFF. */
+        if ((first == 0xc2 && *p < 0xa0) || (first == 0xe0 && *p < 0xa0) ||
+            (first == 0xed && *p >= 0xa0) || (first == 0xf0 && *p < 0x90) ||
+            (first == 0xf4 && *p >= 0x90)) return false;
+        unsigned tail = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+        while (tail--) {
+            if ((*p++ & 0xc0) != 0x80) return false;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    const char *ssid;
+    const char *password;
+    const char *ap_ssid;
+    const char *ap_password;
+    const char *behavior;
+} wifi_update_t;
+
+static bool parse_wifi(cJSON *root, wifi_update_t *update)
+{
+    if (!cJSON_IsObject(root)) return false;
+    cJSON *field = cJSON_GetObjectItemCaseSensitive(root, "mode");
+    const char *mode = cJSON_GetStringValue(field);
+    bool sta = mode && !strcmp(mode, "sta");
+    bool ap = mode && !strcmp(mode, "ap");
+    bool both = mode && !strcmp(mode, "apsta");
+    if (field && !sta && !ap && !both) return false;
+
+    /* Each schema requires every named field exactly once. Checking the
+     * total as well rejects duplicates, unknown fields and mixed modes. */
+    if (cJSON_GetArraySize(root) != (ap ? 4 : both ? 5 : sta ? 3 : 2)) return false;
+    if (ap) {
+        if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "confirm_ap_only"))) return false;
+        update->ssid = update->password = "";
+    } else {
+        update->ssid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "wifi_ssid"));
+        update->password = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "wifi_password"));
+        if (!update->ssid || !*update->ssid || strlen(update->ssid) > 31 ||
+            !update->password || (*update->password && strlen(update->password) < 8) ||
+            strlen(update->password) > 63 ||
+            (field && (!wifi_text_valid(update->ssid) || !wifi_text_valid(update->password)))) return false;
+    }
+    if (ap || both) {
+        update->ap_ssid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "ap_ssid"));
+        update->ap_password = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "ap_password"));
+        if (!update->ap_ssid || !*update->ap_ssid || strlen(update->ap_ssid) > 32 ||
+            !update->ap_password || strlen(update->ap_password) < 8 || strlen(update->ap_password) > 63 ||
+            !wifi_text_valid(update->ap_ssid) || !wifi_text_valid(update->ap_password) ||
+            !strcmp(update->ssid, update->ap_ssid)) return false;
+        update->behavior = "keep";
+    } else if (sta) {
+        update->behavior = "close_on_sta";
+    }
+    /* Legacy forms leave both the saved AP and its behavior untouched. */
+    return true;
+}
+
 static esp_err_t wifi_handler(httpd_req_t *req)
 {
     cJSON *root = receive_settings(req, 2048);
-    const char *ssid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "wifi_ssid"));
-    const char *password = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "wifi_password"));
-    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 2 || !ssid || !*ssid || !password ||
-        strlen(ssid) >= sizeof(((app_config_t *)0)->wifi_ssid) ||
-        strlen(password) >= sizeof(((app_config_t *)0)->wifi_password)) {
+    wifi_update_t update = {0};
+    if (!parse_wifi(root, &update)) {
         free_settings(root);
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Expected Wi-Fi name and password");
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid Wi-Fi settings or confirmation");
     }
 
     // Never expose the full app configuration or place it on the TLS task stack.
@@ -247,8 +315,17 @@ static esp_err_t wifi_handler(httpd_req_t *req)
     esp_err_t err = services->load_config(config);
     bool invalid = false;
     if (err == ESP_OK) {
-        strcpy(config->wifi_ssid, ssid);
-        strcpy(config->wifi_password, password);
+        wipe(config->wifi_ssid, sizeof(config->wifi_ssid));
+        wipe(config->wifi_password, sizeof(config->wifi_password));
+        strcpy(config->wifi_ssid, update.ssid);
+        strcpy(config->wifi_password, update.password);
+        if (update.ap_ssid) {
+            wipe(config->ap_ssid, sizeof(config->ap_ssid));
+            wipe(config->ap_password, sizeof(config->ap_password));
+            strcpy(config->ap_ssid, update.ap_ssid);
+            strcpy(config->ap_password, update.ap_password);
+        }
+        if (update.behavior) strcpy(config->ap_behavior, update.behavior);
         invalid = app_config_validate_wifi(config, NULL) != ESP_OK;
         if (!invalid) {
             err = services->save_config(config);
@@ -268,6 +345,91 @@ static esp_err_t wifi_handler(httpd_req_t *req)
     if (!reply || !cJSON_AddBoolToObject(reply, "ok", true)) {
         cJSON_Delete(reply);
         return httpd_resp_send_500(req);
+    }
+    return http_server_send_json_response(req, reply);
+}
+
+enum { WIFI_SCAN_LIMIT = 24, WIFI_RESULT_LIMIT = 12 };
+
+static int strongest_first(const void *a, const void *b)
+{
+    const wifi_manager_scan_record_t *left = a, *right = b;
+    return right->rssi - left->rssi;
+}
+
+static cJSON *scan_reply(wifi_manager_scan_record_t *records, uint16_t count)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON *networks = root ? cJSON_AddArrayToObject(root, "networks") : NULL;
+    if (!networks) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    qsort(records, count, sizeof(*records), strongest_first);
+    unsigned added = 0;
+    for (unsigned i = 0; i < count && added < WIFI_RESULT_LIMIT; ++i) {
+        const char *ssid = records[i].ssid;
+        /* 32 octets can be valid over the air, but wifi_manager uses strlcpy
+         * into sta.ssid[32]. Match app_config_validate_wifi's 31-byte limit
+         * so every offered name can be saved and joined without truncation. */
+        if (!*ssid || !memchr(ssid, 0, 32) || !wifi_text_valid(ssid)) continue;
+        unsigned j = 0;
+        while (j < added && strcmp(records[j].ssid, ssid)) ++j;
+        if (j < added) continue;
+
+        cJSON *item = cJSON_CreateObject();
+        if (!item || !cJSON_AddStringToObject(item, "ssid", ssid) ||
+            !cJSON_AddNumberToObject(item, "rssi", records[i].rssi) ||
+            !cJSON_AddBoolToObject(item, "secure", records[i].authmode != WIFI_AUTH_OPEN) ||
+            !cJSON_AddItemToArray(networks, item)) {
+            cJSON_Delete(item);
+            cJSON_Delete(root);
+            return NULL;
+        }
+        /* Compact the accepted names in-place for bounded de-duplication. */
+        records[added++] = records[i];
+    }
+    return root;
+}
+
+static bool scan_allowed(void)
+{
+    http_server_wifi_status_t status = {0};
+    if (http_server_ctx()->services.get_wifi_status(&status) != ESP_OK ||
+        (!status.ap_active && !status.wifi_connected)) return false;
+    char state[24] = {0};
+    /* A live service may report "error" over an active session if audio
+     * faults. Allow setup errors only before a model has started. */
+    const char *model = qr_status_get(state, sizeof(state), NULL, 0);
+    return !strcmp(state, "sleeping") || !strcmp(state, "standby") ||
+           !strcmp(state, "unconfigured") || !strcmp(state, "disabled") ||
+           (!strcmp(state, "error") && model && !*model);
+}
+
+static esp_err_t wifi_scan_handler(httpd_req_t *req)
+{
+    cJSON *body = receive_settings(req, 64);
+    bool empty = cJSON_IsObject(body) && cJSON_GetArraySize(body) == 0;
+    free_settings(body);
+    if (!empty) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Expected an empty JSON object");
+    }
+    wifi_manager_scan_record_t *records = calloc(WIFI_SCAN_LIMIT, sizeof(*records));
+    if (!records) return httpd_resp_send_500(req);
+    if (!http_server_config_try_lock()) {
+        free(records);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Configuration busy, retry");
+    }
+    uint16_t count = 0;
+    /* wifi_manager temporarily enables STA for AP-only provisioning and
+     * restores the original mode before returning, including on errors. */
+    esp_err_t err = scan_allowed() ? wifi_manager_scan_aps(records, WIFI_SCAN_LIMIT, &count)
+                                   : ESP_ERR_INVALID_STATE;
+    http_server_config_unlock();
+    cJSON *reply = err == ESP_OK && count <= WIFI_SCAN_LIMIT ? scan_reply(records, count) : NULL;
+    free(records);
+    if (!reply) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Wi-Fi scan unavailable, retry when idle");
     }
     return http_server_send_json_response(req, reply);
 }
@@ -300,5 +462,11 @@ esp_err_t http_server_register_qwen_routes(httpd_handle_t server)
     }
     route.uri = "/api/qwen-wifi";
     route.handler = wifi_handler;
+    err = httpd_register_uri_handler(server, &route);
+    if (err != ESP_OK) {
+        return err;
+    }
+    route.uri = "/api/qwen-wifi/scan";
+    route.handler = wifi_scan_handler;
     return httpd_register_uri_handler(server, &route);
 }

@@ -48,7 +48,8 @@ async function testApiGuard() {
       () => mod.namespace.saveQwenSettings({ api_key: 'test-only' }, false),
       /HTTPS/,
     );
-    assert.throws(() => mod.namespace.saveQwenWifi('example', 'test-only'), /HTTPS/);
+    assert.throws(() => mod.namespace.saveQwenWifi({ wifi_ssid: 'example', wifi_password: 'test-only' }), /HTTPS/);
+    assert.throws(() => mod.namespace.scanQwenWifi(), /HTTPS/);
     check(calls === 0, 'API guard prevents all requests over HTTP');
   } finally {
     dom.window.close();
@@ -169,8 +170,8 @@ async function testRecording(w, main, mode, link, text) {
 
 async function test(supported, secure = false, available = true, scenario = 'advanced', lang = 'zh-cn') {
   const text = (zh, en) => lang === 'en' ? en : zh;
-  const provision = ['new', 'retry', 'wifi'].includes(scenario);
-  const sleeping = scenario === 'personal' || scenario === 'migration';
+  const provision = ['new', 'retry', 'wifi', 'netSta', 'netDual', 'netAp', 'scan', 'dualStart'].includes(scenario);
+  const sleeping = ['personal', 'migration', 'original'].includes(scenario);
   const dom = new JSDOM(html, {
     url: secure
       ? 'https://esp-claw.local/?lang=' + lang + '#start'
@@ -214,7 +215,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       qwen_https: available,
     });
   if (supported && secure && available && scenario !== 'oldServer' && scenario !== 'storage')
-    status.qwen_model = '';
+    Object.assign(status, { qwen_model: '', qwen_wifi_modes: true });
   if (realtime && scenario === 'storage') {
     status.readonly_reason = 'storage';
     if (!secure) delete status.qwen_state;
@@ -232,14 +233,14 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     recovery_required: true,
     ws_url: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime',
     model: omni38,
-    voice: sleeping || scenario === 'oldServer' ? 'Tina' : 'Serena',
+    voice: scenario === 'original' ? 'Serena' : sleeping || scenario === 'oldServer' ? 'Tina' : 'Momo',
     vad_mode: 'semantic_vad',
   };
   if (scenario !== 'advanced') {
     settings.recovery_required = false;
     if (sleeping || scenario === 'oldServer') settings.model = omni35;
     settings.ws_url = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=' + settings.model;
-    settings.vad_mode = 'server_vad';
+    if (sleeping || scenario === 'oldServer') settings.vad_mode = 'server_vad';
   }
   let failWifi = scenario === 'retry';
   let diagnosticsReply;
@@ -259,10 +260,12 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     settings.enabled = true;
     status.qwen_model = settings.model;
     status.qwen_state = 'sleeping';
-    status.qwen_reason = 'Say 达妮娅 to start';
+    status.qwen_reason = 'Say 茉兔 to start';
   }
   let failVoice = scenario === 'retry';
   const wifiPosts = [];
+  const scans = [];
+  let scanReply;
   const calls = [];
   const posts = [];
   const requests = [];
@@ -273,6 +276,10 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     calls.push(url);
     if (url === '/api/restart') return Response.json({ ok: true });
     if (url === '/api/status') return Response.json(status);
+    if (url === '/api/qwen-wifi/scan') {
+      scans.push(init);
+      return scanReply();
+    }
     if (url === '/api/qwen-wifi') {
       wifiPosts.push({ obj: JSON.parse(init.body), init });
       if (failWifi) return Response.json({ ok: false });
@@ -342,7 +349,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     }
     await until(
       () => d.querySelector('main')?.textContent.includes(sleeping
-        ? text('等待唤醒 · 达妮娅', 'Waiting for wake word · 达妮娅')
+        ? text('等待唤醒 · 茉兔', 'Waiting for wake word · 茉兔')
         : scenario === 'oldServer' ? status.qwen_reason : text('未配置 API Key', 'API key not configured')),
       'Qwen status not visible',
     );
@@ -392,6 +399,10 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       elem.value = value;
       elem.dispatchEvent(new w.Event('input', { bubbles: true }));
     };
+    const chooseField = (elem, value) => {
+      elem.value = value;
+      elem.dispatchEvent(new w.Event('change', { bubbles: true }));
+    };
     const field = (label) =>
       d.getElementById(
         [...main.querySelectorAll('label')].find((el) => el.textContent.startsWith(label)).htmlFor,
@@ -400,6 +411,9 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       [...d.querySelectorAll('button')].find((el) => el.textContent.includes(label));
     const key = () => field('DashScope API Key');
     const workspace = () => field(text('业务空间 ID', 'Workspace ID'));
+    const quickModel = () => field(text('常用模型', 'Quick model'));
+    const voice = () => field(text('音色', 'Voice'));
+    const values = (select) => [...select.options].map((o) => o.value);
     const currentModel = () => [...main.querySelectorAll('span')]
       .find((el) => el.textContent === text('当前运行模型', 'Current runtime model'))
       ?.parentElement.querySelector('code')?.textContent;
@@ -446,9 +460,12 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         [text('Wi-Fi 名称', 'Wi-Fi SSID'), 'demo-network'],
         [text('Wi-Fi 密码', 'Wi-Fi Password'), 'demo-only'],
         [text('本人录音 HTTPS', 'Recording HTTPS'), 'https://cdn.example.com/me.wav'],
-        [text('音色', 'Voice'), 'custom-demo'],
+        [text('音色', 'Voice'), 'longwan_v3.1'],
       ];
-      for (const [label, value] of draft) input(field(label), value);
+      for (const [label, value] of draft) {
+        const control = field(label);
+        (control.tagName === 'SELECT' ? chooseField : input)(control, value);
+      }
       await sleep(20);
       check(getCount() === 1, 'Opening diagnostics does not start a background GET');
       let finish;
@@ -545,11 +562,151 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         'No speaker filtering with older firmware');
       check(field(text('音色', 'Voice')).value === 'Tina' && !key().disabled,
         'Older firmware preserves normal settings and shows diagnostics');
+      button(text('更换网络', 'Change network')).click();
+      check(!button(text('扫描附近网络', 'Scan nearby networks')) &&
+        !main.textContent.includes(text('目标模式', 'Target mode')), 'Legacy network form has no extended API');
+      input(field(text('Wi-Fi 名称', 'Wi-Fi SSID')), 'legacy');
+      button(text('仅保存 Wi-Fi', 'Save Wi-Fi only')).click();
+      await until(() => calls.includes('/api/restart'), 'Legacy Wi-Fi restart');
+      assert.deepEqual(wifiPosts[0].obj, { wifi_ssid: 'legacy', wifi_password: '' });
+      check(!scans.length && !posts.length, 'Legacy network submission is independent of voice settings');
+      return;
+    }
+    if (scenario === 'original') {
+      check(voice().value === 'Serena' &&
+        voice().selectedOptions[0].textContent.includes(text('原有音色', 'Original voice')) &&
+        main.textContent.includes(text('均衡调音', 'playback EQ')), 'Original voice and EQ identified');
+      chooseField(field(text('语音活动检测', 'Voice activity detection')), 'semantic_vad');
+      button(text('仅保存语音设置', 'Save voice settings only')).click();
+      await until(() => d.querySelector('[role=dialog]'), 'Save original voice on the same model');
+      button(text('取消', 'Cancel')).click();
+      check(posts.length === 1 && posts[0].obj.voice === 'Serena' && posts[0].obj.model === omni35 &&
+        posts[0].obj.vad_mode === 'semantic_vad', 'An unrelated edit retains the original voice');
+      chooseField(quickModel(), omni38);
+      check(voice().value === 'Momo' && !values(voice()).includes('Serena') &&
+        posts.length === 1 && currentModel() === omni35, 'Legacy voice is not carried to other models');
+      return;
+    }
+    if (scenario === 'scan') {
+      const scan = () => button(text('扫描附近网络', 'Scan nearby networks'));
+      const ssid = field(text('Wi-Fi 名称', 'Wi-Fi SSID'));
+      const password = field(text('Wi-Fi 密码', 'Wi-Fi Password'));
+      check(!scans.length && !scan().disabled, 'Scanning is opt-in');
+      status.qwen_state = 'ready';
+      scan().click();
+      await until(() => main.textContent.includes(text('会话结束后扫描', 'Scan after')), 'Session guard');
+      check(scan().disabled && !scans.length, 'Recheck session before scan');
+      status.qwen_state = 'unconfigured';
+      d.dispatchEvent(new w.Event('visibilitychange'));
+      await until(() => scan() && !scan().disabled, 'Scan available after session');
+      scanReply = () => new Response('Unavailable', { status: 503 });
+      scan().click();
+      await until(() => main.textContent.includes(text('扫描失败', 'Scan failed')), 'Scan error');
+      input(ssid, 'manual');
+      input(password, 'manual-password');
+      check(!button(text('仅保存 Wi-Fi', 'Save Wi-Fi only')).disabled, 'Manual setup after scan failure');
+      scanReply = () => Response.json({ networks: [] });
+      scan().click();
+      await until(() => main.textContent.includes(text('未发现可用网络', 'No networks found')), 'Empty scan');
+      const sample = { ssid: '<b>工位</b>', rssi: -47, secure: true };
+      scanReply = () => Response.json({ networks: [
+        null, {}, { ...sample, secure: 1 }, { ...sample, rssi: 8 }, { ...sample, ssid: '\0' },
+        { ...sample, ssid: '测'.repeat(11) }, sample, { ssid: 'Open', secure: false, rssi: -55 },
+      ] });
+      scan().click();
+      await until(() => main.textContent.includes('-47 dBm'), 'Show scanned networks');
+      const nearby = field(text('附近网络', 'Nearby networks'));
+      assert.deepEqual(values(nearby), ['', sample.ssid, 'Open']);
+      check(!nearby.querySelector('b') && nearby.textContent.includes(text('加密', 'Secured')),
+        'Untrusted network names are rendered as text');
+      chooseField(nearby, sample.ssid);
+      check(ssid.value === sample.ssid && !password.value && !wifiPosts.length && !posts.length,
+        'Choose network without carrying the previous password or saving');
+      check(scans.length === 3 && scans.every((r) => r.method === 'POST' && r.body === '{}' &&
+        r.headers['Content-Type'] === 'application/json' && r.redirect === 'error') &&
+        requests.every((r) => r.target.origin === w.location.origin), 'Scan contract and origin');
+      return;
+    }
+    if (['netSta', 'netDual', 'netAp', 'dualStart'].includes(scenario)) {
+      const mode = field('目标模式');
+      const wifiOnly = () => button('仅保存 Wi-Fi');
+      const start = () => button('保存、启用语音并重启');
+      const apOnly = scenario === 'netAp';
+      const dual = ['netDual', 'dualStart'].includes(scenario);
+      const expected = {};
+      assert.deepEqual(values(mode), ['keep', 'sta', 'apsta', 'ap']);
+      check(mode.value === 'keep', 'No change to hotspot policy by default');
+      chooseField(mode, dual || apOnly ? 'apsta' : 'sta');
+      const ssid = field('Wi-Fi 名称');
+      const password = field('Wi-Fi 密码');
+      input(ssid, '路'.repeat(10) + 'a');
+      input(password, 'p'.repeat(63));
+      if (!apOnly) Object.assign(expected, { mode: mode.value, wifi_ssid: ssid.value, wifi_password: password.value });
+      if (scenario === 'netSta') {
+        check(!wifiOnly().disabled && main.textContent.includes('关闭热点'), 'Valid STA boundary');
+        for (const invalid of ['a'.repeat(64), '测'.repeat(22), 'p'.repeat(12) + '\u007f']) {
+          input(password, invalid);
+          check(wifiOnly().disabled, 'Invalid router password');
+        }
+        input(password, expected.wifi_password);
+        for (const invalid of ['', 'a'.repeat(32), 'name\u0001', '\ud800']) {
+          input(ssid, invalid);
+          check(wifiOnly().disabled, 'Invalid router name');
+        }
+        input(ssid, expected.wifi_ssid);
+      } else {
+        const ap = field('设备热点名称');
+        const pass = field('设备热点密码');
+        input(ap, ssid.value);
+        input(pass, 'password');
+        check(wifiOnly().disabled && main.textContent.includes('不能同名'), 'Reject identically named AP and STA');
+        input(ap, '热'.repeat(11));
+        check(wifiOnly().disabled, 'AP name limited by UTF-8 bytes');
+        input(ap, '热'.repeat(10) + 'zz');
+        for (const invalid of ['', 'a'.repeat(7), 'a'.repeat(64), 'abc\u0001defg']) {
+          input(pass, invalid);
+          check(wifiOnly().disabled, 'AP requires a valid password');
+        }
+        input(pass, 'password');
+        check(!wifiOnly().disabled, 'AP and router complete');
+        if (apOnly) {
+          chooseField(mode, 'ap');
+          const confirm = () => [...main.querySelectorAll('label')]
+            .find((l) => l.textContent.startsWith('确认清除路由器配置')).querySelector('input');
+          check(!ssid.isConnected && !password.isConnected && wifiOnly().disabled && !confirm().checked,
+            'AP-only hides router credentials and requires confirmation');
+          confirm().click();
+          input(pass, 'new-password');
+          check(!confirm().checked && wifiOnly().disabled, 'Edited AP needs new confirmation');
+          confirm().click();
+          input(workspace(), 'ws-test');
+          input(key(), 'test-only');
+          check(start().disabled && !wifiOnly() && button('仅保存语音设置').disabled,
+            'AP only prevents online voice start and accidental loss of edits');
+          button('撤销语音更改').click();
+          check(!key().value && confirm().checked && !wifiOnly().disabled, 'Discard only the voice draft');
+          Object.assign(expected, { mode: 'ap', confirm_ap_only: true });
+        }
+        Object.assign(expected, { ap_ssid: ap.value, ap_password: pass.value });
+      }
+      check(!wifiPosts.length && !posts.length && !scans.length, 'No implicit provisioning');
+      if (scenario === 'dualStart') {
+        input(workspace(), 'ws-test');
+        input(key(), 'test-only');
+        chooseField(voice(), 'Cici');
+        check(!start().disabled && !wifiOnly(), 'Combined setup is available with both drafts');
+        start().click();
+      } else wifiOnly().click();
+      await until(() => calls.includes('/api/restart'), 'Network change and restart');
+      check(wifiPosts.length === 1 && wifiPosts[0].init.redirect === 'error', 'One protected Wi-Fi write');
+      assert.deepEqual(wifiPosts[0].obj, expected);
+      check(scenario === 'dualStart' ? posts.length === 1 && posts[0].obj.voice === 'Cici' &&
+        posts[0].obj.enabled && posts[0].obj.model === omni38 : !posts.length, 'Independent or combined voice save');
       return;
     }
     if (scenario === 'migration') {
       const start = () => button(text('保存、启用语音并重启', 'Save, enable voice and restart'));
-      const save = () => button(text('保存本页', 'Save Tab'));
+      const save = () => button(text('仅保存语音设置', 'Save voice settings only'));
       const change = () => button(text('选择 Qwen 3.8', 'Select Qwen 3.8'));
       const model = () => field(text('模型', 'Model'));
       check(model().value === omni35 && !start().disabled && save().disabled,
@@ -590,34 +747,26 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         [...main.querySelectorAll('label')].find((l) => l.textContent.startsWith(name)).querySelector('input');
       const mode = () => toggle(text('只回应我', 'Only respond to me'));
       const link = () => field(text('本人录音 HTTPS', 'Recording HTTPS'));
-      const preset = () => field(text('常用音色', 'Preset voices'));
-      const voice = () => field(text('音色', 'Voice'));
       const model = () => field(text('模型', 'Model'));
       const vad = () => field(text('语音活动检测', 'Voice activity detection'));
       const start = () => button(text('保存、启用语音并重启', 'Save, enable voice and restart'));
-      const saveButton = () => button(text('保存本页', 'Save Tab'));
-      const choose = (id) => {
-        preset().value = id;
-        preset().dispatchEvent(new w.Event('change', { bubbles: true }));
-      };
+      const saveButton = () => button(text('仅保存语音设置', 'Save voice settings only'));
+      const choose = (id) => chooseField(voice(), id);
       const save = async () => {
         saveButton().click();
         await until(() => d.querySelector('[role=dialog]'), 'Missing restart dialog in ' + lang);
         button(text('取消', 'Cancel')).click();
       };
-      check(['达妮娅', '30', '关机', '就聊到这吧', text('提示音', 'chime'), text('蓝色', 'light blue')]
-        .every((s) => main.textContent.includes(s)), 'Wake, cue, light and sleep guidance ' + lang);
-      check(!start().disabled && preset().value === 'Tina', 'Existing key and Tina preserved');
-      check(main.textContent.includes(text('当前音色保持原样', 'This voice plays unchanged')), 'Bypass notice');
-      for (const id of ['Serena', 'Mia']) {
-        choose(id);
-        check(voice().value === id, 'Omni preset ' + id);
-        if (id === 'Serena') {
-          check(preset().selectedOptions[0].textContent.includes(text('达妮娅调音', 'Daniya EQ')) &&
-            main.textContent.includes(text('百炼生成女声', 'Model Studio generates the female voice')),
-            'Serena uses cloud speech and board EQ');
-        }
-      }
+      check(['茉兔', 'Momo', '30', '关机', '就聊到这吧', '等一下', '停一下', '暂停',
+        '在哦', '你说', text('短提示音', 'short tone'), text('蓝色', 'light blue')]
+        .every((s) => main.textContent.includes(s)), 'Wake, cue, interruptions, light and sleep guidance ' + lang);
+      check(!start().disabled && voice().value === 'Tina' && vad().value === 'server_vad',
+        'Existing key, voice and VAD preserved');
+      check(voice().tagName === 'SELECT' && !voice().closest('details') && !quickModel().closest('details'),
+        'The model and voice are quick settings');
+      assert.deepEqual(values(voice()), ['Momo', 'Tina']);
+      choose('Momo');
+      check(voice().value === 'Momo' && !main.textContent.includes('Serena'), 'Standard voices without legacy EQ');
       mode().click();
       check(model().disabled && model().value === 'qwen-audio-3.1-realtime-flash' &&
         vad().disabled && vad().value === 'smart_turn_v2', 'Speaker model and VAD locked');
@@ -637,7 +786,8 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       const secret = 'https://cdn.example.com:443/me.wav?sig=demo%2Babc&expiry=10';
       input(link(), secret);
       check(!start().disabled && voice().value === 'xuxiaoqiao_v3.1' &&
-        preset().selectedOptions[0].textContent.includes(text('徐小俏 · 达妮娅调音', 'Xu Xiaoqiao · Daniya EQ')),
+        voice().selectedOptions[0].textContent.includes(text('徐小俏', 'Xu Xiaoqiao')) &&
+        !!voice().closest('details'),
         'Audio default and signed URL');
       choose('longwan_v3.1');
       check(voice().value === 'longwan_v3.1', 'Longwan remains selectable');
@@ -645,7 +795,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       check(voice().value === 'longanlingxi_v3.1', 'Audio preset');
       choose('xuxiaoqiao_v3.1');
       mode().click();
-      check(voice().value === 'Mia' && !model().disabled, 'Restore unsaved Omni voice');
+      check(voice().value === 'Momo' && !model().disabled, 'Restore unsaved Omni voice');
       mode().click();
       check(link().value === secret && voice().value === 'xuxiaoqiao_v3.1', 'Restore Audio draft');
       await save();
@@ -654,9 +804,13 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       check(currentModel() === omni35, 'Voiceprint changes do not replace the active Omni model');
       check(!link().value && !d.documentElement.outerHTML.includes('demo%2Babc') &&
         !JSON.stringify(w.localStorage).includes('demo%2Babc'), 'No link replay or persistence in browser');
-      input(voice(), 'a'.repeat(128));
-      check(start().disabled, 'Limit voice ID to 127 ASCII characters');
-      input(voice(), 'a'.repeat(127));
+      assert.deepEqual(values(voice()), ['xuxiaoqiao_v3.1', 'longwan_v3.1', 'longanlingxi_v3.1']);
+      for (const forged of ['a'.repeat(128), 'a'.repeat(127), 'Momo']) {
+        voice().add(new w.Option(forged, forged));
+        choose(forged);
+        check(start().disabled && saveButton().disabled, 'Reject non-preset or oversized speaker voice');
+      }
+      choose('longwan_v3.1');
       status.qwen_state = 'error';
       status.qwen_model = 'qwen-audio-3.1-realtime-flash';
       status.qwen_reason = 'Voiceprint verification unavailable. Check the enrollment recording and wake again';
@@ -683,8 +837,8 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       input(key(), 'new-test-only');
       await save();
       check(posts.length === 3 && posts[2].obj.clear_voiceprint && !posts[2].obj.voiceprint_url &&
-        posts[2].obj.voice === 'Serena' && posts[2].obj.model === omni38 &&
-        posts[2].obj.vad_mode === 'server_vad', 'Clear saved link and restore regular mode');
+        posts[2].obj.voice === 'Momo' && posts[2].obj.model === omni38 &&
+        posts[2].obj.vad_mode === 'semantic_vad', 'Clear saved link and restore regular mode');
       check(requests.every((r) => r.target.origin === w.location.origin), 'No browser fetch of recording');
       return;
     }
@@ -748,14 +902,14 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       assert.deepEqual(posts.at(-1).obj, {
         enabled: true, api_key: 'demo-val', clear_api_key: false,
         ws_url: 'wss://' + host + '/api-ws/v1/realtime?model=' + requestedModel,
-        model: requestedModel, voice: 'Serena', vad_mode: 'server_vad',
+        model: requestedModel, voice: 'Momo', vad_mode: 'semantic_vad',
       });
       check(key().value === '' && !main.textContent.includes('已就绪'), 'No secret or false ready');
       return;
     }
     main.querySelector('details').open = true;
     const save = async () => {
-      button('保存本页').click();
+      button('仅保存语音设置').click();
       await until(() => d.querySelector('[role=dialog]'), 'Restart prompt missing');
       check(
         d.querySelector('[role=dialog]').textContent.includes('保存后必须重启'),
@@ -766,23 +920,28 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     check(main.textContent.includes('未配置 API Key'), 'Initial status');
     check(main.textContent.includes('Qwen 3.8'), 'Workspace hint');
     check(main.textContent.includes('保存的配置损坏'), 'Corrupt settings recovery');
-    check(field('音色').value === 'Serena', 'Default voice');
+    check(voice().value === 'Momo' && quickModel().value === omni38, 'Default voice and model');
+    assert.deepEqual(values(voice()), ['Momo', 'Cici', 'Tina']);
+    assert.deepEqual(values(quickModel()), [omni38, omni35, 'qwen3.5-omni-plus-realtime']);
+    chooseField(field('语音活动检测'), 'server_vad');
+    check(!button('仅保存语音设置').disabled && main.textContent.includes('语义过滤'), 'Standard VAD can be saved');
+    chooseField(field('语音活动检测'), 'semantic_vad');
     check(key().type === 'password', 'Password field');
     check(field('语音活动检测').value === 'semantic_vad', 'Default VAD');
-    check(button('保存本页').disabled, 'No changes');
+    check(button('仅保存语音设置').disabled, 'No changes');
     main.querySelector('input[type=checkbox]').click();
-    check(button('保存本页').disabled, 'Cannot enable a generic 3.8 endpoint even without a key');
+    check(button('仅保存语音设置').disabled, 'Cannot enable a generic 3.8 endpoint even without a key');
     input(key(), 'demo-val');
     for (const id of ['-ws', 'ws-', 'a'.repeat(64), 'bad.name']) {
       input(workspace(), id);
-      check(button('保存本页').disabled && button('保存、启用语音并重启').disabled,
+      check(button('仅保存语音设置').disabled && button('保存、启用语音并重启').disabled,
         'Invalid workspace ID blocks both actions');
     }
     const singapore = 'wss://ws-sg.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime';
     input(field('WSS 地址'), singapore);
-    check(!button('保存本页').disabled && workspace().value === 'ws-sg', 'Singapore workspace supported');
+    check(!button('仅保存语音设置').disabled && workspace().value === 'ws-sg', 'Singapore workspace supported');
     input(field('WSS 地址'), singapore + '?model=one&model=two');
-    check(button('保存本页').disabled && button('保存、启用语音并重启').disabled,
+    check(button('仅保存语音设置').disabled && button('保存、启用语音并重启').disabled,
       'A valid host with an invalid query is insufficient');
     button('放弃修改').click();
     main.querySelector('input[type=checkbox]').click();
@@ -793,7 +952,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       'Workspace URL generation',
     );
     input(key(), 'demo-val');
-    check(!button('保存本页').disabled, 'Changed settings');
+    check(!button('仅保存语音设置').disabled, 'Changed settings');
     await save();
     check(
       posts.length === 1 &&
@@ -824,11 +983,18 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     await until(() => main.textContent.includes('已就绪'), 'Runtime status not refreshed');
     check(!main.textContent.includes('Missing API key'), 'Stale reason removed');
     check(currentModel() === omni38, 'Ready status displays the complete active model');
-    input(field('音色'), 'other-voice');
+    chooseField(voice(), 'Cici');
     await save();
-    check(posts.length === 2 && posts[1].obj.api_key === '', 'Keep saved key');
+    check(posts.length === 2 && posts[1].obj.api_key === '' && posts[1].obj.voice === 'Cici',
+      'Keep saved key and update voice');
+    chooseField(quickModel(), 'qwen3.5-omni-plus-realtime');
+    check(voice().value === 'Momo' && !values(voice()).includes('Cici') &&
+      field('模型').value === quickModel().value && currentModel() === omni38 && posts.length === 2,
+      'Changing models replaces an incompatible Cici draft only');
+    button('放弃修改').click();
+    check(quickModel().value === omni38 && voice().value === 'Cici', 'Discard restores model and voice');
     input(field('业务空间 ID'), 'ws-alternate');
-    button('保存本页').click();
+    button('仅保存语音设置').click();
     await sleep(0);
     check(
       posts.length === 2 && main.textContent.includes('地址已更改'),
@@ -836,10 +1002,10 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     );
     main.querySelectorAll('input[type=checkbox]')[1].click();
     input(workspace(), '');
-    check(button('保存本页').disabled && main.textContent.includes('请关闭“启用实时语音”'),
+    check(button('仅保存语音设置').disabled && main.textContent.includes('请关闭“启用实时语音”'),
       'Clearing the key still requires disabling 3.8 on a generic endpoint');
     main.querySelector('input[type=checkbox]').click();
-    check(!button('保存本页').disabled && button('保存、启用语音并重启').disabled,
+    check(!button('仅保存语音设置').disabled && button('保存、启用语音并重启').disabled,
       'Disable and clear remain available without a workspace');
     await save();
     check(
@@ -849,7 +1015,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     check(key().placeholder === '', 'No saved key after deletion');
     input(key(), 'demo-val');
     status.qwen_https = false;
-    button('保存本页').click();
+    button('仅保存语音设置').click();
     await until(
       () => main.textContent.includes('HTTPS 服务不可用'),
       'Availability not checked before POST',
@@ -862,8 +1028,8 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       'No recovery after HTTPS returns',
     );
     check(key().value === '', 'Do not keep a key from a cancelled save');
-    input(field('音色'), 'new-voice');
-    button('保存本页').click();
+    chooseField(voice(), 'Tina');
+    button('仅保存语音设置').click();
     await until(() => d.querySelector('[role=dialog]'), 'No restart prompt after recovery');
     [...d.querySelectorAll('[role=dialog] button')]
       .find((el) => el.textContent.includes('确认重启'))
@@ -885,7 +1051,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     w.close();
     if (realtime) {
       check(calls.every((path) => path === '/api/status' ||
-        (secure && [endpoint, '/api/qwen-wifi', '/api/restart'].includes(path))),
+        (secure && [endpoint, '/api/qwen-wifi', '/api/qwen-wifi/scan', '/api/restart'].includes(path))),
         'Realtime build uses only supported device routes');
     }
   }
@@ -910,6 +1076,14 @@ testApiGuard()
   .then(() => test(true, true, true, 'new'))
   .then(() => test(true, true, true, 'retry'))
   .then(() => test(true, true, true, 'wifi'))
+  .then(() => test(true, true, true, 'netSta'))
+  .then(() => test(true, true, true, 'netDual'))
+  .then(() => test(true, true, true, 'netAp'))
+  .then(() => test(true, true, true, 'dualStart'))
+  .then(() => test(true, true, true, 'scan'))
+  .then(() => test(true, true, true, 'scan', 'en'))
+  .then(() => test(true, true, true, 'original'))
+  .then(() => test(true, true, true, 'original', 'en'))
   .then(() => test(true, true, true, 'connected'))
   .then(() => test(true, true, true, 'legacy'))
   .then(() => test(true, true, true, 'migration', 'zh-cn'))
