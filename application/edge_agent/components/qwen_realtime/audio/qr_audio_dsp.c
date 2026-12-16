@@ -80,6 +80,7 @@ void qr_mic_switch(qr_mic_gate_t *gate, qr_mic_mode_t mode, qr_pcm_ring_t *uplin
 {
     ++gate->epoch;
     gate->mode = mode;
+    gate->listen_since = 0;
     gate->tool_pending = false;
     qr_pcm_clear(uplink);
 }
@@ -87,13 +88,13 @@ void qr_mic_switch(qr_mic_gate_t *gate, qr_mic_mode_t mode, qr_pcm_ring_t *uplin
 bool qr_mic_release(qr_mic_gate_t *gate, bool queued, bool in_flight, bool pa_tail,
                     int64_t echo_until, int64_t now)
 {
-    if ((gate->mode != QR_MIC_DRAIN && gate->mode != QR_MIC_HOLD) ||
+    if ((gate->mode != QR_MIC_DRAIN && gate->mode != QR_MIC_HOLD && gate->mode != QR_MIC_WAKING) ||
         queued || in_flight || pa_tail || now < echo_until) {
         return false;
     }
     // A read that started under protection may complete after this transition.
     ++gate->epoch;
-    gate->mode = QR_MIC_LISTEN;
+    gate->mode = gate->mode == QR_MIC_WAKING ? QR_MIC_PREROLL : QR_MIC_LISTEN;
     gate->listen_since = now;
     return true;
 }
@@ -106,6 +107,60 @@ bool qr_mic_can_send(const qr_mic_gate_t *gate, uint32_t epoch)
 bool qr_mic_accept_vad(const qr_mic_gate_t *gate, int64_t arrival)
 {
     return gate->mode == QR_MIC_LISTEN && !gate->tool_pending && arrival >= gate->listen_since;
+}
+
+bool qr_mic_connecting(const qr_mic_gate_t *gate)
+{
+    return gate->mode == QR_MIC_WAKING || gate->mode == QR_MIC_PREROLL || gate->mode == QR_MIC_EXPIRED;
+}
+
+void qr_mic_abort_preroll(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink)
+{
+    if (gate->mode == QR_MIC_WAKING || gate->mode == QR_MIC_PREROLL) {
+        // Invalidate AEC work and the capture worker's partial frame as well.
+        qr_mic_switch(gate, QR_MIC_EXPIRED, uplink);
+    }
+}
+
+bool qr_mic_preroll(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, size_t incoming, int64_t now)
+{
+    if (gate->mode != QR_MIC_PREROLL) {
+        return false;
+    }
+    // Wall time is independent of how many frames arrived (e.g. a blocked AEC).
+    if (gate->tool_pending || gate->listen_since <= 0 || now < gate->listen_since ||
+        now - gate->listen_since >= QR_UPLINK_FRAMES * 32000 ||
+        incoming > uplink->capacity - uplink->count) {
+        qr_mic_abort_preroll(gate, uplink);
+        return false;
+    }
+    return true;
+}
+
+bool qr_mic_promote(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, int64_t now)
+{
+    if (gate->mode == QR_MIC_WAKING) {
+        gate->mode = QR_MIC_HOLD; // Keep the cue and every protection in progress.
+        return true;
+    }
+    if (!qr_mic_preroll(gate, uplink, 0, now)) {
+        return false;
+    }
+    // Same connection and capture epoch. Only VAD arriving after authentication counts.
+    gate->mode = QR_MIC_LISTEN;
+    gate->listen_since = now;
+    return true;
+}
+
+int64_t qr_mic_echo_until(int64_t pa_off_us, int64_t last_cue_us, unsigned reference_ms)
+{
+    // The cue reference starts advancing at the final write, concurrently with
+    // the PA drain. Always keep the full acoustic hold *after* both have passed.
+    enum { ECHO_HOLD_US = 160000 };
+    const int64_t delay = (int64_t)reference_ms * 1000;
+    const int64_t overlap = last_cue_us > 0 && last_cue_us <= pa_off_us ? pa_off_us - last_cue_us : 0;
+    const int64_t guard = ECHO_HOLD_US + (delay > overlap ? delay - overlap : 0);
+    return pa_off_us > INT64_MAX - guard ? INT64_MAX : pa_off_us + guard;
 }
 
 void qr_wake_reset(qr_wake_queue_t *q, bool armed)
@@ -263,8 +318,13 @@ bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n, int64_t n
     }
     if (jitter->finished || (!jitter->playing && !jitter->stalls && jitter->ring.count == n)) {
         jitter->startup_us = now_us;
+        jitter->cadence_us = now_us > 0 ? now_us : 0;
         jitter->first_samples = n;
         jitter->hold_us = 0;
+    } else if (!jitter->playing && !jitter->stalls && !jitter->hold_us && jitter->cadence_us) {
+        // A burst of backlogged packets or any long gap disqualifies this entire startup.
+        int64_t gap = now_us > jitter->cadence_us ? now_us - jitter->cadence_us : 0;
+        jitter->cadence_us = gap >= 32000 && gap <= 256000 ? now_us : 0;
     }
     if (jitter->finished) {
         // A tool follow-up can arrive before the previous tail has reached the DAC.
@@ -279,10 +339,17 @@ bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n, int64_t n
     return true;
 }
 
+int64_t qr_jitter_origin(const qr_jitter_t *jitter)
+{
+    return jitter->playing || jitter->stalls || jitter->draining || jitter->startup_us <= 0 ?
+           0 : jitter->startup_us;
+}
+
 void qr_jitter_reset(qr_jitter_t *jitter)
 {
     qr_pcm_clear(&jitter->ring);
     jitter->startup_us = 0;
+    jitter->cadence_us = 0;
     jitter->first_samples = 0;
     jitter->hold_us = 0;
     jitter->drain = 0;
@@ -320,7 +387,7 @@ static bool hold_slow_start(qr_jitter_t *jitter, int64_t now_us)
     };
     if (jitter->block != QR_CLOUD_BLOCK || jitter->ring.capacity < TARGET ||
         jitter->ring.count >= TARGET || jitter->first_samples >= jitter->prebuffer ||
-        jitter->startup_us <= 0 || now_us <= jitter->startup_us) {
+        jitter->startup_us <= 0 || now_us <= (jitter->hold_us ? jitter->cadence_us : jitter->startup_us)) {
         return false;
     }
     if (!jitter->hold_us) {
@@ -332,8 +399,24 @@ static bool hold_slow_start(qr_jitter_t *jitter, int64_t now_us)
         jitter->hold_us = now_us;
     }
     // A stopped or reversed clock releases the hold on the next tick.
-    jitter->startup_us = now_us;
+    jitter->cadence_us = now_us;
     return now_us - jitter->hold_us < LIMIT_US;
+}
+
+// Keep more than the historical 1072 ms gap even on the fast path. Require
+// multiple spaced deliveries over at least 288 ms and >1.25x real-time PCM
+// after the first packet. No acceleration on starvation or a missing clock.
+static bool steady_start(const qr_jitter_t *jitter, int64_t now_us)
+{
+    if ((jitter->block != QR_NATIVE_BLOCK && jitter->block != QR_CLOUD_BLOCK) ||
+        jitter->ring.count < jitter->block * (1120 / QR_BLOCK_MS) ||
+        jitter->stalls || jitter->hold_us || !jitter->cadence_us || jitter->startup_us <= 0 ||
+        now_us < jitter->cadence_us || now_us - jitter->cadence_us > 32000 ||
+        jitter->cadence_us - jitter->startup_us < 288000) {
+        return false;
+    }
+    int64_t samples = jitter->ring.count - jitter->first_samples;
+    return now_us - jitter->startup_us < samples * (QR_BLOCK_MS * 1000 * 4 / 5) / (int64_t)jitter->block;
 }
 
 size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end, int64_t now_us)
@@ -362,7 +445,7 @@ size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end, in
             target = jitter->prebuffer;
         }
     }
-    if (!jitter->playing && !jitter->finished && jitter->ring.count < target) {
+    if (!jitter->playing && !jitter->finished && jitter->ring.count < target && !steady_start(jitter, now_us)) {
         if (jitter->stalls) {
             wait_for_audio(jitter);
         }

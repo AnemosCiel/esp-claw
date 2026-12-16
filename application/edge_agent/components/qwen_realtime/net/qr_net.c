@@ -106,6 +106,7 @@ typedef struct {
     atomic_int fault;
     atomic_uint max_send_ms;
     atomic_uint pending_packets;
+    atomic_bool hold_uplink;
 
     // Callback only.
     char *incoming;
@@ -114,6 +115,8 @@ typedef struct {
 
     // RX only.
     qr_dialog_t dialog;
+    bool video_mode; // RX-owned, retained across wakes until reboot.
+    int64_t speech_end_us;
     bool keep_error;
     uint32_t cancel_id;
     int64_t update_us;
@@ -319,7 +322,10 @@ static void uplink(void *arg)
             while (atomic_load(&n->pending_packets) && atomic_load(&n->fault) == NET_OK) {
                 vTaskDelay(1);
             }
-            if (!qr_audio_can_send(n->audio, first)) {
+            // Drain and discard held frames. Never save video audio to send
+            // after a local interruption or a later return to normal mode.
+            if (atomic_load(&n->fault) != NET_OK || atomic_load(&n->hold_uplink) ||
+                !qr_audio_can_send(n->audio, first)) {
                 continue;
             }
             if (!send_text(n, b->append, head + encoded + sizeof(suffix) - 1)) {
@@ -345,6 +351,7 @@ static void report_turn(net_t *n, const char *reason)
 static void cancel_turn(net_t *n)
 {
     n->pending_tool = QR_IGNORE;
+    n->speech_end_us = 0;
     qr_persona_settle(&n->buf->persona, NULL, false);
     if (qr_session_interrupt(&n->buf->session)) {
         // Only control messages use RX. The client serializes complete sends
@@ -376,11 +383,34 @@ static void audio_delta(net_t *n, const char *delta, int64_t arrival_us)
     }
     ++n->delta_count;
     n->last_delta_us = arrival_us;
+    if (n->speech_end_us) {
+        uint32_t ms = qr_reply_elapsed_ms(n->speech_end_us, arrival_us);
+        n->speech_end_us = 0;
+        if (ms) {
+            qr_diag_timing(QR_TIMING_REPLY, ms);
+            ESP_LOGI(TAG, "speech_end_to_first_delta=%" PRIu32 " ms", ms);
+        }
+    }
     if (!qr_audio_write(n->audio, n->rx_pool->decoded, bytes / sizeof(int16_t))) {
         ++n->overflows;
         qr_audio_interrupt(n->audio);
         cancel_turn(n);
         n->turn_end = "buffer_full";
+        if (n->video_mode) {
+            n->dialog.awake = false;
+            fail(n, NET_BACKLOG);
+        }
+    }
+}
+
+static void sync_followup(net_t *n, bool listening)
+{
+    bool previous = n->video_mode;
+    qr_session_t *s = &n->buf->session;
+    qr_dialog_settle(&n->dialog, s, &n->video_mode, listening, esp_timer_get_time());
+    atomic_store(&n->hold_uplink, s->followup.hold_uplink);
+    if (previous != n->video_mode) {
+        qr_diag_video_mode(n->video_mode);
     }
 }
 
@@ -420,6 +450,10 @@ static void handle_packet(net_t *n, const packet_t *packet)
             break;
         }
         // A superseding response may arrive without a preceding done event.
+        qr_persona_begin(&n->buf->persona, session);
+        if (!session->tools_allowed && !session->followup.tool_reply) {
+            n->speech_end_us = 0;
+        }
         if (n->max_gap_ms) {
             qr_diag_turn(n->max_gap_ms, false);
         }
@@ -431,13 +465,15 @@ static void handle_packet(net_t *n, const packet_t *packet)
         audio_delta(n, event.value, packet->arrival_us);
         break;
     case QR_SPEECH_END:
-        n->dialog.last_activity_us = esp_timer_get_time();
+        n->speech_end_us = packet->arrival_us;
+        qr_dialog_speech_end(&n->dialog, esp_timer_get_time());
         break;
     case QR_VOICE_ERROR:
         fail(n, NET_VOICE);
         break;
     case QR_SLEEP:
     case QR_TOOLS:
+        qr_persona_discard_turn(&n->buf->persona);
         // A response.done may precede seconds of queued sound. A local stop
         // during that tail must still be able to revoke the command.
         qr_audio_finish(n->audio, true);
@@ -451,12 +487,16 @@ static void handle_packet(net_t *n, const packet_t *packet)
         n->turn_end = "complete";
         break;
     case QR_MUTE:
+        n->speech_end_us = 0;
+        qr_persona_discard_turn(&n->buf->persona);
         if (!session->speaking) {
             qr_audio_interrupt(n->audio);
             n->turn_end = "server_cancel";
         }
         break;
     case QR_BARGE:
+        n->speech_end_us = 0;
+        qr_persona_discard_turn(&n->buf->persona);
         // Playback already drained. The server was only missing response.done.
         ++n->barges;
         n->vad_interrupted = true;
@@ -467,6 +507,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
         break;
     case QR_ASSISTANT_TEXT:
         // Transcripts may contain private data. Never echo them to UART.
+        qr_persona_reply(&n->buf->persona, event.value);
         break;
     case QR_TRANSCRIPTION_ERROR:
         ESP_LOGW(TAG, "Input transcription failed");
@@ -489,6 +530,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
     // Retract on server cancel, supersession or a new utterance. A successful
     // response still has to survive the locally interruptible playback tail.
     qr_persona_settle(&n->buf->persona, session, false);
+    sync_followup(n, false);
     qr_event_free(&event);
 }
 
@@ -499,13 +541,15 @@ static void poll_playback(net_t *n, int64_t arrival_us)
     if (qr_audio_poll(n->audio, arrival_us, &s->input_blocked, &tool_ready)) {
         cancel_turn(n);
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
+        atomic_store(&n->hold_uplink, false);
         report_turn(n, "local_interrupt");
         if (atomic_load(&n->fault) == NET_OK) {
             qr_audio_resume(n->audio);
         }
         return;
     }
-    qr_persona_settle(&n->buf->persona, s, !s->input_blocked || tool_ready);
+    bool listening = qr_audio_listening(n->audio);
+    qr_persona_settle(&n->buf->persona, s, listening || tool_ready);
     if (tool_ready && n->pending_tool != QR_IGNORE) {
         qr_action_t action = n->pending_tool;
         n->pending_tool = QR_IGNORE;
@@ -516,9 +560,11 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         } else if (!qr_dispatch_tools(s, qr_light_set, send_text, n)) {
             fail(n, NET_TX);
         } else {
+            n->dialog.last_activity_us = esp_timer_get_time();
             qr_audio_tool_done(n->audio);
         }
     }
+    sync_followup(n, listening);
 }
 
 static bool sta_up(void)
@@ -535,6 +581,8 @@ static void run_session(net_t *n)
     n->fragment = (qr_fragment_t){0};
     n->incoming = NULL;
     n->ready_us = 0;
+    n->speech_end_us = 0;
+    atomic_store(&n->hold_uplink, false);
     n->ended_by_tool = false;
     n->vad_interrupted = false;
     n->turn_end = NULL;
@@ -555,6 +603,7 @@ static void run_session(net_t *n)
     qr_wifi_lease_t lease = {0};
     bool no_sleep = qr_wifi_begin(&lease);
     int64_t deadline = esp_timer_get_time() + HANDSHAKE_TIMEOUT_MS * 1000;
+    qr_audio_connecting(n->audio);
     if (!start_client(n)) {
         fail(n, NET_ALLOC);
     }
@@ -566,7 +615,8 @@ static void run_session(net_t *n)
             poll_playback(n, received ? packet.arrival_us : start);
         }
         net_fault_t expired = qr_receive_deadline(&n->dialog, start, n->buf->session.speaking,
-                                                  qr_audio_playing(n->audio), n->ready_us ? 0 : deadline);
+                                                  qr_audio_playing(n->audio), n->ready_us ? 0 : deadline,
+                                                  received ? packet.arrival_us : 0);
         if (expired != NET_OK) {
             fail(n, expired);
         }
@@ -598,6 +648,12 @@ static void run_session(net_t *n)
     // for the first fault, but cannot update a completed or subsequent wake.
     net_fault_t fault = atomic_load(&n->fault);
     qr_diag_issue(qr_session_issue(fault, n->ready_us != 0, n->ended_by_tool));
+    if (n->ready_us && fault != NET_SLEEP && qr_video_needs_wake(&n->buf->session, n->video_mode)) {
+        // No automatic microphone restart after a dropped single-turn link.
+        n->keep_error = true;
+        n->dialog.awake = false;
+        qr_status_set("error", reasons[fault]);
+    }
     if (n->buf->session.voiceprint && (n->buf->session.phase == QR_WAIT_UPDATED ||
                                         n->buf->session.phase == QR_BLOCKED)) {
         n->keep_error = true;
@@ -752,6 +808,7 @@ esp_err_t qr_net_start(const qr_config_t *cfg, qr_audio_handle_t audio)
     atomic_init(&n->fault, NET_OK);
     atomic_init(&n->max_send_ms, 0);
     atomic_init(&n->pending_packets, 0);
+    atomic_init(&n->hold_uplink, false);
     n->buf = heap_caps_calloc(1, sizeof(*n->buf), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     n->packets = xQueueCreate(QR_RX_SLOTS, sizeof(packet_t));
     n->free_slots = xQueueCreate(QR_RX_SLOTS, sizeof(char *));

@@ -18,6 +18,12 @@ const secondary = [
   ['max_gap_ms', 'qwenMaxGap', ' ms'],
   ['overflows', 'qwenOverflows', ''],
 ] as const;
+const timings = [
+  ['wake_cue_ms', 'qwenCueTime'],
+  ['max_reply_ms', 'qwenReplyTime'],
+  ['max_buffer_ms', 'qwenBufferTime'],
+  ['max_stop_ms', 'qwenStopTime'],
+] as const;
 
 // Numeric wire values from qr_diag.h. Never display raw device-provided text.
 const wakeLabels = [
@@ -56,10 +62,13 @@ function wakeSummary(d: QwenDiagnostics) {
   );
 }
 
+function isCounter(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
 export function validDiagnostics(d?: QwenDiagnostics): d is QwenDiagnostics {
   return !!d && [0, 16000, 24000].includes(d.output_hz) &&
-    [...primary, ...secondary].every(([key]) =>
-      Number.isInteger(d[key]) && d[key] >= 0 && d[key] <= 0xffffffff);
+    [...primary, ...secondary].every(([key]) => isCounter(d[key]));
 }
 
 export const QwenConversation: Component<{ initial: QwenDiagnostics; saving: boolean }> = (props) => {
@@ -67,6 +76,12 @@ export const QwenConversation: Component<{ initial: QwenDiagnostics; saving: boo
   const [stats, setStats] = createSignal(props.initial);
   const [loading, setLoading] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
+  // Older firmware omits these fields. Only a local cue can precede a ready connection.
+  const observed = () => timings.filter(([key]) => {
+    const d = stats();
+    const ms = d[key];
+    return isCounter(ms) && ms > 0 && (d.output_hz || key === 'wake_cue_ms');
+  });
   let mounted = true;
   onCleanup(() => { mounted = false; });
 
@@ -92,6 +107,11 @@ export const QwenConversation: Component<{ initial: QwenDiagnostics; saving: boo
       <summary class="cursor-pointer py-4 font-semibold">{t('qwenConversation')}</summary>
       <div class="space-y-3 pb-4 text-sm" aria-busy={loading()}>
         <div aria-live="polite">
+          <Show when={stats().video_mode === 0 || stats().video_mode === 1}>
+            <p class="mb-1 font-semibold text-[var(--color-text-secondary)]">
+              {t(stats().video_mode === 1 ? 'qwenVideoMode' : 'qwenContinuousMode')}
+            </p>
+          </Show>
           {wakeSummary(stats())}
           <Show when={stats().output_hz}>
             <dl class="grid gap-3 grid-cols-2 sm:grid-cols-3">
@@ -103,6 +123,12 @@ export const QwenConversation: Component<{ initial: QwenDiagnostics; saving: boo
                   </div>
                 )}
               </For>
+              <Show when={isCounter(stats().local_interrupts)}>
+                <div class="min-w-0 break-words">
+                  <dt class="text-xs text-[var(--color-text-secondary)]">{t('qwenLocalInterruptions')}</dt>
+                  <dd class="font-semibold text-lg tabular-nums">{stats().local_interrupts}</dd>
+                </div>
+              </Show>
             </dl>
             <dl class="mt-3 space-y-1 text-xs text-[var(--color-text-secondary)]">
               <For each={secondary}>
@@ -114,6 +140,19 @@ export const QwenConversation: Component<{ initial: QwenDiagnostics; saving: boo
                 )}
               </For>
             </dl>
+          </Show>
+          <Show when={observed().length > 0}>
+            <dl class="mt-3 space-y-1 text-xs text-[var(--color-text-secondary)]">
+              <For each={observed()}>
+                {([key, label]) => (
+                  <div class="flex flex-wrap justify-between gap-x-3">
+                    <dt>{t(label)}</dt>
+                    <dd class="tabular-nums">{stats()[key]} ms</dd>
+                  </div>
+                )}
+              </For>
+            </dl>
+            <p class="mt-1 text-xs text-[var(--color-text-secondary)]">{t('qwenTimingHint')}</p>
           </Show>
           <Show when={failed()}><Banner kind="error" message={t('qwenStatsError')} /></Show>
         </div>

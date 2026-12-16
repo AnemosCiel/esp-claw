@@ -10,7 +10,14 @@ enum { WS_CONT = 0, WS_TEXT = 1, WS_CONTROL = 8, JSON_DEPTH_LIMIT = 16 };
 
 void qr_dialog_wake(qr_dialog_t *d, int64_t now_us)
 {
-    *d = (qr_dialog_t){.awake = true, .last_activity_us = now_us};
+    *d = (qr_dialog_t){.awake = true, .initial_window = true, .last_activity_us = now_us};
+}
+
+void qr_dialog_speech_end(qr_dialog_t *d, int64_t now_us)
+{
+    d->initial_window = false;
+    d->followup_deadline_us = 0;
+    d->last_activity_us = now_us;
 }
 
 bool qr_dialog_poll(qr_dialog_t *d, int64_t now_us, bool speaking, bool playing)
@@ -27,10 +34,64 @@ bool qr_dialog_poll(qr_dialog_t *d, int64_t now_us, bool speaking, bool playing)
     } else if (!d->speech_deadline_us) {
         d->speech_deadline_us = now_us + 120000000LL;
     }
-    if (now_us >= d->speech_deadline_us && now_us - d->last_activity_us >= 30000000LL) {
+    if (now_us >= d->speech_deadline_us &&
+        (now_us - d->last_activity_us >= 30000000LL ||
+         (d->followup_deadline_us && now_us >= d->followup_deadline_us))) {
         d->awake = false;
     }
     return d->awake;
+}
+
+void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool *video, bool listening, int64_t now_us)
+{
+    qr_followup_t *f = &s->followup;
+    bool accepted = s->asr == QR_ASR_ACCEPTED;
+    bool pending = s->asr == QR_ASR_COMMITTED && (s->tools_allowed || f->terminal);
+    // audio.done may drain before response.done or the final user transcript.
+    // Do not let this gap leak sound to a single-turn session, including the
+    // turn requesting it. A local stop explicitly revokes this transaction.
+    bool answering = s->user_turn || s->active || s->tools_allowed || s->awaiting_reply || f->terminal ||
+                     (s->turn_completed && *video);
+    f->hold_uplink = !d->awake || pending || s->awaiting_reply ||
+                     (answering && (*video || (accepted && f->request == QR_VIDEO_MODE)));
+    if (!d->awake || !listening) {
+        return;
+    }
+    if (d->initial_window && !answering) {
+        d->initial_window = false;
+        d->last_activity_us = now_us;
+    }
+    if (!f->terminal) {
+        return;
+    }
+    if (pending) {
+        // Usually the ASR precedes playback. Bound the wait for missing ASR
+        // without costing ordinary turns a fixed pause after every answer.
+        if (!f->asr_until_us) {
+            f->asr_until_us = now_us + 250000;
+        }
+        if (now_us < f->asr_until_us) {
+            return;
+        }
+    }
+    f->terminal = false;
+    bool restore = f->request == QR_CONTINUOUS_MODE;
+    if (accepted && s->turn_completed && s->has_audio && f->request != QR_KEEP_MODE) {
+        *video = !restore;
+    } else {
+        restore = false;
+    }
+    f->hold_uplink = *video;
+    if (*video) {
+        d->awake = false;
+        return;
+    }
+    if (!s->has_audio || (!s->turn_completed && !f->tool_reply)) {
+        return; // No completed audible reply. Keep the original inactivity guard.
+    }
+    d->last_activity_us = now_us;
+    d->followup_deadline_us = now_us + (restore || f->question ? 30000000LL :
+                                       f->light_ok ? 3000000LL : 8000000LL);
 }
 
 static qr_piece_result_t discard(qr_fragment_t *s)
@@ -99,6 +160,13 @@ void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint)
 bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                        const char *voiceprint_url, const qr_profile_t *profile)
 {
+    return qr_session_update_context(dst, cap, model, voice, vad, voiceprint_url, profile, NULL, NULL);
+}
+
+bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
+                               const char *voiceprint_url, const qr_profile_t *profile,
+                               const char *prior_user, const char *prior_reply)
+{
     if (!dst || !cap || !model || !*model || !voice || !*voice || strlen(voice) >= 128 ||
         !vad || !voiceprint_url) {
         return false;
@@ -131,7 +199,7 @@ bool qr_session_update(char *dst, size_t cap, const char *model, const char *voi
     memcpy(dst, prefix, sizeof(prefix) - 1);
     dst += sizeof(prefix) - 1;
     cap -= sizeof(prefix) - 1;
-    size_t used = qr_persona_instructions(dst, cap, voice, profile);
+    size_t used = qr_persona_instructions_context(dst, cap, voice, profile, prior_user, prior_reply);
     if (!used) {
         return false;
     }
@@ -168,16 +236,19 @@ bool qr_session_update(char *dst, size_t cap, const char *model, const char *voi
         cJSON_free(encoded);
         return length > 0 && (size_t)length < cap;
     }
+    // Keep legacy acoustic VAD timing. Give semantic turns on 3.8 the
+    // documented 800 ms silence interval for hesitations in conversation.
+    int silence_ms = omni38 && !strcmp(vad, "semantic_vad") ? 800 : 650;
     int n = snprintf(dst, cap,
                      ",\"tools\":%s,"
                      "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
                      "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000%s}},"
                      "\"output\":{%s%s%s\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
                      "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},"
-                     "\"turn_detection\":{\"type\":\"%s\",\"silence_duration_ms\":650}}}",
+                     "\"turn_detection\":{\"type\":\"%s\",\"silence_duration_ms\":%d}}}",
                      tools, voice, layout,
                      omni38 ? "\"voice\":\"" : "", omni38 ? voice : "", omni38 ? "\"," : "",
-                     requested_output_hz(model), vad);
+                     requested_output_hz(model), vad, silence_ms);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -234,6 +305,48 @@ static bool equals(const char *a, const char *b)
 static const char *skip_space(const char *p)
 {
     return p + strspn(p, " \t\r\n");
+}
+
+// Accept only a stand-alone utterance, never a substring of a quotation,
+// negation, question or an instruction to remember a phrase.
+static void mode_request(qr_followup_t *f, const char *text)
+{
+    static const char *const commands[] = {
+        "我在看视频", "进入视频模式", "一问一答模式", "恢复连续对话", "退出视频模式",
+    };
+    text = skip_space(text);
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        size_t n = strlen(commands[i]);
+        if (strncmp(text, commands[i], n)) {
+            continue;
+        }
+        const char *tail = skip_space(text + n);
+        if (!strncmp(tail, "。", 3) || !strncmp(tail, "！", 3)) {
+            tail += 3;
+        } else if (*tail == '.' || *tail == '!') {
+            ++tail;
+        }
+        if (!*skip_space(tail)) {
+            f->request = i < 3 ? QR_VIDEO_MODE : QR_CONTINUOUS_MODE;
+        }
+        return;
+    }
+}
+
+static bool ends_in_question(const char *text)
+{
+    size_t n = strlen(text);
+    while (n) {
+        if (strchr(" \t\r\n\"')]", text[n - 1])) {
+            --n;
+        } else if (n >= 3 && (!memcmp(text + n - 3, "”", 3) || !memcmp(text + n - 3, "’", 3) ||
+                              !memcmp(text + n - 3, "）", 3) || !memcmp(text + n - 3, "」", 3))) {
+            n -= 3;
+        } else {
+            return text[n - 1] == '?' || (n >= 3 && !memcmp(text + n - 3, "？", 3));
+        }
+    }
+    return false;
 }
 
 // Only the two advertised flat schemas are executable. Parse decimal octets
@@ -424,12 +537,17 @@ bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t)
     s->tools_allowed = false;
     unsigned count = s->call_count;
     s->call_count = 0;
+    bool all_ok = true;
     for (unsigned i = 0; i < count; ++i) {
         const qr_call_t *call = &s->calls[i];
         const char *result = "{\\\"ok\\\":false,\\\"error\\\":\\\"invalid or repeated request\\\"}";
         if (call->kind == QR_LIGHT) {
-            result = light(call->red, call->green, call->blue) ? "{\\\"ok\\\":true}" :
+            bool ok = light(call->red, call->green, call->blue);
+            all_ok &= ok;
+            result = ok ? "{\\\"ok\\\":true}" :
                      "{\\\"ok\\\":false,\\\"error\\\":\\\"light unavailable\\\"}";
+        } else {
+            all_ok = false;
         }
         char reply[320];
         int n = snprintf(reply, sizeof(reply),
@@ -442,6 +560,7 @@ bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t)
     }
     static const char resume[] = "{\"type\":\"response.create\"}";
     s->awaiting_reply = send(ctx, resume, sizeof(resume) - 1);
+    s->followup.light_ok = all_ok && s->awaiting_reply;
     return s->awaiting_reply;
 }
 
@@ -468,6 +587,8 @@ static qr_action_t server_error(const cJSON *root)
 bool qr_session_interrupt(qr_session_t *s)
 {
     bool cancel = s->active;
+    s->followup = (qr_followup_t){0};
+    s->has_audio = false;
     s->active = false;
     s->speaking = false;
     s->awaiting_reply = false;
@@ -489,8 +610,11 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         if (!unique_fields(response) || !id || !*id || strlen(id) >= sizeof(s->response_id)) {
             return QR_INVALID;
         }
-        if (s->wait_for_speech || ((s->voiceprint || s->input_blocked) &&
-                                   !s->user_turn && !s->awaiting_reply)) {
+        // An identified input is still open until its own VAD stop arrives.
+        // A stale response must not consume the new speaker's turn.
+        if ((s->speaking && s->speech_id[0]) || s->wait_for_speech ||
+            ((s->voiceprint || s->input_blocked || s->followup.hold_uplink) &&
+             !s->user_turn && !s->awaiting_reply)) {
             return QR_IGNORE;
         }
         const unsigned history = sizeof(s->recent_responses) / sizeof(s->recent_responses[0]);
@@ -505,6 +629,12 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         s->active = true;
         s->speaking = false;
         s->audio_finished = false;
+        s->has_audio = false;
+        s->followup = (qr_followup_t){
+            .tool_reply = s->awaiting_reply,
+            .light_ok = s->awaiting_reply && s->followup.light_ok,
+            .request = s->user_turn ? s->followup.request : QR_KEEP_MODE,
+        };
         s->call_count = 0;
         s->tools_allowed = s->user_turn;
         if (!s->user_turn) {
@@ -539,6 +669,8 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
             return QR_SERVER_ERROR;
         }
         if (equals(status, "canceled") || equals(status, "cancelled") || equals(status, "incomplete")) {
+            s->followup = (qr_followup_t){.terminal = true};
+            s->has_audio = false;
             return QR_MUTE;
         }
         if (allowed && equals(status, "completed")) {
@@ -548,10 +680,17 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
                 return action;
             }
         }
+        // A tool continuation is sourced but has no permission to call tools
+        // or modify a profile. Its acknowledgement ends the listening turn.
+        s->followup.tool_reply &= equals(status, "completed");
+        s->followup.terminal = true;
         return s->audio_finished ? QR_IGNORE : QR_FINISH;
     }
     if (equals(type, "response.audio_transcript.done") || equals(type, "response.text.done")) {
         event->value = field(root, equals(type, "response.text.done") ? "text" : "transcript");
+        if (event->value) {
+            s->followup.question = ends_in_question(event->value);
+        }
         return event->value ? QR_ASSISTANT_TEXT : QR_IGNORE;
     }
     if (s->audio_finished) {
@@ -566,6 +705,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         if (!event->value || !*event->value || strlen(event->value) % 4) {
             return QR_INVALID;
         }
+        s->has_audio = true;
         return QR_AUDIO;
     }
     return QR_IGNORE;
@@ -676,16 +816,21 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     if (equals(type, "input_audio_buffer.speech_started")) {
         const char *id = field(root, "item_id");
         bool fresh = fresh_speech(s, id);
-        if (s->input_blocked) {
+        if (s->input_blocked || s->followup.hold_uplink) {
             return QR_IGNORE;
         }
         if (!id || !*id || strlen(id) >= sizeof(s->speech_id)) {
             if (s->voiceprint) {
                 return block_voice(s);
             }
+            if (cJSON_GetObjectItemCaseSensitive(root, "item_id")) {
+                return QR_IGNORE; // Only an absent ID is a legacy event.
+            }
             id = ""; // Legacy events still drive playback, never profile edits.
         }
         strcpy(s->speech_id, id);
+        s->followup = (qr_followup_t){0};
+        s->has_audio = false;
         s->asr = fresh ? QR_ASR_STARTED : QR_ASR_NONE;
         s->turn_completed = false;
         // VAD owns turn transitions. A late response.cancel has no target
@@ -700,17 +845,21 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         return interrupted ? QR_BARGE : QR_MUTE;
     }
     if (equals(type, "input_audio_buffer.speech_stopped") && s->speaking) {
+        bool same = s->speech_id[0] ? equals(field(root, "item_id"), s->speech_id)
+                                    : !cJSON_GetObjectItemCaseSensitive(root, "item_id");
+        if (!same && !s->voiceprint) {
+            return QR_IGNORE; // Preserve the open input, including its ASR gate.
+        }
         if (s->input_blocked) {
             s->asr = QR_ASR_NONE;
             return QR_IGNORE;
         }
-        bool same = equals(field(root, "item_id"), s->speech_id);
-        if (s->voiceprint && !same) {
+        if (!same) {
             return block_voice(s);
         }
         s->speaking = false;
         bool retracted = cJSON_GetObjectItemCaseSensitive(root, "reason") != NULL;
-        s->asr = same && !retracted && s->asr == QR_ASR_STARTED ? QR_ASR_STOPPED : QR_ASR_NONE;
+        s->asr = !retracted && s->asr == QR_ASR_STARTED ? QR_ASR_STOPPED : QR_ASR_NONE;
         if (s->voiceprint && retracted) {
             return QR_IGNORE; // smart_turn_v2 retracted this provisional turn
         }
@@ -745,6 +894,7 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
             return QR_IGNORE;
         }
         s->asr = QR_ASR_ACCEPTED;
+        mode_request(&s->followup, event->value);
         return QR_USER_TEXT;
     }
     if (equals(type, "conversation.item.input_audio_transcription.failed")) {

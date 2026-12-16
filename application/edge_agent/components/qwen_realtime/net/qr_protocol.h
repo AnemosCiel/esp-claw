@@ -14,10 +14,13 @@ enum { QR_MESSAGE_MAX = 64 * 1024, QR_UPDATE_CAP = 8192, QR_CALL_LIMIT = 4, QR_I
 typedef struct {
     int64_t last_activity_us;
     int64_t speech_deadline_us;
+    int64_t followup_deadline_us; // Absolute across WSS retries. Zero uses the normal 30 s guard.
     bool awake;
+    bool initial_window;
 } qr_dialog_t;
 
 void qr_dialog_wake(qr_dialog_t *dialog, int64_t now_us);
+void qr_dialog_speech_end(qr_dialog_t *dialog, int64_t now_us);
 bool qr_dialog_poll(qr_dialog_t *dialog, int64_t now_us, bool speaking, bool playing);
 
 typedef struct {
@@ -42,6 +45,18 @@ typedef struct {
     uint8_t red, green, blue;
 } qr_call_t;
 
+// RX-only. No transcript is retained by the listening policy. A provisional
+// command is bound to this WSS turn, unlike the boot-local video preference.
+typedef struct {
+    enum { QR_KEEP_MODE, QR_VIDEO_MODE, QR_CONTINUOUS_MODE } request;
+    bool question;
+    bool light_ok;
+    bool tool_reply;
+    bool terminal;
+    bool hold_uplink;
+    int64_t asr_until_us;
+} qr_followup_t;
+
 typedef struct {
     enum { QR_WAIT_CREATED, QR_SEND_UPDATE, QR_WAIT_UPDATED, QR_READY, QR_BLOCKED } phase;
     bool voiceprint;
@@ -59,6 +74,8 @@ typedef struct {
     uint32_t speech_history[256];
     bool active;
     bool audio_finished;
+    bool has_audio;
+    qr_followup_t followup;
     bool speaking;
     bool user_turn;
     bool tools_allowed;
@@ -89,8 +106,16 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
 void qr_event_free(qr_event_t *event);
 bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                        const char *voiceprint_url, const qr_profile_t *profile);
+bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
+                               const char *voiceprint_url, const qr_profile_t *profile,
+                               const char *prior_user, const char *prior_reply);
 void qr_session_update_sent(qr_session_t *s);
 void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint);
+
+/* Call after each packet (listening=false) and during physical drain checks.
+ * Only a completed reply AND an open mic gate can start the next window.
+ * Publish followup.hold_uplink to TX before releasing the pending packet. */
+void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool *video, bool listening, int64_t now_us);
 
 /* Invalidate a reply and its staged commands. True authorizes one cancel request. */
 bool qr_session_interrupt(qr_session_t *s);

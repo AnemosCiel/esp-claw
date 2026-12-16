@@ -22,8 +22,15 @@ bool qr_audio_faulted(qr_audio_handle_t audio);
 bool qr_audio_take_wake(qr_audio_handle_t audio);
 void qr_audio_arm_wake(qr_audio_handle_t audio);
 
+/** RX calls just before starting the client. Only the first attempt after a
+ * wake can play a local acknowledgement and stage post-echo PCM in RAM. */
+void qr_audio_connecting(qr_audio_handle_t audio);
+
 /** Active DAC output, queued ready cue, PA drain or residual echo hold. */
 bool qr_audio_playing(qr_audio_handle_t audio);
+
+/** Current capture gate, including local cue/tail and deferred tool protection. */
+bool qr_audio_listening(qr_audio_handle_t audio);
 
 /** Use the negotiated 16000/24000 Hz from session.updated. False (0 Hz) or an
  * invalid rate mutes and flushes both directions. */

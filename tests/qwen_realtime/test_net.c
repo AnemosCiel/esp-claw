@@ -481,15 +481,15 @@ static void slow_reconnect(void)
     }
     // 8 + 2 + 8 + 4 + 8 seconds. A late event cannot extend the wake.
     CHECK(now_us - wake == 30000000);
-    CHECK(qr_receive_deadline(&dialog, now_us, false, false, 0) == NET_SLEEP);
+    CHECK(qr_receive_deadline(&dialog, now_us, false, false, 0, now_us - 1) == NET_SLEEP);
     CHECK(!qr_dialog_poll(&dialog, now_us + 1, true, true));
     qr_dialog_wake(&dialog, now_us);
     CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
     CHECK(!atomic_load(&qr_link.rx_timeout) && !qr_link.deadline_us);
     int64_t deadline = now_us + 20000000;
-    CHECK(qr_receive_deadline(&dialog, deadline - 1, false, false, deadline) == NET_OK);
-    CHECK(qr_receive_deadline(&dialog, deadline, false, false, deadline) == NET_HANDSHAKE);
-    CHECK(qr_receive_deadline(&dialog, deadline, false, false, 0) == NET_OK);
+    CHECK(qr_receive_deadline(&dialog, deadline - 1, false, false, deadline, 0) == NET_OK);
+    CHECK(qr_receive_deadline(&dialog, deadline, false, false, deadline, deadline - 1) == NET_HANDSHAKE);
+    CHECK(qr_receive_deadline(&dialog, deadline, false, false, 0, 0) == NET_OK);
     CHECK(gate.close(&gate) == 0);
 }
 
@@ -553,6 +553,7 @@ static void update(void)
     cJSON *session = ITEM(root, "session");
     ASSERT_STR(session, "voice", "Tina");
     ASSERT_STR(ITEM(session, "turn_detection"), "type", "semantic_vad");
+    CHECK(cJSON_GetNumberValue(ITEM(ITEM(session, "turn_detection"), "silence_duration_ms")) == 800);
     ASSERT_STR(ITEM(session, "input_audio_transcription"), "model", "qwen3-asr-flash-realtime");
     cJSON *modes = ITEM(session, "modalities");
     CHECK(cJSON_GetArraySize(modes) == 2);
@@ -611,6 +612,10 @@ static void update(void)
     CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == 16000);
     cJSON_Delete(root);
     CHECK(qr_session_update(message, sizeof(message), standard, "test_voice-1", "server_vad", "", NULL));
+    CHECK(qr_session_update(message, QR_UPDATE_CAP, standard, "Tina", "semantic_vad", "", NULL));
+    root = cJSON_Parse(message);
+    CHECK(cJSON_GetNumberValue(ITEM(ITEM(ITEM(root, "session"), "turn_detection"), "silence_duration_ms")) == 650);
+    cJSON_Delete(root);
 }
 
 static void receive(qr_session_t *s, const char *json, qr_action_t action, const char *value)
@@ -635,6 +640,7 @@ static void output_rates(void)
         CHECK(qr_session_update(message, QR_UPDATE_CAP, models[i], "Tina", "server_vad", "", NULL));
         cJSON *root = cJSON_Parse(message);
         cJSON *out = ITEM(ITEM(ITEM(ITEM(root, "session"), "audio"), "output"), "format");
+        CHECK(cJSON_GetNumberValue(ITEM(ITEM(ITEM(root, "session"), "turn_detection"), "silence_duration_ms")) == 650);
         CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == requested);
         cJSON_Delete(root);
         qr_session_reset(&s, models[i], false);
@@ -1061,6 +1067,60 @@ static void memory_final(qr_session_t *s, qr_persona_t *p, const char *id, const
     qr_event_free(&e);
 }
 
+static void speech_pairing(void)
+{
+    const char *late = "{\"type\":\"response.created\",\"response\":{\"id\":\"late\"}}";
+    const char *begin = "{\"type\":\"response.created\",\"response\":{\"id\":\"fresh\"}}";
+    char long_id[QR_ID_CAP + 1];
+    memset(long_id, 'x', sizeof(long_id) - 1);
+    long_id[QR_ID_CAP] = '\0';
+    for (int waiting = 0; waiting < 2; ++waiting) {
+        qr_session_t s = {.phase = QR_READY, .wait_for_speech = waiting};
+        input_event(&s, "speech_started", "A", QR_MUTE);
+        input_event(&s, "speech_stopped", "B", QR_IGNORE);
+        receive(&s, quiet, QR_IGNORE, NULL);
+        input_event(&s, "speech_stopped", "", QR_IGNORE);
+        input_event(&s, "speech_stopped", long_id, QR_IGNORE);
+        receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":null}", QR_IGNORE, NULL);
+        s.input_blocked = true;
+        input_event(&s, "speech_stopped", "B", QR_IGNORE);
+        s.input_blocked = false;
+        receive(&s, late, QR_IGNORE, NULL);
+        call_event(&s, "late", "sleep", "end_conversation", "{}", QR_IGNORE);
+        input_event(&s, "committed", "B", QR_IGNORE);
+        memory_final(&s, NULL, "B", "我在看视频", QR_IGNORE);
+        CHECK(s.speaking && !strcmp(s.speech_id, "A") && s.asr == QR_ASR_STARTED);
+        CHECK(s.wait_for_speech == waiting && !s.user_turn && !s.active && !s.tools_allowed && !s.call_count);
+        CHECK(s.followup.request == QR_KEEP_MODE);
+        input_event(&s, "speech_stopped", "A", QR_SPEECH_END);
+        CHECK(!s.speaking && s.user_turn && !s.wait_for_speech && s.asr == QR_ASR_STOPPED);
+        input_event(&s, "speech_stopped", "A", QR_IGNORE);
+        input_event(&s, "committed", "A", QR_IGNORE);
+        receive(&s, "{\"type\":\"conversation.item.input_audio_transcription.completed\","
+                "\"item_id\":\"A\",\"transcript\":\"你好\"}", QR_USER_TEXT, "你好");
+        receive(&s, begin, QR_BEGIN, NULL);
+        CHECK(s.active && s.tools_allowed);
+    }
+
+    qr_session_t s = {.phase = QR_READY};
+    input_event(&s, "speech_started", "", QR_IGNORE);
+    input_event(&s, "speech_started", long_id, QR_IGNORE);
+    receive(&s, "{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":false}", QR_IGNORE, NULL);
+    receive(&s, quiet, QR_IGNORE, NULL);
+    CHECK(!s.speaking && !s.user_turn);
+    receive(&s, speech, QR_MUTE, NULL);
+    input_event(&s, "speech_stopped", "B", QR_IGNORE);
+    input_event(&s, "speech_stopped", "", QR_IGNORE);
+    receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":null}", QR_IGNORE, NULL);
+    receive(&s, quiet, QR_SPEECH_END, NULL);
+    input_event(&s, "committed", "", QR_IGNORE);
+    memory_final(&s, NULL, "", "我在看视频", QR_IGNORE);
+    CHECK(s.asr == QR_ASR_NONE && s.followup.request == QR_KEEP_MODE);
+    receive(&s, begin, QR_BEGIN, NULL);
+    receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"fresh\",\"delta\":\"AQI=\"}",
+            QR_AUDIO, "AQI=");
+}
+
 static void memory_gate(void)
 {
     qr_session_t s = {.phase = QR_READY};
@@ -1076,7 +1136,7 @@ static void memory_gate(void)
     memory_speech(&s, "tv");
     memory_final(&s, NULL, "tv", fact, QR_IGNORE);
     input_event(&s, "speech_started", "edge", QR_MUTE);
-    input_event(&s, "speech_stopped", "wrong", QR_SPEECH_END);
+    input_event(&s, "speech_stopped", "wrong", QR_IGNORE);
     input_event(&s, "committed", "edge", QR_IGNORE);
     memory_final(&s, NULL, "edge", fact, QR_IGNORE);
     input_event(&s, "speech_started", "valid", QR_MUTE);
@@ -1359,6 +1419,211 @@ static void tool_errors(void)
         call_event(&s, "overflow", id, "end_conversation", "{}", i < QR_CALL_LIMIT ? QR_IGNORE : QR_INVALID);
     }
     CHECK(!dispatch(&s));
+}
+
+static void start_reply(qr_session_t *s)
+{
+    receive(s, "{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}", QR_BEGIN, NULL);
+    receive(s, "{\"type\":\"response.audio.delta\",\"response_id\":\"r\",\"delta\":\"AQA=\"}",
+            QR_AUDIO, "AQA=");
+    CHECK(s->has_audio);
+}
+
+static void followup_windows(void)
+{
+    CHECK(!qr_reply_elapsed_ms(0, 10000) && !qr_reply_elapsed_ms(2000, 1999));
+    CHECK(qr_reply_elapsed_ms(1000, 1000) == 1 && qr_reply_elapsed_ms(1000, 2001) == 2);
+    CHECK(qr_reply_elapsed_ms(1, INT64_MAX) == UINT32_MAX);
+    qr_session_t s = {.phase = QR_READY};
+    qr_dialog_t d;
+    bool video = false;
+    qr_dialog_wake(&d, 1);
+    qr_dialog_settle(&d, &s, &video, false, 8000000);
+    CHECK(d.initial_window && d.last_activity_us == 1);
+    qr_dialog_settle(&d, &s, &video, true, 9000000);
+    qr_dialog_settle(&d, &s, &video, true, 10000000);
+    CHECK(!d.initial_window && qr_dialog_poll(&d, 38999999, false, false));
+    CHECK(!qr_dialog_poll(&d, 39000000, false, false));
+    const char *lines[] = {"听清了。", "真的？我听清了。", "还要吗？” ", "More?", "“继续？”"};
+    for (unsigned i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        s = (qr_session_t){.phase = QR_READY};
+        qr_dialog_wake(&d, 1);
+        receive(&s, speech, QR_MUTE, NULL);
+        receive(&s, quiet, QR_SPEECH_END, NULL);
+        qr_dialog_speech_end(&d, 1000);
+        start_reply(&s);
+        receive(&s, "{\"type\":\"response.audio.done\",\"response_id\":\"r\"}", QR_FINISH, NULL);
+        qr_dialog_settle(&d, &s, &video, true, 2000);
+        CHECK(!d.followup_deadline_us && s.active);
+        snprintf(message, sizeof(message), "{\"type\":\"response.audio_transcript.done\","
+                 "\"response_id\":\"r\",\"transcript\":\"%s\"}", lines[i]);
+        receive(&s, message, QR_ASSISTANT_TEXT, lines[i]);
+        finish_turn(&s, "completed", QR_IGNORE);
+        qr_dialog_settle(&d, &s, &video, false, 3000);
+        CHECK(!d.followup_deadline_us);
+        qr_dialog_settle(&d, &s, &video, true, 4000);
+        int64_t deadline = 4000 + (i < 2 ? 8000000 : 30000000);
+        CHECK(d.followup_deadline_us == deadline);
+        qr_session_reset(&s, QR_DEFAULT_MODEL, false); // A new WSS does not restart the clock.
+        qr_dialog_settle(&d, &s, &video, true, 2000000);
+        CHECK(d.followup_deadline_us == deadline);
+        qr_dialog_t late = d;
+        CHECK(qr_receive_deadline(&late, deadline + 1, false, false, 0, deadline) == NET_SLEEP);
+        late = d;
+        CHECK(qr_receive_deadline(&late, deadline + 250000, false, false, 0, deadline - 1) == NET_SLEEP);
+        CHECK(qr_receive_deadline(&d, deadline + 1, false, false, 0, deadline - 1) == NET_OK);
+        CHECK(qr_dialog_poll(&d, deadline + 3, true, false));
+        CHECK(qr_dialog_poll(&d, deadline + 35000000, true, false));
+        qr_dialog_speech_end(&d, deadline + 35000000);
+        CHECK(!d.followup_deadline_us && qr_dialog_poll(&d, deadline + 64999999, false, false));
+        CHECK(!qr_dialog_poll(&d, deadline + 65000000, false, false));
+    }
+}
+
+static void video_commands(void)
+{
+    qr_dialog_t d;
+    qr_session_t s;
+    qr_persona_t p = {0};
+    const char *phrases[] = {"我在看视频", " 进入视频模式。", "一问一答模式！", "退出视频模式", "恢复连续对话",
+                             "不要进入视频模式", "“我在看视频”", "我在看视频？", "请记住我在看视频", "一问一答模式后面呢"};
+    for (unsigned i = 0; i < sizeof(phrases) / sizeof(phrases[0]); ++i) {
+        bool restore = i == 3 || i == 4;
+        bool video = restore;
+        s = (qr_session_t){.phase = QR_READY};
+        qr_dialog_wake(&d, 1);
+        memory_speech(&s, "user");
+        qr_dialog_speech_end(&d, 1000);
+        qr_dialog_settle(&d, &s, &video, true, 1100);
+        CHECK(s.followup.hold_uplink == restore && d.awake);
+        memory_final(&s, NULL, "other", "进入视频模式", QR_IGNORE);
+        memory_final(&s, &p, "user", phrases[i], QR_USER_TEXT);
+        start_reply(&s);
+        qr_dialog_settle(&d, &s, &video, false, 2000);
+        CHECK(s.followup.hold_uplink == (i < 5));
+        CHECK(qr_video_needs_wake(&s, video) == (i < 5));
+        if (s.followup.hold_uplink) {
+            input_event(&s, "speech_started", "television", QR_IGNORE);
+        }
+        finish_turn(&s, "completed", QR_FINISH);
+        qr_dialog_settle(&d, &s, &video, false, 3000);
+        CHECK(video == restore && d.awake);
+        qr_dialog_settle(&d, &s, &video, true, 4000);
+        CHECK(video == (i < 3) && d.awake == !video && s.followup.hold_uplink == video);
+        CHECK(d.followup_deadline_us == (video ? 0 : restore ? 30004000 : 8004000));
+    }
+
+    // A final ASR may lag both done events. Hold TX through the short grace
+    // period, then irrevocably settle the window even if the ASR never came.
+    for (unsigned late = 0; late < 2; ++late) {
+        bool video = false;
+        qr_dialog_wake(&d, 1);
+        s = (qr_session_t){.phase = QR_READY};
+        memory_speech(&s, "late");
+        qr_dialog_speech_end(&d, 2);
+        start_reply(&s);
+        receive(&s, "{\"type\":\"response.audio.done\",\"response_id\":\"r\"}", QR_FINISH, NULL);
+        qr_dialog_settle(&d, &s, &video, true, 100);
+        CHECK(s.followup.hold_uplink && !s.followup.asr_until_us);
+        finish_turn(&s, "completed", QR_IGNORE);
+        qr_dialog_settle(&d, &s, &video, true, 200);
+        qr_dialog_settle(&d, &s, &video, true, 250199);
+        CHECK(s.followup.hold_uplink && !d.followup_deadline_us);
+        if (late) {
+            qr_dialog_settle(&d, &s, &video, true, 250200);
+            CHECK(!s.followup.hold_uplink && d.followup_deadline_us == 8250200);
+        }
+        memory_final(&s, &p, "late", "进入视频模式", QR_USER_TEXT);
+        qr_dialog_settle(&d, &s, &video, true, 250201);
+        CHECK(video == !late && d.awake == !!late && s.followup.hold_uplink == video);
+        CHECK(qr_video_needs_wake(&s, video) == video);
+    }
+}
+
+static void video_failures(void)
+{
+    qr_dialog_t d;
+    bool video = true;
+    qr_persona_t p = {0};
+    const char *status[] = {"cancelled", "canceled", "incomplete", "unknown", "completed", "completed"};
+    for (unsigned i = 0; i < sizeof(status) / sizeof(status[0]); ++i) {
+        qr_session_t s = {.phase = QR_READY};
+        qr_dialog_wake(&d, 1);
+        qr_dialog_settle(&d, &s, &video, true, 100);
+        CHECK(video && !s.followup.hold_uplink);
+        memory_speech(&s, "u");
+        qr_dialog_speech_end(&d, 200);
+        if (i == 5) {
+            receive(&s, "{\"type\":\"conversation.item.input_audio_transcription.failed\",\"item_id\":\"u\"}",
+                    QR_TRANSCRIPTION_ERROR, NULL);
+        } else {
+            memory_final(&s, &p, "u", "退出视频模式", QR_USER_TEXT);
+        }
+        if (i == 4) { // No audible confirmation.
+            receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}", QR_BEGIN, NULL);
+        } else {
+            start_reply(&s);
+        }
+        qr_dialog_settle(&d, &s, &video, false, 300);
+        CHECK(s.followup.hold_uplink);
+        finish_turn(&s, status[i], i < 3 ? QR_MUTE : QR_FINISH);
+        qr_dialog_settle(&d, &s, &video, false, 400);
+        CHECK(s.followup.hold_uplink && d.awake);
+        qr_dialog_settle(&d, &s, &video, true, 500);
+        CHECK(s.followup.hold_uplink && video && !d.awake);
+    }
+    qr_session_t s = {.phase = QR_READY};
+    qr_dialog_wake(&d, 1);
+    new_turn(&s, "missing_done");
+    qr_dialog_speech_end(&d, 100);
+    qr_dialog_settle(&d, &s, &video, true, 150);
+    CHECK(s.followup.hold_uplink && d.awake && !d.followup_deadline_us);
+    qr_dialog_t expired = d;
+    CHECK(!qr_dialog_poll(&expired, 30000100, false, false));
+    CHECK(qr_session_interrupt(&s));
+    qr_dialog_wake(&d, 200);
+    qr_dialog_settle(&d, &s, &video, true, 300);
+    CHECK(d.awake && video && !s.followup.hold_uplink && !s.has_audio);
+    finish_turn(&s, "completed", QR_IGNORE);
+    CHECK(qr_dialog_poll(&d, 30000299, false, false) && !qr_dialog_poll(&d, 30000300, false, false));
+}
+
+static void tool_windows(void)
+{
+    for (unsigned i = 0; i < 5; ++i) {
+        bool video = i == 2;
+        qr_session_t s = {.phase = QR_READY};
+        qr_dialog_t d;
+        qr_dialog_wake(&d, 1);
+        new_turn(&s, "command");
+        qr_dialog_speech_end(&d, 2);
+        call_event(&s, "command", "color", "set_light", "{\"blue\":2,\"red\":1,\"green\":3}", QR_IGNORE);
+        if (i >= 3) {
+            // A mixed batch needs time to correct the rejected operation.
+            call_event(&s, "command", "second", "set_light",
+                       i == 3 ? "{}" : "{\"blue\":2,\"red\":0,\"green\":0}", QR_IGNORE);
+        }
+        finish_turn(&s, "completed", QR_TOOLS);
+        qr_dialog_settle(&d, &s, &video, false, 3);
+        CHECK(d.awake && !d.followup_deadline_us);
+        light_failure = i == 1;
+        CHECK(dispatch(&s));
+        light_failure = false;
+        qr_dialog_settle(&d, &s, &video, true, 4);
+        CHECK(s.followup.hold_uplink && d.awake && !d.followup_deadline_us);
+        CHECK(qr_video_needs_wake(&s, video) == video);
+        input_event(&s, "speech_started", "background", QR_IGNORE);
+        qr_dialog_t expired = d;
+        CHECK(!qr_dialog_poll(&expired, 30000002, false, false));
+        start_reply(&s);
+        CHECK(!s.tools_allowed && s.followup.tool_reply);
+        finish_turn(&s, "completed", QR_FINISH);
+        qr_dialog_settle(&d, &s, &video, false, 5);
+        CHECK(!d.followup_deadline_us && d.awake);
+        qr_dialog_settle(&d, &s, &video, true, 6);
+        bool all_ok = i == 0 || i == 4;
+        CHECK(d.awake == !video && d.followup_deadline_us == (video ? 0 : all_ok ? 3000006 : 8000006));
+    }
 }
 
 static void voice_update(void)
@@ -1696,6 +1961,7 @@ int main(void)
     update();
     profile_update();
     profile_limits();
+    speech_pairing();
     memory_gate();
     memory_lifecycle();
     output_rates();
@@ -1704,6 +1970,10 @@ int main(void)
     local_interrupt();
     tool_flow();
     tool_errors();
+    followup_windows();
+    video_commands();
+    video_failures();
+    tool_windows();
     voice_update();
     voice_gate();
     large_event();

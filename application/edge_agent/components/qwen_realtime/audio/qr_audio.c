@@ -30,7 +30,6 @@ enum {
     UPLINK_CAPACITY = QR_AUDIO_FRAME_SAMPLES * QR_UPLINK_FRAMES,
     AFE_MAX_CHUNK = 1024,
     DRAIN_BLOCKS = QR_DMA_DESCRIPTORS + 1,
-    ECHO_HOLD_US = 160000,
     MIC_PRIORITY = 15,
     PLAY_PRIORITY = 16,
     WAKE_PRIORITY = 5,
@@ -43,6 +42,7 @@ _Static_assert(QR_PREBUFFER_SAMPLES % QR_CLOUD_BLOCK == 0 && QR_REBUFFER_SAMPLES
                (size_t)QR_REBUFFER_SAMPLES <= PLAYBACK_FALLBACK,
                "Playback prebuffer must fit the ring and contain whole DMA blocks");
 _Static_assert(QR_CUE_SAMPLES % QR_DMA_FRAMES == 0, "Ready cue must contain whole DMA blocks");
+_Static_assert(QR_AUDIO_FRAME_SAMPLES * 1000 == QR_CODEC_RATE * 32, "Preroll assumes 32 ms TX frames");
 
 typedef struct {
     uint32_t read_frames;
@@ -55,6 +55,16 @@ typedef struct {
     int64_t last_read_us;
     int64_t max_read_gap_us;
 } turn_stats_t;
+
+// Written by the audio workers under the queue mutex. Only RX publishes
+// snapshots, so a delayed worker cannot update diagnostics for a later wake.
+typedef struct {
+    int64_t cue_us;
+    int64_t pcm_us;
+    int64_t stop_us;
+    bool interrupt_cue;
+    bool stopped;
+} audio_timing_t;
 
 struct qr_audio {
     qr_audio_board_t board;
@@ -78,7 +88,7 @@ struct qr_audio {
     qr_wake_queue_t standby;
     size_t wake_chunk;
     int16_t *wake_pcm;
-    bool cue_on_ready;
+    bool wake_pending;
     size_t cue_remaining;
     qr_ack_kind_t cue_kind;
     const char *voice; // Borrowed from the immutable boot configuration.
@@ -96,6 +106,9 @@ struct qr_audio {
     unsigned mute_blocks;
     unsigned pa_tail;
     int64_t far_until;
+    int64_t last_cue_us;
+    int64_t cue_hit_us;
+    audio_timing_t timing;
 
     qr_audio_health_t health;
     atomic_bool stopping;
@@ -131,17 +144,27 @@ static void reset_reference(qr_audio_handle_t a)
 
 // Muting the physical output is immediate. A silenced DMA revolution also prevents
 // a late write, already in flight at interruption, from leaking into the next turn.
-static void interrupt_locked(qr_audio_handle_t a)
+static void interrupt_locked(qr_audio_handle_t a, int64_t hit_us)
 {
+    qr_mic_abort_preroll(&a->gate, &a->uplink);
     ++a->playback_epoch;
     a->mute_blocks = DRAIN_BLOCKS;
     a->pa_tail = 0;
     a->cue_remaining = 0;
     a->output_in_flight = false;
-    qr_audio_board_amp(&a->board, false);
+    a->last_cue_us = 0;
+    a->cue_hit_us = 0;
+    esp_err_t muted = qr_audio_board_amp(&a->board, false);
+    if (hit_us > 0 && muted == ESP_OK) {
+        int64_t now = esp_timer_get_time();
+        if (now >= hit_us) {
+            a->timing.stop_us = now - hit_us;
+            a->timing.stopped = true;
+        }
+    }
     qr_jitter_reset(&a->jitter);
     reset_reference(a);
-    a->far_until = esp_timer_get_time() + ECHO_HOLD_US + CONFIG_QR_AEC_DELAY_MS * 1000;
+    a->far_until = qr_mic_echo_until(esp_timer_get_time(), 0, CONFIG_QR_AEC_DELAY_MS);
 }
 
 // No sample from the previous mode is ever replayed. Also flush a complete RX
@@ -176,23 +199,54 @@ bool qr_audio_begin(qr_audio_handle_t a)
     return begin;
 }
 
+static uint32_t rounded_ms(int64_t us)
+{
+    return us >= UINT32_MAX * INT64_C(1000) ? UINT32_MAX : (uint32_t)((us + 999) / 1000);
+}
+
+static void publish_timing(audio_timing_t timing)
+{
+    if (timing.cue_us) {
+        if (!timing.interrupt_cue) {
+            qr_diag_timing(QR_TIMING_CUE, rounded_ms(timing.cue_us));
+        }
+        ESP_LOGI(TAG, "latency %s_to_cue_i2s_ms=%" PRIu32,
+                 timing.interrupt_cue ? "interrupt" : "wake", rounded_ms(timing.cue_us));
+    }
+    if (timing.pcm_us) {
+        qr_diag_timing(QR_TIMING_BUFFER, rounded_ms(timing.pcm_us));
+        ESP_LOGI(TAG, "latency pcm_to_i2s_ms=%" PRIu32, rounded_ms(timing.pcm_us));
+    }
+    if (timing.stopped) {
+        qr_diag_timing(QR_TIMING_STOP, rounded_ms(timing.stop_us));
+        ESP_LOGI(TAG, "latency interrupt_to_pa_off_us=%" PRId64, timing.stop_us);
+    }
+}
+
 bool qr_audio_poll(qr_audio_handle_t a, int64_t arrival_us, bool *blocked, bool *tool_ready)
 {
     xSemaphoreTake(a->lock, portMAX_DELAY);
+    if (a->gate.mode == QR_MIC_PREROLL) {
+        // Expire even if the capture worker is blocked in the driver.
+        qr_mic_preroll(&a->gate, &a->uplink, 0, esp_timer_get_time());
+    }
     bool stop = a->gate.mode == QR_MIC_STOPPED;
     if (stop) {
         switch_mic_locked(a, QR_MIC_CANCELLING);
     }
     *tool_ready = a->gate.mode == QR_MIC_LISTEN && a->gate.tool_pending;
     *blocked = !qr_mic_accept_vad(&a->gate, arrival_us);
+    audio_timing_t timing = a->timing;
+    a->timing = (audio_timing_t){0};
     xSemaphoreGive(a->lock);
+    publish_timing(timing);
     return stop;
 }
 
 bool qr_audio_can_send(qr_audio_handle_t a, uint32_t epoch)
 {
     xSemaphoreTake(a->lock, portMAX_DELAY);
-    bool allowed = qr_mic_can_send(&a->gate, epoch);
+    bool allowed = a->ready && qr_mic_can_send(&a->gate, epoch);
     xSemaphoreGive(a->lock);
     return allowed;
 }
@@ -246,8 +300,10 @@ void qr_audio_interrupt(qr_audio_handle_t a)
     if (a->stats.deltas || a->stats.overflows) {
         stats = take_stats_locked(a);
     }
-    if (a->ready && a->gate.mode != QR_MIC_STOPPED) {
-        interrupt_locked(a);
+    if (qr_mic_connecting(&a->gate)) {
+        interrupt_locked(a, 0);
+    } else if (a->ready && a->gate.mode != QR_MIC_STOPPED) {
+        interrupt_locked(a, 0);
         switch_mic_locked(a, QR_MIC_HOLD);
     }
     xSemaphoreGive(a->lock);
@@ -266,6 +322,18 @@ bool qr_audio_playing(qr_audio_handle_t a)
     return playing;
 }
 
+bool qr_audio_listening(qr_audio_handle_t a)
+{
+    if (!a) {
+        return false;
+    }
+    xSemaphoreTake(a->lock, portMAX_DELAY);
+    bool listening = a->ready && !atomic_load(&a->stopping) && !qr_audio_faulted(a) &&
+                     qr_mic_can_send(&a->gate, a->gate.epoch);
+    xSemaphoreGive(a->lock);
+    return listening;
+}
+
 bool qr_audio_take_wake(qr_audio_handle_t a)
 {
     if (!a) {
@@ -275,7 +343,7 @@ bool qr_audio_take_wake(qr_audio_handle_t a)
     bool hit = !a->ready && a->standby.pending;
     if (hit) {
         a->standby.pending = false;
-        a->cue_on_ready = true;
+        a->wake_pending = true;
     }
     xSemaphoreGive(a->lock);
     return hit;
@@ -286,12 +354,30 @@ void qr_audio_arm_wake(qr_audio_handle_t a)
     if (a) {
         xSemaphoreTake(a->lock, portMAX_DELAY);
         if (!a->ready) {
-            ++a->gate.epoch;
-            a->cue_on_ready = false;
+            if (qr_mic_connecting(&a->gate)) {
+                interrupt_locked(a, 0);
+            }
+            qr_mic_switch(&a->gate, QR_MIC_OFFLINE, &a->uplink);
+            a->wake_pending = false;
+            a->cue_hit_us = 0;
             qr_wake_reset(&a->standby, true);
         }
         xSemaphoreGive(a->lock);
     }
+}
+
+void qr_audio_connecting(qr_audio_handle_t a)
+{
+    xSemaphoreTake(a->lock, portMAX_DELAY);
+    if (a->wake_pending && !a->ready && !atomic_load(&a->stopping)) {
+        a->wake_pending = false;
+        switch_mic_locked(a, QR_MIC_WAKING);
+        start_cue_locked(a, QR_ACK_WAKE);
+        if (qr_audio_faulted(a)) {
+            qr_mic_abort_preroll(&a->gate, &a->uplink);
+        }
+    }
+    xSemaphoreGive(a->lock);
 }
 
 void qr_audio_set_ready(qr_audio_handle_t a, bool ready, unsigned output_hz)
@@ -301,30 +387,37 @@ void qr_audio_set_ready(qr_audio_handle_t a, bool ready, unsigned output_hz)
     }
     turn_stats_t stats = {0};
     xSemaphoreTake(a->lock, portMAX_DELAY);
-    if (ready && output_hz != QR_NATIVE_RATE && output_hz != QR_CLOUD_RATE) {
+    if (atomic_load(&a->stopping) || (ready && output_hz != QR_NATIVE_RATE && output_hz != QR_CLOUD_RATE)) {
         ready = false;
     }
-    if (a->ready != ready || (ready && a->jitter.block != output_hz * QR_BLOCK_MS / 1000)) {
+    bool connecting = qr_mic_connecting(&a->gate);
+    a->wake_pending = false;
+    if (connecting || a->ready != ready || (ready && a->jitter.block != output_hz * QR_BLOCK_MS / 1000)) {
         if (a->ready && ready) {
-            interrupt_locked(a);
+            interrupt_locked(a, 0);
+        }
+        // Authenticate only this first attempt. An expired / failed attempt
+        // takes the usual fresh epoch, including the RX DMA drain.
+        bool keep = ready && connecting && !qr_audio_faulted(a) &&
+                    qr_mic_promote(&a->gate, &a->uplink, esp_timer_get_time());
+        if (!keep) {
+            switch_mic_locked(a, ready ? QR_MIC_HOLD : QR_MIC_OFFLINE);
+            stats = take_stats_locked(a);
         }
         a->ready = ready;
-        switch_mic_locked(a, ready ? QR_MIC_HOLD : QR_MIC_OFFLINE);
-        stats = take_stats_locked(a);
         if (ready) {
             qr_jitter_configure(&a->jitter, output_hz);
-            if (a->cue_on_ready) {
-                start_cue_locked(a, QR_ACK_WAKE);
-                a->cue_on_ready = false;
-            }
         } else {
-            interrupt_locked(a);
+            interrupt_locked(a, 0);
         }
     }
+    audio_timing_t timing = a->timing;
+    a->timing = (audio_timing_t){0};
     xSemaphoreGive(a->lock);
     if (!ready) {
         xSemaphoreGive(a->available);
     }
+    publish_timing(timing);
     publish_stats(ready ? "reconfigure" : "disconnect", stats);
 }
 
@@ -402,7 +495,7 @@ void qr_audio_finish(qr_audio_handle_t a, bool tool_pending)
         a->gate.mode = QR_MIC_DRAIN;
         a->jitter.finished = true;
     }
-    if (tool_pending && a->gate.mode != QR_MIC_STOPPED) {
+    if (a->ready && tool_pending && a->gate.mode != QR_MIC_STOPPED) {
         if (a->gate.mode == QR_MIC_LISTEN) {
             // A late response.done can carry a tool after audio.done drained.
             switch_mic_locked(a, QR_MIC_LISTEN);
@@ -453,12 +546,16 @@ static void wake_task(void *arg)
         bool hit = qr_wake_detect(a->wake, a->wake_pcm, epoch != last_epoch, interrupt);
         last_epoch = epoch;
         if (hit) {
+            int64_t hit_us = esp_timer_get_time();
             xSemaphoreTake(a->lock, portMAX_DELAY);
             bool latched = interrupt == a->ready && qr_wake_latch(&a->standby, epoch);
             if (latched && interrupt) {
                 // Silence locally even if RX is blocked on a network operation.
-                interrupt_locked(a);
+                interrupt_locked(a, hit_us);
                 switch_mic_locked(a, QR_MIC_STOPPED);
+            }
+            if (latched) {
+                a->cue_hit_us = hit_us;
             }
             xSemaphoreGive(a->lock);
             if (latched) {
@@ -488,19 +585,23 @@ static void mic_task(void *arg)
         xSemaphoreGive(a->lock);
 
         esp_err_t err = qr_audio_board_read(&a->board, a->mr, a->feed_frames);
-        record_health(a, QR_HEALTH_MIC, err);
         if (err != ESP_OK) {
             pending = 0;
             xSemaphoreTake(a->lock, portMAX_DELAY);
+            if (session == a->gate.epoch) {
+                qr_mic_abort_preroll(&a->gate, &a->uplink);
+            }
             if (a->standby.armed) {
                 qr_wake_reset(&a->standby, true);
             }
             xSemaphoreGive(a->lock);
+            record_health(a, QR_HEALTH_MIC, err);
             vTaskDelay(pdMS_TO_TICKS(20) + 1);
             continue;
         }
+        record_health(a, QR_HEALTH_MIC, err);
         xSemaphoreTake(a->lock, portMAX_DELAY);
-        if (!a->ready || session != a->gate.epoch) {
+        if ((!a->ready && !qr_mic_connecting(&a->gate)) || session != a->gate.epoch) {
             if (session == a->gate.epoch && a->standby.armed && !a->mute_blocks &&
                 esp_timer_get_time() >= a->far_until) {
                 qr_wake_push(&a->standby, a->mr, a->feed_frames);
@@ -517,24 +618,34 @@ static void mic_task(void *arg)
         // or a second asynchronous feed/fetch queue.
         size_t bytes = afe_aec_process(a->aec, a->mr, a->clean);
         bool valid = bytes == a->feed_frames * sizeof(*a->clean);
-        record_health(a, QR_HEALTH_AEC, valid ? ESP_OK : ESP_ERR_INVALID_SIZE);
         if (!valid) {
             pending = 0;
             xSemaphoreTake(a->lock, portMAX_DELAY);
+            if (session == a->gate.epoch) {
+                qr_mic_abort_preroll(&a->gate, &a->uplink);
+            }
             if (session == a->gate.epoch && a->standby.armed) {
                 qr_wake_reset(&a->standby, true);
             }
             xSemaphoreGive(a->lock);
+            record_health(a, QR_HEALTH_AEC, ESP_ERR_INVALID_SIZE);
             vTaskDelay(1);
             continue;
         }
-        const int64_t now = esp_timer_get_time();
+        record_health(a, QR_HEALTH_AEC, ESP_OK);
+        const int64_t captured_us = esp_timer_get_time();
         xSemaphoreTake(a->lock, portMAX_DELAY);
-        if (!a->ready || session != a->gate.epoch) {
+        if (session != a->gate.epoch || atomic_load(&a->stopping)) {
             xSemaphoreGive(a->lock);
             continue;
         }
-        if (!qr_mic_can_send(&a->gate, session)) {
+        if (a->gate.mode == QR_MIC_PREROLL) {
+            if (!qr_mic_preroll(&a->gate, &a->uplink, pending + a->feed_frames, esp_timer_get_time())) {
+                pending = 0;
+                xSemaphoreGive(a->lock);
+                continue;
+            }
+        } else if (!qr_mic_can_send(&a->gate, session)) {
             pending = 0;
             // The AEC keeps adapting. Protected PCM goes only to local recognition.
             if (a->standby.armed && !a->cue_remaining && !a->mute_blocks) {
@@ -550,7 +661,7 @@ static void mic_task(void *arg)
                                      a->discard_samples - a->feed_frames : 0;
             }
             if (qr_mic_release(&a->gate, queued || a->discard_samples, a->output_in_flight,
-                               tail, a->far_until, now)) {
+                               tail, a->far_until, captured_us)) {
                 qr_wake_reset(&a->standby, false);
             }
             xSemaphoreGive(a->lock);
@@ -571,7 +682,9 @@ static void mic_task(void *arg)
                     if (a->uplink.count > a->stats.uplink_peak) {
                         a->stats.uplink_peak = a->uplink.count;
                     }
-                    xSemaphoreGive(a->available);
+                    if (a->ready) {
+                        xSemaphoreGive(a->available);
+                    }
                 }
                 pending = 0;
             }
@@ -584,6 +697,8 @@ static void mic_task(void *arg)
 typedef struct {
     qr_playback_dsp_t dsp;
     uint32_t epoch;
+    int64_t origin_us;
+    bool cue;
 } playback_t;
 
 static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
@@ -598,15 +713,23 @@ static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
         p->epoch = a->playback_epoch;
     }
     const size_t block = a->jitter.block;
-    if (a->ready && !a->mute_blocks && !p->dsp.flush) {
+    p->origin_us = 0;
+    if (!a->mute_blocks && !p->dsp.flush) {
         if (a->cue_remaining) {
             cue = a->cue_remaining;
             kind = a->cue_kind;
             a->cue_remaining -= QR_DMA_FRAMES;
-        } else {
+            p->origin_us = a->cue_hit_us;
+            a->cue_hit_us = 0;
+        } else if (a->ready) {
+            // Read before pull: it can reset a short completed reply. Never
+            // attribute an older draining prefix or a recovery to a new turn.
+            int64_t first = qr_jitter_origin(&a->jitter);
             count = qr_jitter_pull(&a->jitter, a->cloud, block, &end, esp_timer_get_time());
+            p->origin_us = count ? first : 0;
         }
     }
+    p->cue = cue != 0;
     // Drain the EQ on starvation too, before resuming from a new prebuffer.
     bool sound = cue || count || p->dsp.flush ||
                  (p->dsp.active && (a->profile || (end && block == QR_CLOUD_BLOCK)));
@@ -644,26 +767,42 @@ static void playback_task(void *arg)
         bool sound = prepare_playback(a, &state);
         // I2S, including continuous silence, is the only playback clock.
         esp_err_t err = qr_audio_board_write(&a->board, a->stereo);
+        int64_t written_us = state.origin_us ? esp_timer_get_time() : 0;
         xSemaphoreTake(a->lock, portMAX_DELAY);
         if (err != ESP_OK && state.epoch == a->playback_epoch) {
-            interrupt_locked(a);
+            interrupt_locked(a, 0);
         } else if (state.epoch == a->playback_epoch) {
             if (a->mute_blocks) {
                 --a->mute_blocks;
             }
             if (sound && !a->pa_tail && qr_audio_board_amp(&a->board, true) != ESP_OK) {
-                interrupt_locked(a);
+                interrupt_locked(a, 0);
             } else {
                 if (sound) {
                     a->pa_tail = DRAIN_BLOCKS;
+                    if (state.origin_us > 0 && written_us > state.origin_us) {
+                        if (state.cue) {
+                            a->timing.cue_us = written_us - state.origin_us;
+                            a->timing.interrupt_cue = a->cue_kind == QR_ACK_INTERRUPT;
+                        } else {
+                            a->timing.pcm_us = written_us - state.origin_us;
+                        }
+                    }
                 } else if (a->pa_tail && !--a->pa_tail) {
-                    qr_audio_board_amp(&a->board, false);
-                    // Hold from the physical PA tail, including quiet synthesized audio.
-                    a->far_until = esp_timer_get_time() + ECHO_HOLD_US + CONFIG_QR_AEC_DELAY_MS * 1000;
+                    esp_err_t muted = qr_audio_board_amp(&a->board, false);
+                    if (muted != ESP_OK) {
+                        qr_mic_abort_preroll(&a->gate, &a->uplink);
+                    }
+                    a->far_until = qr_mic_echo_until(esp_timer_get_time(), muted == ESP_OK ? a->last_cue_us : 0,
+                                                     CONFIG_QR_AEC_DELAY_MS);
+                    a->last_cue_us = 0;
                 }
-                if (a->ready) {
+                if (a->ready || qr_mic_connecting(&a->gate)) {
                     // The reference is exactly the scaled mono PCM duplicated to the DAC.
                     qr_ref_write(&a->ref, a->mono, QR_DMA_FRAMES, a->ref.capacity);
+                    if (sound) {
+                        a->last_cue_us = state.cue ? esp_timer_get_time() : 0;
+                    }
                 }
             }
         }

@@ -36,7 +36,9 @@ void qr_pcm_clear(qr_pcm_ring_t *ring);
 
 // Protected by the audio mutex. In-flight reads and TX batches carry epoch.
 typedef enum {
-    QR_MIC_OFFLINE, QR_MIC_LISTEN, QR_MIC_ANSWER, QR_MIC_DRAIN, QR_MIC_STOPPED, QR_MIC_CANCELLING, QR_MIC_HOLD
+    QR_MIC_OFFLINE, QR_MIC_LISTEN, QR_MIC_ANSWER, QR_MIC_DRAIN, QR_MIC_STOPPED, QR_MIC_CANCELLING, QR_MIC_HOLD,
+    // First connection only. None of these states permits TX or cloud VAD.
+    QR_MIC_WAKING, QR_MIC_PREROLL, QR_MIC_EXPIRED
 } qr_mic_mode_t;
 
 typedef struct {
@@ -51,6 +53,14 @@ bool qr_mic_release(qr_mic_gate_t *gate, bool queued, bool in_flight, bool pa_ta
                     int64_t echo_until, int64_t now);
 bool qr_mic_can_send(const qr_mic_gate_t *gate, uint32_t epoch);
 bool qr_mic_accept_vad(const qr_mic_gate_t *gate, int64_t arrival);
+bool qr_mic_connecting(const qr_mic_gate_t *gate);
+void qr_mic_abort_preroll(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink);
+// Include any partial frame in incoming. Never drop only the first word on overflow.
+bool qr_mic_preroll(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, size_t incoming, int64_t now);
+// Only on session.updated. False requires a fresh HOLD and RX drain.
+bool qr_mic_promote(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, int64_t now);
+// Zero cue time retains the full guard for answers, aborted output and unknown timing.
+int64_t qr_mic_echo_until(int64_t pa_off_us, int64_t last_cue_us, unsigned reference_ms);
 
 // The epoch invalidates inference already in progress at an audio discontinuity.
 typedef struct {
@@ -96,7 +106,8 @@ typedef struct {
     size_t block;
     size_t rebuffer;
     size_t drain; // Already completed audio preceding a new response.
-    int64_t startup_us; // First packet, then the previous playback tick during a hold.
+    int64_t startup_us; // First PCM packet of the current response.
+    int64_t cadence_us; // Last regular packet (zero disqualifies), then previous tick during a hold.
     int64_t hold_us;
     size_t first_samples;
     uint8_t stalls;
@@ -113,6 +124,8 @@ typedef struct {
 bool qr_jitter_configure(qr_jitter_t *jitter, unsigned output_hz);
 // Pass monotonic microseconds for the initial rate estimate. Nonpositive means unavailable.
 bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n, int64_t now_us);
+// Snapshot before pull. Only use for a nonempty successful first I2S write.
+int64_t qr_jitter_origin(const qr_jitter_t *jitter);
 size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end, int64_t now_us);
 void qr_jitter_reset(qr_jitter_t *jitter);
 // Consume once at a turn boundary. Resetting playback alone preserves the totals.

@@ -91,6 +91,20 @@ static const char *spaces(const char *s)
     return s;
 }
 
+void qr_profile_excerpt(char *dst, size_t cap, const char *text)
+{
+    if (!dst || !cap) return;
+    memset(dst, 0, cap);
+    if (!text) return;
+    size_t n = strlen(text);
+    if (!valid_line(text, n + 1)) return;
+    if (n >= cap) {
+        n = cap - 1;
+        while (n && ((unsigned char)text[n] & 0xc0) == 0x80) --n;
+    }
+    if (spaces(text) < text + n) memcpy(dst, text, n);
+}
+
 static const char *argument(const char *s)
 {
     s = spaces(s);

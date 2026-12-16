@@ -140,6 +140,12 @@ export type QwenSettings = {
 export type QwenDiagnostics = {
   wake_state?: number;
   last_issue?: number;
+  video_mode?: number;
+  local_interrupts?: number;
+  wake_cue_ms?: number;
+  max_reply_ms?: number;
+  max_buffer_ms?: number;
+  max_stop_ms?: number;
   output_hz: number;
   connections: number;
   vad_interrupts: number;

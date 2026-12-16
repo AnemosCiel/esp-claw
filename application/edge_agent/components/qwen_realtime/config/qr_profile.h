@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define QR_PROFILE_COUNT 3
@@ -32,6 +33,10 @@ typedef enum {
 
 void qr_profile_defaults(qr_profile_t *p);
 bool qr_profile_valid(const qr_profile_t *p);
+
+/* Copy a single-line UTF-8 excerpt into separate transient storage. Validate
+ * the entire source even when the destination fits only a prefix. */
+void qr_profile_excerpt(char *dst, size_t cap, const char *text);
 
 /* Use only a final, attributed user transcript. Edits the active person in
  * memory, never the global soul or revision. True means a field changed. */

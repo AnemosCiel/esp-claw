@@ -717,11 +717,15 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       check(!posts.length && !wifiPosts.length && !calls.includes('/api/restart') && getCount() === 6,
         'Manual refresh never saves or restarts');
 
-      const update = async (snapshot, fields, ...labels) => {
+      const readSnapshot = async (snapshot, fields) => {
         const before = getCount();
         diagnosticsReply = () => Response.json({ diagnostics: { ...snapshot, ...fields } });
         refresh.click();
         await until(() => !refresh.disabled && getCount() === before + 1, 'Missing wake status refresh');
+        check(!failed(), 'Optional diagnostics do not break a valid snapshot');
+      };
+      const update = async (snapshot, fields, ...labels) => {
+        await readSnapshot(snapshot, fields);
         assert.deepEqual(values(), snapshot.output_hz ? expected : []);
         check(!failed() && labels.every((label) => conversation.textContent.includes(label)),
           'Expected wake diagnostics: ' + labels.join(', '));
@@ -745,7 +749,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       await update(diagnostics, { wake_state: 1, last_issue: 3 }, recent, 'DNS');
       await update(diagnostics, { wake_state: 5, last_issue: 5 }, recent, 'API Key');
       await update(diagnostics, { wake_state: 2, last_issue: 3 }, earlier, 'DNS', text('已就绪', 'Ready for'));
-      await update(diagnostics, { wake_state: 3, last_issue: 3 }, earlier, text('自动待机', 'after inactivity'));
+      await update(diagnostics, { wake_state: 3, last_issue: 3 }, earlier, text('自动待机', 'standby automatically'));
       await update(diagnostics, { wake_state: 4, last_issue: 0 }, text('语音指令', 'voice command'));
       check(!conversation.textContent.includes(earlier), 'No stale issue after a clean wake');
       for (const fields of [{ wake_state: 2 }, { last_issue: 7 }, { wake_state: '2', last_issue: 0 },
@@ -758,6 +762,37 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       }
       await update(empty, { wake_state: 2, last_issue: 0 }, unknown);
       await update(empty, { last_issue: 3 }, unknown, recent, 'DNS');
+      const video = text('视频模式 · 一问一答', 'Video mode · One reply per wake');
+      const continuous = text('连续对话', 'Continuous conversation');
+      const latest = {
+        wake_state: 2, last_issue: 0, video_mode: 1, local_interrupts: 7,
+        wake_cue_ms: 51, max_reply_ms: 702, max_buffer_ms: 245, max_stop_ms: 4,
+      };
+      const extended = [...expected.slice(0, 5), '7', ...expected.slice(5)];
+      await readSnapshot(diagnostics, latest);
+      assert.deepEqual(values(), [...extended, '51 ms', '702 ms', '245 ms', '4 ms']);
+      check([video, text('云端语音打断', 'Cloud voice interruptions'), text('本地打断词触发', 'Local stop phrases'),
+        text('唤醒命中', 'Wake detection'), text('首个音频包', 'first audio packet'),
+        text('音频入队', 'Audio queued'), text('请求关闭功放', 'amplifier mute request'),
+        text('请勿相加', 'Do not add')].every((s) => conversation.textContent.includes(s)),
+        'Mode and software intervals are labelled separately from acoustic measurements');
+      await readSnapshot(diagnostics, { ...latest, video_mode: 0, wake_cue_ms: 0, max_reply_ms: 0,
+        max_buffer_ms: 0, max_stop_ms: 0, local_interrupts: 0 });
+      assert.deepEqual(values(), [...expected.slice(0, 5), '0', ...expected.slice(5)]);
+      check(conversation.textContent.includes(continuous) && !conversation.textContent.includes(video),
+        'Unobserved durations are hidden, a zero count is valid, and mode tracks the last read');
+      await readSnapshot(empty, { ...latest, wake_state: 1 });
+      assert.deepEqual(values(), ['51 ms']);
+      check(conversation.textContent.includes(video) && conversation.textContent.includes(text('正在连接', 'Connecting')),
+        'A local acknowledgement can precede the first connection');
+      await readSnapshot(diagnostics, { ...latest, video_mode: '1', local_interrupts: -1,
+        wake_cue_ms: 'internal-error', max_reply_ms: 1.5, max_buffer_ms: 4294967296, max_stop_ms: 4294967295 });
+      assert.deepEqual(values(), [...expected, '4294967295 ms']);
+      check(![continuous, video, 'internal-error'].some((s) => conversation.textContent.includes(s)),
+        'Malformed optional fields cannot inject text, select a mode, or obscure valid counters');
+      await update(diagnostics, { video_mode: 2, local_interrupts: null, max_stop_ms: false });
+      check(![continuous, video].some((s) => conversation.textContent.includes(s)),
+        'Newer unrecognized modes do not default to continuous conversation');
       await update(empty, {}, text('还没有就绪', 'No connection'));
       check(!conversation.textContent.includes('DNS') && !posts.length && !wifiPosts.length &&
         draft.every(([label, value]) => field(label).value === value), 'Wake refresh preserves drafts and supports legacy data');
@@ -966,7 +1001,10 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         await until(() => d.querySelector('[role=dialog]'), 'Missing restart dialog in ' + lang);
         button(text('取消', 'Cancel')).click();
       };
-      check(['千问大小姐', 'Momo', '30', '关机', '就聊到这吧', '等一下', '停一下', '暂停',
+      check(['千问大小姐', 'Momo', '关机', '就聊到这吧', '等一下', '停一下', '暂停',
+        '我在看视频', '恢复连续对话', text('8 秒', '8 seconds'), text('3 秒', '3 seconds'),
+        text('30 秒', '30 seconds'), text('云端可能仍在连接', 'cloud may still be connecting'),
+        text('待机和播放时不上传', 'uploads pause in standby and during playback'), '1.28',
         '在哦', '你说', text('短提示音', 'short tone'), text('蓝色', 'light blue')]
         .every((s) => main.textContent.includes(s)), 'Wake, cue, interruptions, light and sleep guidance ' + lang);
       check(!start().disabled && voice().value === 'Tina' && vad().value === 'server_vad',

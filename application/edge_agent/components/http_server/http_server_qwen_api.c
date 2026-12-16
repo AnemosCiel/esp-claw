@@ -46,7 +46,13 @@ static bool add_diagnostics(cJSON *root)
            cJSON_AddNumberToObject(obj, "worst_stall_ms", d.worst_stall_ms) &&
            cJSON_AddNumberToObject(obj, "overflows", d.overflows) &&
            cJSON_AddNumberToObject(obj, "wake_state", d.wake_state) &&
-           cJSON_AddNumberToObject(obj, "last_issue", d.last_issue);
+           cJSON_AddNumberToObject(obj, "last_issue", d.last_issue) &&
+           cJSON_AddNumberToObject(obj, "video_mode", d.video_mode) &&
+           cJSON_AddNumberToObject(obj, "local_interrupts", d.local_interrupts) &&
+           cJSON_AddNumberToObject(obj, "wake_cue_ms", d.wake_cue_ms) &&
+           cJSON_AddNumberToObject(obj, "max_reply_ms", d.max_reply_ms) &&
+           cJSON_AddNumberToObject(obj, "max_buffer_ms", d.max_buffer_ms) &&
+           cJSON_AddNumberToObject(obj, "max_stop_ms", d.max_stop_ms);
 }
 
 static esp_err_t send_settings(httpd_req_t *req, const qr_config_t *cfg, bool recovery_required)

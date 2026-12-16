@@ -45,7 +45,7 @@ void qr_diag_get(qr_diag_t *out)
 void qr_diag_wake(void)
 {
     portENTER_CRITICAL(&s_service.lock);
-    s_service.diag = (qr_diag_t){.wake_state = QR_WAKE_PENDING};
+    s_service.diag = (qr_diag_t){.wake_state = QR_WAKE_PENDING, .video_mode = s_service.diag.video_mode};
     portEXIT_CRITICAL(&s_service.lock);
 }
 
@@ -90,6 +90,44 @@ void qr_diag_connected(uint32_t output_hz)
         s_service.diag.wake_state = QR_WAKE_READY;
         s_service.diag.output_hz = output_hz;
         s_service.diag.connections = sat_add(s_service.diag.connections, 1);
+    }
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_diag_video_mode(bool enabled)
+{
+    portENTER_CRITICAL(&s_service.lock);
+    s_service.diag.video_mode = enabled;
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_diag_timing(qr_timing_t kind, uint32_t elapsed_ms)
+{
+    qr_diag_t *d = &s_service.diag;
+    uint32_t ms = elapsed_ms ? elapsed_ms : 1; // Zero means unobserved on the wire.
+    portENTER_CRITICAL(&s_service.lock);
+    if (kind == QR_TIMING_CUE && wake_active(d) && !d->wake_cue_ms) {
+        // Local acknowledgement can overlap the first handshake.
+        d->wake_cue_ms = ms;
+    } else if (d->wake_state == QR_WAKE_READY) {
+        uint32_t *peak = NULL;
+        switch (kind) {
+        case QR_TIMING_REPLY:
+            peak = &d->max_reply_ms;
+            break;
+        case QR_TIMING_BUFFER:
+            peak = &d->max_buffer_ms;
+            break;
+        case QR_TIMING_STOP:
+            d->local_interrupts = sat_add(d->local_interrupts, 1);
+            peak = &d->max_stop_ms;
+            break;
+        default:
+            break;
+        }
+        if (peak && ms > *peak) {
+            *peak = ms;
+        }
     }
     portEXIT_CRITICAL(&s_service.lock);
 }

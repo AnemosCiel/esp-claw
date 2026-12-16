@@ -369,6 +369,108 @@ static void check_wake_queue(void)
     CHECK(!qr_wake_latch(&q, epoch) && qr_wake_latch(&q, q.epoch));
 }
 
+static void check_cue_guard(void)
+{
+    // Seven 16 ms drain blocks have elapsed since the final cue reference.
+    const int64_t off = 1000000, cue = off - 112000;
+    int64_t ready = qr_mic_echo_until(off, cue, 80);
+    CHECK(ready == off + 160000);
+    CHECK(qr_mic_echo_until(off, cue, 0) == ready);
+    CHECK(qr_mic_echo_until(off, cue, 160) == ready + 48000);
+    CHECK(qr_mic_echo_until(off, off - 20000, 80) == ready + 60000);
+    CHECK(qr_mic_echo_until(off, 0, 80) == ready + 80000); // No credit for an answer or stop.
+    CHECK(qr_mic_echo_until(off, off + 1, 80) == ready + 80000);
+    CHECK(qr_mic_echo_until(INT64_MAX - 1, 0, 80) == INT64_MAX);
+
+    qr_mic_gate_t gate = {.mode = QR_MIC_HOLD};
+    uint32_t old = gate.epoch;
+    CHECK(!qr_mic_release(&gate, false, false, false, ready, ready - 1));
+    CHECK(!qr_mic_release(&gate, true, false, false, ready, ready)); // RX DMA still draining.
+    CHECK(!qr_mic_release(&gate, false, true, false, ready, ready));
+    CHECK(!qr_mic_release(&gate, false, false, true, ready, ready));
+    CHECK(qr_mic_release(&gate, false, false, false, ready, ready));
+    CHECK(!qr_mic_can_send(&gate, old) && qr_mic_can_send(&gate, gate.epoch));
+    CHECK(!qr_mic_accept_vad(&gate, ready - 1) && qr_mic_accept_vad(&gate, ready));
+}
+
+static void check_wake_preroll(void)
+{
+    enum { FRAME = 512, WINDOW = 1280000 };
+    static int16_t memory[QR_UPLINK_FRAMES * FRAME];
+    int16_t frame[FRAME] = {123, -456}, out[FRAME];
+    uint32_t dropped = 0;
+    qr_pcm_ring_t up = {.pcm = memory, .capacity = COUNT(memory)};
+    qr_mic_gate_t gate = {0};
+    const int64_t release = 1000000;
+    // The network may be ready before the last cue block. The protected
+    // capture epoch cannot follow it through the DMA / echo gate.
+    qr_mic_switch(&gate, QR_MIC_WAKING, &up);
+    uint32_t protected = gate.epoch;
+    CHECK(qr_mic_connecting(&gate) && !qr_mic_preroll(&gate, &up, FRAME, release));
+    CHECK(qr_mic_promote(&gate, &up, release - 1000) && gate.mode == QR_MIC_HOLD);
+    CHECK(!qr_mic_release(&gate, true, false, false, release, release));
+    CHECK(!qr_mic_can_send(&gate, protected));
+    CHECK(qr_mic_release(&gate, false, false, false, release, release));
+    CHECK(!qr_mic_can_send(&gate, protected) && qr_mic_can_send(&gate, gate.epoch));
+
+    // The slow connection may retain only clean, post-cue speech. No TX
+    // permission or VAD before session.updated, even with a complete frame.
+    qr_mic_switch(&gate, QR_MIC_WAKING, &up);
+    protected = gate.epoch;
+    CHECK(!qr_mic_release(&gate, false, true, false, release, release));
+    CHECK(!qr_mic_release(&gate, false, false, true, release, release));
+    CHECK(!qr_mic_release(&gate, false, false, false, release, release - 1));
+    CHECK(qr_mic_release(&gate, false, false, false, release, release));
+    uint32_t capture = gate.epoch;
+    CHECK(capture != protected && gate.mode == QR_MIC_PREROLL);
+    CHECK(qr_mic_preroll(&gate, &up, FRAME, release + 32000));
+    CHECK(qr_frame_push(&up, frame, FRAME, &dropped));
+    CHECK(!qr_mic_can_send(&gate, capture) && !qr_mic_accept_vad(&gate, release + 33000));
+    int64_t authenticated = release + WINDOW - 1;
+    CHECK(qr_mic_promote(&gate, &up, authenticated));
+    CHECK(!qr_mic_connecting(&gate) && qr_mic_can_send(&gate, capture));
+    CHECK(!qr_mic_can_send(&gate, protected) && !qr_mic_accept_vad(&gate, authenticated - 1));
+    CHECK(qr_mic_accept_vad(&gate, authenticated));
+    CHECK(qr_pcm_read(&up, out, FRAME) == FRAME && !memcmp(frame, out, sizeof(frame)));
+
+    // Every failure discards both complete frames and the capture worker's
+    // incomplete frame. A later success cannot promote a failed attempt.
+    for (int failure = 0; failure < 6; ++failure) {
+        qr_mic_switch(&gate, QR_MIC_WAKING, &up);
+        CHECK(qr_mic_release(&gate, false, false, false, release, release));
+        capture = gate.epoch;
+        CHECK(qr_mic_preroll(&gate, &up, FRAME, release + 32000));
+        CHECK(qr_frame_push(&up, frame, FRAME, &dropped));
+        if (failure == 0) {
+            CHECK(!qr_mic_promote(&gate, &up, release + WINDOW)); // RX while mic is blocked
+        } else if (failure == 1) {
+            CHECK(!qr_mic_preroll(&gate, &up, FRAME, release + WINDOW));
+        } else if (failure == 2) {
+            CHECK(!qr_mic_preroll(&gate, &up, FRAME, release - 1));
+        } else if (failure == 3) {
+            for (int k = 1; k < QR_UPLINK_FRAMES - 1; ++k) {
+                CHECK(qr_frame_push(&up, frame, FRAME, &dropped));
+            }
+            CHECK(qr_mic_preroll(&gate, &up, FRAME, authenticated));
+            CHECK(!qr_mic_preroll(&gate, &up, FRAME + 1, authenticated)); // includes partial frame
+        } else if (failure == 4) {
+            qr_mic_abort_preroll(&gate, &up); // I/O, AEC or cancellation
+        } else {
+            qr_mic_switch(&gate, QR_MIC_OFFLINE, &up); // failed handshake
+        }
+        CHECK(!up.count && gate.epoch != capture && !qr_mic_can_send(&gate, capture));
+        CHECK(!qr_mic_release(&gate, false, false, false, release, authenticated));
+        CHECK(!qr_mic_preroll(&gate, &up, FRAME, authenticated));
+        CHECK(!qr_mic_promote(&gate, &up, authenticated));
+        qr_mic_switch(&gate, QR_MIC_HOLD, &up); // retry starts empty
+        CHECK(qr_mic_release(&gate, false, false, false, 0, authenticated));
+        CHECK(!qr_mic_can_send(&gate, capture) && !qr_pcm_read(&up, out, FRAME));
+    }
+    qr_mic_switch(&gate, QR_MIC_ANSWER, &up);
+    CHECK(!qr_mic_preroll(&gate, &up, FRAME, release) && !qr_mic_promote(&gate, &up, release));
+    CHECK(gate.mode == QR_MIC_ANSWER && !up.count && !dropped);
+}
+
 static void check_mic_gate(void)
 {
     int16_t storage[8], out[8];
@@ -639,6 +741,101 @@ static unsigned replay_up(unsigned frames, bool severe)
     return dropped;
 }
 
+// Deliver 160 ms per 96 ms and optionally inject a historical network gap
+// immediately after the earliest eligible start. Verify every output sample.
+static unsigned replay_steady(unsigned rate, bool timed, unsigned gap)
+{
+    enum { PACKETS = 12, SPACING = 96 };
+    static int16_t storage[QR_REBUFFER_SAMPLES], input[QR_CLOUD_BLOCK * 10], out[QR_CLOUD_BLOCK];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}};
+    CHECK(qr_jitter_configure(&j, rate));
+    const size_t packet = j.block * 10;
+    unsigned first = UINT_MAX, due = 0, sent = 0;
+    size_t played = 0;
+    bool end = false;
+    for (unsigned ms = 0; ms < 5000 && !end; ms += QR_BLOCK_MS) {
+        int64_t now = timed ? ms * 1000 + 1 : 0;
+        if (sent < PACKETS && ms == due) {
+            for (size_t k = 0; k < packet; ++k) {
+                input[k] = (int16_t)((sent * packet + k) % 30001);
+            }
+            CHECK(qr_jitter_push(&j, input, packet, now));
+            ++sent;
+            due += sent == 7 ? gap : SPACING;
+            j.finished = sent == PACKETS;
+        }
+        int64_t start = qr_jitter_origin(&j);
+        size_t n = qr_jitter_pull(&j, out, j.block, &end, now);
+        if (n && !played) {
+            CHECK(start == (timed ? 1 : 0));
+            first = ms;
+        } else if (played) {
+            CHECK(!start && n == j.block);
+        }
+        for (size_t k = 0; k < n; ++k) {
+            if (out[k] != (int16_t)((played + k) % 30001)) {
+                CHECK(false);
+            }
+        }
+        played += n;
+    }
+    CHECK(end && played == packet * PACKETS && !j.underflows && !j.stall_ms && !qr_jitter_origin(&j));
+    printf("steady hz=%u timed=%d gap=%ums first=%ums stalls=%u\n", rate, timed, gap, first,
+           (unsigned)j.underflows);
+    return first;
+}
+
+static void check_steady_start(unsigned rate)
+{
+    CHECK(replay_steady(rate, false, 96) == 672);
+    CHECK(replay_steady(rate, true, 96) == 576);
+    CHECK(replay_steady(rate, true, 1072) == 576);
+    static int16_t storage[QR_REBUFFER_SAMPLES], input[QR_PREBUFFER_SAMPLES], out[QR_CLOUD_BLOCK];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}};
+    CHECK(qr_jitter_configure(&j, rate));
+    const size_t packet = j.block * 10;
+    bool end;
+    // A backlog burst, clock faults, an early outage or inadequate throughput
+    // must all keep the old gate, even when later packets are fast.
+    static const int offsets[][7] = {
+        {0, 0, 192, 288, 384, 480, 576},
+        {0, 96, 95, 288, 384, 480, 576},
+        {0, 96, 97, 288, 384, 480, 576},
+        {0, 280, 352, 432, 496, 560, 624},
+        {0, 128, 256, 384, 512, 640, 768},
+        {0, 32, 64, 96, 128, 160, 192},
+    };
+    for (size_t i = 0; i < COUNT(offsets); ++i) {
+        qr_jitter_reset(&j);
+        for (size_t k = 0; k < COUNT(offsets[i]); ++k) {
+            CHECK(qr_jitter_push(&j, input, packet, offsets[i][k] * 1000 + 1));
+        }
+        int64_t now = offsets[i][6] * 1000 + 1;
+        CHECK(!qr_jitter_pull(&j, out, j.block, &end, now) && !end);
+        j.finished = true;
+        CHECK(qr_jitter_pull(&j, out, j.block, &end, now) == j.block); // Completed replies bypass gating.
+    }
+    qr_jitter_reset(&j);
+    for (int k = 0; k < 7; ++k) {
+        CHECK(qr_jitter_push(&j, input, packet, 96000 * k + 1));
+    }
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, INT64_MIN)); // Missing or stale playback tick.
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 576001 + 32001));
+    qr_jitter_reset(&j); // Keyword stop discards both PCM and timing evidence.
+    CHECK(!j.ring.count && !j.cadence_us && !qr_jitter_origin(&j));
+    CHECK(qr_jitter_push(&j, input, j.prebuffer, 1));
+    while (j.ring.count) {
+        CHECK(qr_jitter_pull(&j, out, j.block, &end, 1) == j.block);
+    }
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 1280001) && j.stalls == 1);
+    for (int k = 0; k < 7; ++k) {
+        CHECK(qr_jitter_push(&j, input, packet, 1280001 + 96000 * k));
+    }
+    CHECK(!qr_jitter_origin(&j) && !qr_jitter_pull(&j, out, j.block, &end, 1856001));
+    CHECK(qr_jitter_push(&j, input, packet, 1952001));
+    CHECK(qr_jitter_pull(&j, out, j.block, &end, 1952001) == j.block);
+}
+
 static void check_slow_start(void)
 {
     enum {
@@ -668,6 +865,7 @@ static void check_slow_start(void)
         CHECK(j.ring.count == BASE && !j.wait_blocks && !j.underflows && !j.stall_ms);
     }
     CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate + 479999));
+    CHECK(qr_jitter_origin(&j) == 1); // Slow-start ticks cannot overwrite the first PCM time.
     for (int i = 0; i < BASE / BLOCK; ++i) {
         CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate + 480000 + i * 16000) == BLOCK);
     }
@@ -693,10 +891,12 @@ static void check_slow_start(void)
     j.finished = true;
     CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate + 1) == BLOCK && !end);
     CHECK(qr_jitter_push(&j, data, FIRST, gate + 2) && j.draining);
+    CHECK(!qr_jitter_origin(&j));
     for (int i = 1; i < BASE / BLOCK; ++i) {
         CHECK(qr_jitter_pull(&j, out, BLOCK, &end, gate + 16000 * i) == BLOCK);
     }
     CHECK(end && !j.draining && j.ring.count == FIRST);
+    CHECK(qr_jitter_origin(&j) == gate + 2);
     CHECK(qr_jitter_push(&j, data, SECOND, gate + 1280000));
     CHECK(!qr_jitter_pull(&j, out, BLOCK, &end, gate + 1280000) && !end);
     CHECK(!j.underflows && !j.stall_ms);
@@ -973,6 +1173,7 @@ int main(void)
     }
     const unsigned rates[] = {QR_NATIVE_RATE, QR_CLOUD_RATE};
     for (size_t i = 0; i < COUNT(rates); ++i) {
+        check_steady_start(rates[i]);
         check_rate_gates(rates[i]);
         check_stall_stats(rates[i]);
         check_render(rates[i], NULL);
@@ -989,6 +1190,8 @@ int main(void)
     check_voice_profiles();
     check_wake_words();
     check_wake_queue();
+    check_cue_guard();
+    check_wake_preroll();
     check_mic_gate();
     check_ready_cue();
     check_audio_health();
