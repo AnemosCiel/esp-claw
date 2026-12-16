@@ -380,9 +380,9 @@ static void test_diagnostics(void)
 {
     const char *names[] = {"output_hz", "connections", "vad_interrupts", "max_gap_ms", "dropped_frames",
                            "stalls", "stall_ms", "worst_stall_ms", "overflows", "wake_state", "last_issue",
-                           "video_mode", "local_interrupts", "wake_cue_ms", "max_reply_ms", "max_buffer_ms",
+                           "local_interrupts", "wake_cue_ms", "max_reply_ms", "max_buffer_ms",
                            "max_stop_ms"};
-    const uint32_t values[] = {24000, 2, 3, 658, UINT32_MAX, 5, 6500, 2416, 1, 2, 3, 1, 9, 61, 911, 128, 4};
+    const uint32_t values[] = {24000, 2, 3, 658, UINT32_MAX, 5, 6500, 2416, 1, 2, 3, 9, 61, 911, 128, 4};
     const size_t count = sizeof(names) / sizeof(names[0]);
     assert(count == sizeof(values) / sizeof(values[0]) && sizeof(snapshot) == sizeof(values));
     unsigned before = commits;
@@ -391,13 +391,14 @@ static void test_diagnostics(void)
             snapshot = (qr_diag_t){.output_hz = 24000, .connections = 2, .vad_interrupts = 3, .max_gap_ms = 658,
                                    .dropped_frames = UINT32_MAX, .stalls = 5, .stall_ms = 6500,
                                    .worst_stall_ms = 2416, .overflows = 1, .wake_state = 2, .last_issue = 3,
-                                   .video_mode = 1, .local_interrupts = 9, .wake_cue_ms = 61,
+                                   .local_interrupts = 9, .wake_cue_ms = 61,
                                    .max_reply_ms = 911, .max_buffer_ms = 128, .max_stop_ms = 4};
         }
         GET(200);
         cJSON *root = cJSON_Parse(req.reply);
         cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "diagnostics");
         assert(cJSON_IsObject(obj) && cJSON_GetArraySize(obj) == (int)count);
+        assert(!cJSON_GetObjectItemCaseSensitive(obj, "video_mode"));
         for (size_t i = 0; i < count; ++i) {
             cJSON *value = cJSON_GetObjectItemCaseSensitive(obj, names[i]);
             assert(cJSON_IsNumber(value) && value->valuedouble == (populated ? values[i] : 0));

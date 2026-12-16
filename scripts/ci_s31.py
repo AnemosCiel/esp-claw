@@ -743,8 +743,6 @@ def package(names):
         "试说“把灯改成蓝色”。“在哦”表示本地唤醒，不保证云端已连接。\n"
         "普通回答后约 8 秒无交谈回待机，灯控整批成功且续答后约 3 秒。\n"
         "部分失败按 8 秒，初始唤醒、打断和问句回答后约 30 秒，问句优先。说“就聊到这吧”或“关机”结束。\n"
-        "完整说“我在看视频”“进入视频模式”或“一问一答模式”切换视频模式。完整说“恢复连续对话”\n"
-        "或“退出视频模式”恢复连续对话。识别匹配且回答成功有声后生效，重启恢复默认。\n"
         "新配置默认 Momo 和 semantic_vad，可改用 server_vad。Momo、Tina 和仅限 3.8 的 Cici 均不套用板端音色均衡。\n"
         "上行固定 16 kHz。Qwen 3.5 Omni 请求 16 kHz 下行，3.8 Omni 和 Audio 3.1 默认按 24 kHz 接收，以会话确认值为准。\n"
         "已有 V1 和 V2 配置保留原音色和断句模式。重新保存会写入 V2，旧固件无法直接读取，请在升级前备份。\n"
@@ -760,8 +758,6 @@ def package(names):
         "The local wake reply does not guarantee the cloud is connected. Wait until the cue finishes.\n"
         "Idle timeout is about 8 seconds after an ordinary answer, 3 after an all-success light batch and reply,\n"
         "8 after partial failure, and 30 after wake, interruption or a question. Questions take priority.\n"
-        "Say 我在看视频 to enter video mode or 恢复连续对话 to resume continuous chat.\n"
-        "a matched command takes effect after a successful audible reply and resets on reboot.\n"
         "Voices without matching recordings use a short tone for both cues.\n"
         "Existing settings keep their model. Re-enter the key when changing hosts, then restart and check\n"
         "the current model on the HTTPS page.\n",

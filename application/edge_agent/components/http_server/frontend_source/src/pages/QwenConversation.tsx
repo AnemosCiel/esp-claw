@@ -107,11 +107,6 @@ export const QwenConversation: Component<{ initial: QwenDiagnostics; saving: boo
       <summary class="cursor-pointer py-4 font-semibold">{t('qwenConversation')}</summary>
       <div class="space-y-3 pb-4 text-sm" aria-busy={loading()}>
         <div aria-live="polite">
-          <Show when={stats().video_mode === 0 || stats().video_mode === 1}>
-            <p class="mb-1 font-semibold text-[var(--color-text-secondary)]">
-              {t(stats().video_mode === 1 ? 'qwenVideoMode' : 'qwenContinuousMode')}
-            </p>
-          </Show>
           {wakeSummary(stats())}
           <Show when={stats().output_hz}>
             <dl class="grid gap-3 grid-cols-2 sm:grid-cols-3">

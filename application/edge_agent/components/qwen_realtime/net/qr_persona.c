@@ -73,7 +73,7 @@ void qr_persona_settle(qr_persona_t *p, const qr_session_t *s, bool drained)
             // Do not reintroduce a forgotten fact or replay an edit request.
             memset(&p->prior, 0, sizeof(p->prior));
         } else if (p->collecting && s->has_audio && !s->call_count &&
-                   s->followup.request == QR_KEEP_MODE && p->pending.user[0] && p->pending.reply[0]) {
+                   p->pending.user[0] && p->pending.reply[0]) {
             p->prior = p->pending;
         }
     }
@@ -207,8 +207,6 @@ size_t qr_persona_instructions_context(char *dst, size_t cap, const char *voice,
         "用自然中文，通常一两句，不朗读动作、旁白或工具名。不照搬原话，不必总反问。"
         "对方犹豫时别抢着补全，倾诉时先听，不急着给建议。"
         "被打断先听新要求，听到继续时可简短回顾再接着讲，不猜对方听到了哪里。"
-        "仅当整句为我在看视频、进入视频模式、一问一答模式、恢复连续对话或退出视频模式时，"
-        "简短应声，不调用工具，不声称已切换。"
         "仅按当前明确请求使用工具。听到就聊到这吧、关机、休息吧、先这样吧等结束对话的意思，"
         "直接调用end_conversation，不再说话。关灯只调用set_light，三个分量都为零。"
         "调色时把要求转换为RGB，调用set_light并根据结果简短回应。"

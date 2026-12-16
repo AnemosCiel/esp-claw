@@ -592,7 +592,7 @@ static void test_reconnect(void)
         }
 
         enum { NO_REPLY, INCOMPLETE, NO_AUDIO, TOOL, DISCARD, INTERRUPT, NEW_SPEECH, NO_ASR,
-               NOT_DRAINED, MODE_COMMAND, UNSOURCED, CASE_COUNT };
+               NOT_DRAINED, UNSOURCED, CASE_COUNT };
         for (unsigned failure = 0; failure < CASE_COUNT; ++failure) {
             qr_session_t s = {.asr = QR_ASR_ACCEPTED, .tools_allowed = failure != UNSOURCED, .has_audio = true};
             qr_persona_stage(&p, "不应携带的问句");
@@ -605,7 +605,6 @@ static void test_reconnect(void)
             if (failure == INTERRUPT) qr_session_interrupt(&s);
             if (failure == NEW_SPEECH) s.asr = QR_ASR_STARTED;
             if (failure == NO_ASR) s.asr = QR_ASR_NONE;
-            if (failure == MODE_COMMAND) s.followup.request = QR_VIDEO_MODE;
             qr_persona_settle(&p, &s, failure != NOT_DRAINED);
             CHECK(qr_persona_update(&p, &cfg, message, sizeof(message)));
             check_history(message, "森林里的小鹿呢？", "小鹿在桥上。", guest);

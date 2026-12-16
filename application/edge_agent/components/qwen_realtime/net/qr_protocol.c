@@ -42,21 +42,15 @@ bool qr_dialog_poll(qr_dialog_t *d, int64_t now_us, bool speaking, bool playing)
     return d->awake;
 }
 
-void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool *video, bool listening, int64_t now_us)
+void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool listening, int64_t now_us)
 {
     qr_followup_t *f = &s->followup;
-    bool accepted = s->asr == QR_ASR_ACCEPTED;
-    bool pending = s->asr == QR_ASR_COMMITTED && (s->tools_allowed || f->terminal);
-    // audio.done may drain before response.done or the final user transcript.
-    // Do not let this gap leak sound to a single-turn session, including the
-    // turn requesting it. A local stop explicitly revokes this transaction.
-    bool answering = s->user_turn || s->active || s->tools_allowed || s->awaiting_reply || f->terminal ||
-                     (s->turn_completed && *video);
-    f->hold_uplink = !d->awake || pending || s->awaiting_reply ||
-                     (answering && (*video || (accepted && f->request == QR_VIDEO_MODE)));
+    // Tool output must be acknowledged before the microphone can resume.
+    f->hold_uplink = !d->awake || s->awaiting_reply;
     if (!d->awake || !listening) {
         return;
     }
+    bool answering = s->user_turn || s->active || s->tools_allowed || s->awaiting_reply || f->terminal;
     if (d->initial_window && !answering) {
         d->initial_window = false;
         d->last_activity_us = now_us;
@@ -64,33 +58,12 @@ void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool *video, bool listeni
     if (!f->terminal) {
         return;
     }
-    if (pending) {
-        // Usually the ASR precedes playback. Bound the wait for missing ASR
-        // without costing ordinary turns a fixed pause after every answer.
-        if (!f->asr_until_us) {
-            f->asr_until_us = now_us + 250000;
-        }
-        if (now_us < f->asr_until_us) {
-            return;
-        }
-    }
     f->terminal = false;
-    bool restore = f->request == QR_CONTINUOUS_MODE;
-    if (accepted && s->turn_completed && s->has_audio && f->request != QR_KEEP_MODE) {
-        *video = !restore;
-    } else {
-        restore = false;
-    }
-    f->hold_uplink = *video;
-    if (*video) {
-        d->awake = false;
-        return;
-    }
     if (!s->has_audio || (!s->turn_completed && !f->tool_reply)) {
         return; // No completed audible reply. Keep the original inactivity guard.
     }
     d->last_activity_us = now_us;
-    d->followup_deadline_us = now_us + (restore || f->question ? 30000000LL :
+    d->followup_deadline_us = now_us + (f->question ? 30000000LL :
                                        f->light_ok ? 3000000LL : 8000000LL);
 }
 
@@ -305,32 +278,6 @@ static bool equals(const char *a, const char *b)
 static const char *skip_space(const char *p)
 {
     return p + strspn(p, " \t\r\n");
-}
-
-// Accept only a stand-alone utterance, never a substring of a quotation,
-// negation, question or an instruction to remember a phrase.
-static void mode_request(qr_followup_t *f, const char *text)
-{
-    static const char *const commands[] = {
-        "我在看视频", "进入视频模式", "一问一答模式", "恢复连续对话", "退出视频模式",
-    };
-    text = skip_space(text);
-    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
-        size_t n = strlen(commands[i]);
-        if (strncmp(text, commands[i], n)) {
-            continue;
-        }
-        const char *tail = skip_space(text + n);
-        if (!strncmp(tail, "。", 3) || !strncmp(tail, "！", 3)) {
-            tail += 3;
-        } else if (*tail == '.' || *tail == '!') {
-            ++tail;
-        }
-        if (!*skip_space(tail)) {
-            f->request = i < 3 ? QR_VIDEO_MODE : QR_CONTINUOUS_MODE;
-        }
-        return;
-    }
 }
 
 static bool ends_in_question(const char *text)
@@ -633,7 +580,6 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         s->followup = (qr_followup_t){
             .tool_reply = s->awaiting_reply,
             .light_ok = s->awaiting_reply && s->followup.light_ok,
-            .request = s->user_turn ? s->followup.request : QR_KEEP_MODE,
         };
         s->call_count = 0;
         s->tools_allowed = s->user_turn;
@@ -894,7 +840,6 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
             return QR_IGNORE;
         }
         s->asr = QR_ASR_ACCEPTED;
-        mode_request(&s->followup, event->value);
         return QR_USER_TEXT;
     }
     if (equals(type, "conversation.item.input_audio_transcription.failed")) {

@@ -136,7 +136,7 @@ static void test_diagnostics(void)
     qr_diag_t snap;
     const qr_diag_t empty = {0};
     const qr_diag_t pending = {.wake_state = QR_WAKE_PENDING};
-    CHECK(sizeof(snap) == 17 * sizeof(uint32_t));
+    CHECK(sizeof(snap) == 16 * sizeof(uint32_t));
     qr_diag_get(NULL);
     qr_diag_end(true);
     qr_diag_issue(QR_ISSUE_LINK);
@@ -244,14 +244,13 @@ static void test_timing(void)
     CHECK(!snap.local_interrupts && !snap.max_stop_ms && !held);
 
     qr_diag_connected(24000);
-    qr_diag_video_mode(true);
     qr_diag_timing(QR_TIMING_CUE, 42);
     qr_diag_timing(QR_TIMING_REPLY, 71);
     qr_diag_timing(QR_TIMING_BUFFER, 12);
     qr_diag_timing(QR_TIMING_STOP, 0);
     qr_diag_timing((qr_timing_t)99, UINT32_MAX);
     qr_diag_get(&snap);
-    CHECK(snap.video_mode == 1 && snap.wake_cue_ms == 1 && !snap.vad_interrupts);
+    CHECK(snap.wake_cue_ms == 1 && !snap.vad_interrupts);
     CHECK(snap.max_reply_ms == 71 && snap.max_buffer_ms == 12);
     CHECK(snap.local_interrupts == 1 && snap.max_stop_ms == 1);
 
@@ -268,7 +267,7 @@ static void test_timing(void)
     qr_diag_turn(1, true);
     qr_diag_end(false);
     qr_diag_get(&snap);
-    CHECK(snap.video_mode == 1 && snap.max_reply_ms == 71 && snap.max_buffer_ms == UINT32_MAX);
+    CHECK(snap.max_reply_ms == 71 && snap.max_buffer_ms == UINT32_MAX);
     CHECK(snap.vad_interrupts == 1 && snap.local_interrupts == 3 && snap.max_stop_ms == 4);
     qr_diag_timing(QR_TIMING_STOP, 999);
     qr_diag_timing(QR_TIMING_REPLY, 999);
@@ -277,14 +276,13 @@ static void test_timing(void)
 
     qr_diag_wake();
     qr_diag_get(&snap);
-    const qr_diag_t pending = {.wake_state = QR_WAKE_PENDING, .video_mode = 1};
+    const qr_diag_t pending = {.wake_state = QR_WAKE_PENDING};
     CHECK(!memcmp(&snap, &pending, sizeof(snap)));
     qr_diag_connected(16000);
-    qr_diag_video_mode(false);
     qr_diag_timing(QR_TIMING_CUE, 64);
     qr_diag_end(true);
     qr_diag_get(&snap);
-    CHECK(!snap.video_mode && snap.wake_cue_ms == 64 && !held);
+    CHECK(snap.wake_cue_ms == 64 && !held);
 }
 
 int main(void)

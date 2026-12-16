@@ -39,14 +39,6 @@ static inline qr_issue_t qr_session_issue(net_fault_t fault, bool ready, bool by
     return QR_ISSUE_NONE;
 }
 
-// Once connected, a lost video turn requires another local wake. A command
-// that missed the ASR grace period cannot affect a later reconnect.
-static inline bool qr_video_needs_wake(const qr_session_t *s, bool video)
-{
-    return video || (s->asr == QR_ASR_ACCEPTED && s->followup.request == QR_VIDEO_MODE &&
-                     s->followup.hold_uplink);
-}
-
 // Preserve the original handshake and watchdog limits. On follow-ups
 // only, allow a packet already in the receive queue before expiry to claim
 // its arrival time. A stalled RX task cannot revive an old conversation.

@@ -1088,10 +1088,9 @@ static void speech_pairing(void)
         receive(&s, late, QR_IGNORE, NULL);
         call_event(&s, "late", "sleep", "end_conversation", "{}", QR_IGNORE);
         input_event(&s, "committed", "B", QR_IGNORE);
-        memory_final(&s, NULL, "B", "我在看视频", QR_IGNORE);
+        memory_final(&s, NULL, "B", "你好", QR_IGNORE);
         CHECK(s.speaking && !strcmp(s.speech_id, "A") && s.asr == QR_ASR_STARTED);
         CHECK(s.wait_for_speech == waiting && !s.user_turn && !s.active && !s.tools_allowed && !s.call_count);
-        CHECK(s.followup.request == QR_KEEP_MODE);
         input_event(&s, "speech_stopped", "A", QR_SPEECH_END);
         CHECK(!s.speaking && s.user_turn && !s.wait_for_speech && s.asr == QR_ASR_STOPPED);
         input_event(&s, "speech_stopped", "A", QR_IGNORE);
@@ -1114,8 +1113,8 @@ static void speech_pairing(void)
     receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":null}", QR_IGNORE, NULL);
     receive(&s, quiet, QR_SPEECH_END, NULL);
     input_event(&s, "committed", "", QR_IGNORE);
-    memory_final(&s, NULL, "", "我在看视频", QR_IGNORE);
-    CHECK(s.asr == QR_ASR_NONE && s.followup.request == QR_KEEP_MODE);
+    memory_final(&s, NULL, "", "你好", QR_IGNORE);
+    CHECK(s.asr == QR_ASR_NONE);
     receive(&s, begin, QR_BEGIN, NULL);
     receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"fresh\",\"delta\":\"AQI=\"}",
             QR_AUDIO, "AQI=");
@@ -1436,12 +1435,11 @@ static void followup_windows(void)
     CHECK(qr_reply_elapsed_ms(1, INT64_MAX) == UINT32_MAX);
     qr_session_t s = {.phase = QR_READY};
     qr_dialog_t d;
-    bool video = false;
     qr_dialog_wake(&d, 1);
-    qr_dialog_settle(&d, &s, &video, false, 8000000);
+    qr_dialog_settle(&d, &s, false, 8000000);
     CHECK(d.initial_window && d.last_activity_us == 1);
-    qr_dialog_settle(&d, &s, &video, true, 9000000);
-    qr_dialog_settle(&d, &s, &video, true, 10000000);
+    qr_dialog_settle(&d, &s, true, 9000000);
+    qr_dialog_settle(&d, &s, true, 10000000);
     CHECK(!d.initial_window && qr_dialog_poll(&d, 38999999, false, false));
     CHECK(!qr_dialog_poll(&d, 39000000, false, false));
     const char *lines[] = {"听清了。", "真的？我听清了。", "还要吗？” ", "More?", "“继续？”"};
@@ -1453,19 +1451,19 @@ static void followup_windows(void)
         qr_dialog_speech_end(&d, 1000);
         start_reply(&s);
         receive(&s, "{\"type\":\"response.audio.done\",\"response_id\":\"r\"}", QR_FINISH, NULL);
-        qr_dialog_settle(&d, &s, &video, true, 2000);
+        qr_dialog_settle(&d, &s, true, 2000);
         CHECK(!d.followup_deadline_us && s.active);
         snprintf(message, sizeof(message), "{\"type\":\"response.audio_transcript.done\","
                  "\"response_id\":\"r\",\"transcript\":\"%s\"}", lines[i]);
         receive(&s, message, QR_ASSISTANT_TEXT, lines[i]);
         finish_turn(&s, "completed", QR_IGNORE);
-        qr_dialog_settle(&d, &s, &video, false, 3000);
+        qr_dialog_settle(&d, &s, false, 3000);
         CHECK(!d.followup_deadline_us);
-        qr_dialog_settle(&d, &s, &video, true, 4000);
+        qr_dialog_settle(&d, &s, true, 4000);
         int64_t deadline = 4000 + (i < 2 ? 8000000 : 30000000);
         CHECK(d.followup_deadline_us == deadline);
         qr_session_reset(&s, QR_DEFAULT_MODEL, false); // A new WSS does not restart the clock.
-        qr_dialog_settle(&d, &s, &video, true, 2000000);
+        qr_dialog_settle(&d, &s, true, 2000000);
         CHECK(d.followup_deadline_us == deadline);
         qr_dialog_t late = d;
         CHECK(qr_receive_deadline(&late, deadline + 1, false, false, 0, deadline) == NET_SLEEP);
@@ -1480,110 +1478,128 @@ static void followup_windows(void)
     }
 }
 
-static void video_commands(void)
+static void continuous_turns(void)
 {
-    qr_dialog_t d;
-    qr_session_t s;
-    qr_persona_t p = {0};
-    const char *phrases[] = {"我在看视频", " 进入视频模式。", "一问一答模式！", "退出视频模式", "恢复连续对话",
-                             "不要进入视频模式", "“我在看视频”", "我在看视频？", "请记住我在看视频", "一问一答模式后面呢"};
+    qr_config_t cfg;
+    profile_config(&cfg);
+    qr_profile_defaults(&stored);
+    stored.active = 0; // Test excerpts independently of deliberate memory edits.
+    load_result = QR_PROFILE_OK;
+    const char *phrases[] = {"我在看视频", "进入视频模式", "一问一答模式", "退出视频模式", "恢复连续对话",
+                             " 进入视频模式。", "一问一答模式！", "不要进入视频模式", "“我在看视频”",
+                             "我在看视频？", "请记住我在看视频", "一问一答模式后面呢"};
     for (unsigned i = 0; i < sizeof(phrases) / sizeof(phrases[0]); ++i) {
-        bool restore = i == 3 || i == 4;
-        bool video = restore;
-        s = (qr_session_t){.phase = QR_READY};
+        qr_persona_t p;
+        qr_persona_open(&p, &cfg);
+        CHECK(qr_persona_update(&p, &cfg, message, QR_UPDATE_CAP));
+        CHECK(!strstr(message, "视频模式") && !strstr(message, "一问一答") && !strstr(message, "恢复连续对话"));
+        qr_session_t s = {.phase = QR_READY};
+        qr_dialog_t d;
         qr_dialog_wake(&d, 1);
         memory_speech(&s, "user");
         qr_dialog_speech_end(&d, 1000);
-        qr_dialog_settle(&d, &s, &video, true, 1100);
-        CHECK(s.followup.hold_uplink == restore && d.awake);
-        memory_final(&s, NULL, "other", "进入视频模式", QR_IGNORE);
+        memory_final(&s, NULL, "other", "你好", QR_IGNORE);
         memory_final(&s, &p, "user", phrases[i], QR_USER_TEXT);
         start_reply(&s);
-        qr_dialog_settle(&d, &s, &video, false, 2000);
-        CHECK(s.followup.hold_uplink == (i < 5));
-        CHECK(qr_video_needs_wake(&s, video) == (i < 5));
-        if (s.followup.hold_uplink) {
-            input_event(&s, "speech_started", "television", QR_IGNORE);
-        }
+        qr_persona_begin(&p, &s);
+        receive(&s, "{\"type\":\"response.audio_transcript.done\",\"response_id\":\"r\",\"transcript\":\"好呀。\"}",
+                QR_ASSISTANT_TEXT, "好呀。");
+        qr_persona_reply(&p, "好呀。");
         finish_turn(&s, "completed", QR_FINISH);
-        qr_dialog_settle(&d, &s, &video, false, 3000);
-        CHECK(video == restore && d.awake);
-        qr_dialog_settle(&d, &s, &video, true, 4000);
-        CHECK(video == (i < 3) && d.awake == !video && s.followup.hold_uplink == video);
-        CHECK(d.followup_deadline_us == (video ? 0 : restore ? 30004000 : 8004000));
-    }
+        qr_dialog_settle(&d, &s, false, 3000);
+        CHECK(d.awake && !d.followup_deadline_us);
+        qr_persona_settle(&p, &s, true);
+        qr_dialog_settle(&d, &s, true, 4000);
+        CHECK(d.awake && !s.followup.hold_uplink && d.followup_deadline_us == 8004000);
+        CHECK(qr_persona_update(&p, &cfg, message, QR_UPDATE_CAP));
+        CHECK(strstr(message, phrases[i]) && strstr(message, "好呀。"));
 
-    // A final ASR may lag both done events. Hold TX through the short grace
-    // period, then irrevocably settle the window even if the ASR never came.
+        memory_speech(&s, "next");
+        qr_dialog_speech_end(&d, 5000);
+        memory_final(&s, &p, "next", "接着聊", QR_USER_TEXT);
+        receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"second\"}}", QR_BEGIN, NULL);
+        CHECK(s.active && s.tools_allowed && !d.followup_deadline_us);
+        receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"second\",\"delta\":\"AQA=\"}",
+                QR_AUDIO, "AQA=");
+        finish_turn(&s, "completed", QR_FINISH);
+        qr_dialog_settle(&d, &s, true, 6000);
+        CHECK(d.awake && !s.followup.hold_uplink && d.followup_deadline_us == 8006000);
+        CHECK(qr_persona_close(&p) == QR_PROFILE_OK);
+    }
+}
+
+static void late_transcript(void)
+{
+    // ASR may outlive both done events. Neither a late nor a missing result
+    // should hold the microphone or shift the start of the listening window.
     for (unsigned late = 0; late < 2; ++late) {
-        bool video = false;
+        qr_session_t s = {.phase = QR_READY};
+        qr_dialog_t d;
         qr_dialog_wake(&d, 1);
-        s = (qr_session_t){.phase = QR_READY};
         memory_speech(&s, "late");
         qr_dialog_speech_end(&d, 2);
         start_reply(&s);
         receive(&s, "{\"type\":\"response.audio.done\",\"response_id\":\"r\"}", QR_FINISH, NULL);
-        qr_dialog_settle(&d, &s, &video, true, 100);
-        CHECK(s.followup.hold_uplink && !s.followup.asr_until_us);
+        qr_dialog_settle(&d, &s, true, 100);
+        CHECK(s.active && !d.followup_deadline_us);
         finish_turn(&s, "completed", QR_IGNORE);
-        qr_dialog_settle(&d, &s, &video, true, 200);
-        qr_dialog_settle(&d, &s, &video, true, 250199);
-        CHECK(s.followup.hold_uplink && !d.followup_deadline_us);
+        qr_dialog_settle(&d, &s, true, 200);
+        CHECK(!s.followup.hold_uplink && d.followup_deadline_us == 8000200);
         if (late) {
-            qr_dialog_settle(&d, &s, &video, true, 250200);
-            CHECK(!s.followup.hold_uplink && d.followup_deadline_us == 8250200);
+            qr_persona_t p = {0};
+            memory_final(&s, &p, "late", "你好", QR_USER_TEXT);
         }
-        memory_final(&s, &p, "late", "进入视频模式", QR_USER_TEXT);
-        qr_dialog_settle(&d, &s, &video, true, 250201);
-        CHECK(video == !late && d.awake == !!late && s.followup.hold_uplink == video);
-        CHECK(qr_video_needs_wake(&s, video) == video);
+        qr_dialog_settle(&d, &s, true, 250201);
+        CHECK(d.awake && !s.followup.hold_uplink && d.followup_deadline_us == 8000200);
+        memory_speech(&s, "next");
+        memory_final(&s, NULL, "late", "你好", QR_IGNORE);
     }
 }
 
-static void video_failures(void)
+static void followup_failures(void)
 {
     qr_dialog_t d;
-    bool video = true;
     qr_persona_t p = {0};
     const char *status[] = {"cancelled", "canceled", "incomplete", "unknown", "completed", "completed"};
     for (unsigned i = 0; i < sizeof(status) / sizeof(status[0]); ++i) {
         qr_session_t s = {.phase = QR_READY};
         qr_dialog_wake(&d, 1);
-        qr_dialog_settle(&d, &s, &video, true, 100);
-        CHECK(video && !s.followup.hold_uplink);
+        qr_dialog_settle(&d, &s, true, 100);
+        CHECK(d.awake && !s.followup.hold_uplink);
         memory_speech(&s, "u");
         qr_dialog_speech_end(&d, 200);
         if (i == 5) {
             receive(&s, "{\"type\":\"conversation.item.input_audio_transcription.failed\",\"item_id\":\"u\"}",
                     QR_TRANSCRIPTION_ERROR, NULL);
         } else {
-            memory_final(&s, &p, "u", "退出视频模式", QR_USER_TEXT);
+            memory_final(&s, &p, "u", "你好", QR_USER_TEXT);
         }
         if (i == 4) { // No audible confirmation.
             receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}", QR_BEGIN, NULL);
         } else {
             start_reply(&s);
         }
-        qr_dialog_settle(&d, &s, &video, false, 300);
-        CHECK(s.followup.hold_uplink);
+        qr_dialog_settle(&d, &s, false, 300);
+        CHECK(!s.followup.hold_uplink);
         finish_turn(&s, status[i], i < 3 ? QR_MUTE : QR_FINISH);
-        qr_dialog_settle(&d, &s, &video, false, 400);
-        CHECK(s.followup.hold_uplink && d.awake);
-        qr_dialog_settle(&d, &s, &video, true, 500);
-        CHECK(s.followup.hold_uplink && video && !d.awake);
+        qr_dialog_settle(&d, &s, false, 400);
+        CHECK(d.awake && !d.followup_deadline_us);
+        qr_dialog_settle(&d, &s, true, 500);
+        CHECK(!s.followup.hold_uplink && d.awake);
+        CHECK(d.followup_deadline_us == (i == 5 ? 8000500 : 0));
     }
     qr_session_t s = {.phase = QR_READY};
     qr_dialog_wake(&d, 1);
     new_turn(&s, "missing_done");
     qr_dialog_speech_end(&d, 100);
-    qr_dialog_settle(&d, &s, &video, true, 150);
-    CHECK(s.followup.hold_uplink && d.awake && !d.followup_deadline_us);
+    qr_dialog_settle(&d, &s, true, 150);
+    CHECK(!s.followup.hold_uplink && d.awake && !d.followup_deadline_us);
     qr_dialog_t expired = d;
     CHECK(!qr_dialog_poll(&expired, 30000100, false, false));
     CHECK(qr_session_interrupt(&s));
     qr_dialog_wake(&d, 200);
-    qr_dialog_settle(&d, &s, &video, true, 300);
-    CHECK(d.awake && video && !s.followup.hold_uplink && !s.has_audio);
+    qr_dialog_settle(&d, &s, true, 300);
+    CHECK(d.awake && !s.followup.hold_uplink && !s.has_audio);
     finish_turn(&s, "completed", QR_IGNORE);
     CHECK(qr_dialog_poll(&d, 30000299, false, false) && !qr_dialog_poll(&d, 30000300, false, false));
 }
@@ -1591,7 +1607,6 @@ static void video_failures(void)
 static void tool_windows(void)
 {
     for (unsigned i = 0; i < 5; ++i) {
-        bool video = i == 2;
         qr_session_t s = {.phase = QR_READY};
         qr_dialog_t d;
         qr_dialog_wake(&d, 1);
@@ -1604,25 +1619,29 @@ static void tool_windows(void)
                        i == 3 ? "{}" : "{\"blue\":2,\"red\":0,\"green\":0}", QR_IGNORE);
         }
         finish_turn(&s, "completed", QR_TOOLS);
-        qr_dialog_settle(&d, &s, &video, false, 3);
+        qr_dialog_settle(&d, &s, false, 3);
         CHECK(d.awake && !d.followup_deadline_us);
         light_failure = i == 1;
         CHECK(dispatch(&s));
         light_failure = false;
-        qr_dialog_settle(&d, &s, &video, true, 4);
+        qr_dialog_settle(&d, &s, true, 4);
         CHECK(s.followup.hold_uplink && d.awake && !d.followup_deadline_us);
-        CHECK(qr_video_needs_wake(&s, video) == video);
         input_event(&s, "speech_started", "background", QR_IGNORE);
         qr_dialog_t expired = d;
         CHECK(!qr_dialog_poll(&expired, 30000002, false, false));
         start_reply(&s);
         CHECK(!s.tools_allowed && s.followup.tool_reply);
+        if (i == 2) {
+            receive(&s, "{\"type\":\"response.audio_transcript.done\",\"response_id\":\"r\","
+                    "\"transcript\":\"还要吗？\"}", QR_ASSISTANT_TEXT, "还要吗？");
+        }
         finish_turn(&s, "completed", QR_FINISH);
-        qr_dialog_settle(&d, &s, &video, false, 5);
+        qr_dialog_settle(&d, &s, false, 5);
         CHECK(!d.followup_deadline_us && d.awake);
-        qr_dialog_settle(&d, &s, &video, true, 6);
-        bool all_ok = i == 0 || i == 4;
-        CHECK(d.awake == !video && d.followup_deadline_us == (video ? 0 : all_ok ? 3000006 : 8000006));
+        qr_dialog_settle(&d, &s, true, 6);
+        bool all_ok = i != 1 && i != 3;
+        CHECK(d.awake && !s.followup.hold_uplink);
+        CHECK(d.followup_deadline_us == (i == 2 ? 30000006 : all_ok ? 3000006 : 8000006));
     }
 }
 
@@ -1971,8 +1990,9 @@ int main(void)
     tool_flow();
     tool_errors();
     followup_windows();
-    video_commands();
-    video_failures();
+    continuous_turns();
+    late_transcript();
+    followup_failures();
     tool_windows();
     voice_update();
     voice_gate();

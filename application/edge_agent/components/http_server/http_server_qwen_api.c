@@ -47,7 +47,6 @@ static bool add_diagnostics(cJSON *root)
            cJSON_AddNumberToObject(obj, "overflows", d.overflows) &&
            cJSON_AddNumberToObject(obj, "wake_state", d.wake_state) &&
            cJSON_AddNumberToObject(obj, "last_issue", d.last_issue) &&
-           cJSON_AddNumberToObject(obj, "video_mode", d.video_mode) &&
            cJSON_AddNumberToObject(obj, "local_interrupts", d.local_interrupts) &&
            cJSON_AddNumberToObject(obj, "wake_cue_ms", d.wake_cue_ms) &&
            cJSON_AddNumberToObject(obj, "max_reply_ms", d.max_reply_ms) &&

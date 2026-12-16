@@ -45,7 +45,7 @@ void qr_diag_get(qr_diag_t *out)
 void qr_diag_wake(void)
 {
     portENTER_CRITICAL(&s_service.lock);
-    s_service.diag = (qr_diag_t){.wake_state = QR_WAKE_PENDING, .video_mode = s_service.diag.video_mode};
+    s_service.diag = (qr_diag_t){.wake_state = QR_WAKE_PENDING};
     portEXIT_CRITICAL(&s_service.lock);
 }
 
@@ -91,13 +91,6 @@ void qr_diag_connected(uint32_t output_hz)
         s_service.diag.output_hz = output_hz;
         s_service.diag.connections = sat_add(s_service.diag.connections, 1);
     }
-    portEXIT_CRITICAL(&s_service.lock);
-}
-
-void qr_diag_video_mode(bool enabled)
-{
-    portENTER_CRITICAL(&s_service.lock);
-    s_service.diag.video_mode = enabled;
     portEXIT_CRITICAL(&s_service.lock);
 }
 

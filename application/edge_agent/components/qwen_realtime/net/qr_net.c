@@ -115,7 +115,6 @@ typedef struct {
 
     // RX only.
     qr_dialog_t dialog;
-    bool video_mode; // RX-owned, retained across wakes until reboot.
     int64_t speech_end_us;
     bool keep_error;
     uint32_t cancel_id;
@@ -322,8 +321,7 @@ static void uplink(void *arg)
             while (atomic_load(&n->pending_packets) && atomic_load(&n->fault) == NET_OK) {
                 vTaskDelay(1);
             }
-            // Drain and discard held frames. Never save video audio to send
-            // after a local interruption or a later return to normal mode.
+            // Discard frames captured while waiting for the tool reply.
             if (atomic_load(&n->fault) != NET_OK || atomic_load(&n->hold_uplink) ||
                 !qr_audio_can_send(n->audio, first)) {
                 continue;
@@ -396,22 +394,14 @@ static void audio_delta(net_t *n, const char *delta, int64_t arrival_us)
         qr_audio_interrupt(n->audio);
         cancel_turn(n);
         n->turn_end = "buffer_full";
-        if (n->video_mode) {
-            n->dialog.awake = false;
-            fail(n, NET_BACKLOG);
-        }
     }
 }
 
 static void sync_followup(net_t *n, bool listening)
 {
-    bool previous = n->video_mode;
     qr_session_t *s = &n->buf->session;
-    qr_dialog_settle(&n->dialog, s, &n->video_mode, listening, esp_timer_get_time());
+    qr_dialog_settle(&n->dialog, s, listening, esp_timer_get_time());
     atomic_store(&n->hold_uplink, s->followup.hold_uplink);
-    if (previous != n->video_mode) {
-        qr_diag_video_mode(n->video_mode);
-    }
 }
 
 static void handle_packet(net_t *n, const packet_t *packet)
@@ -648,12 +638,6 @@ static void run_session(net_t *n)
     // for the first fault, but cannot update a completed or subsequent wake.
     net_fault_t fault = atomic_load(&n->fault);
     qr_diag_issue(qr_session_issue(fault, n->ready_us != 0, n->ended_by_tool));
-    if (n->ready_us && fault != NET_SLEEP && qr_video_needs_wake(&n->buf->session, n->video_mode)) {
-        // No automatic microphone restart after a dropped single-turn link.
-        n->keep_error = true;
-        n->dialog.awake = false;
-        qr_status_set("error", reasons[fault]);
-    }
     if (n->buf->session.voiceprint && (n->buf->session.phase == QR_WAIT_UPDATED ||
                                         n->buf->session.phase == QR_BLOCKED)) {
         n->keep_error = true;

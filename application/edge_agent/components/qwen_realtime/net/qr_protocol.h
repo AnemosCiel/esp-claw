@@ -45,16 +45,13 @@ typedef struct {
     uint8_t red, green, blue;
 } qr_call_t;
 
-// RX-only. No transcript is retained by the listening policy. A provisional
-// command is bound to this WSS turn, unlike the boot-local video preference.
+// RX-only. The listening policy never retains transcript text.
 typedef struct {
-    enum { QR_KEEP_MODE, QR_VIDEO_MODE, QR_CONTINUOUS_MODE } request;
     bool question;
     bool light_ok;
     bool tool_reply;
     bool terminal;
     bool hold_uplink;
-    int64_t asr_until_us;
 } qr_followup_t;
 
 typedef struct {
@@ -115,7 +112,7 @@ void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint);
 /* Call after each packet (listening=false) and during physical drain checks.
  * Only a completed reply AND an open mic gate can start the next window.
  * Publish followup.hold_uplink to TX before releasing the pending packet. */
-void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool *video, bool listening, int64_t now_us);
+void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool listening, int64_t now_us);
 
 /* Invalidate a reply and its staged commands. True authorizes one cancel request. */
 bool qr_session_interrupt(qr_session_t *s);

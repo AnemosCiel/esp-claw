@@ -44,7 +44,6 @@ typedef struct {
     uint32_t overflows;
     uint32_t wake_state;
     uint32_t last_issue; // Most recent issue this wake, even after recovery.
-    uint32_t video_mode; // Current boot preference, retained across wakes.
     uint32_t local_interrupts;
     uint32_t wake_cue_ms;
     uint32_t max_reply_ms;
@@ -62,7 +61,6 @@ void qr_diag_issue(qr_issue_t issue);
 void qr_diag_end(bool by_tool);
 void qr_diag_connected(uint32_t output_hz);
 void qr_diag_turn(uint32_t max_gap_ms, bool vad_interrupted);
-void qr_diag_video_mode(bool enabled);
 /* One report per observed interval. CUE may precede the first connection.
  * Every other interval requires a ready session. Each STOP increments local_interrupts.
  * Times round up to milliseconds, 0 on the wire means no observation. */
