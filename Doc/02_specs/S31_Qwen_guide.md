@@ -17,7 +17,7 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 
 板级映射见 `application/edge_agent/boards/espressif/esp32_s31_coreboard1/` 下的 `qr_board.h`、`board_peripherals.yaml` 及 `board_devices.yaml`。下文源码均相对于 `application/edge_agent/components/qwen_realtime/`。
 
-- `net/qr_protocol.c` 的 `qr_session_update` 为 Qwen 3.5 Omni Flash / Plus 请求 16 kHz 下行。声纹模式 Qwen Audio 3.1 发送 PCM 格式，`qr_session_reset` 默认按 24 kHz 接收。以 `session.updated` 的有效回显为准，`accept_output` 只接受 16 或 24 kHz，未回显采样率时沿用初始值。上行为 16 kHz 单声道。
+- `net/qr_protocol.c` 的 `qr_session_update` 为 Qwen 3.8 请求 24 kHz、3.5 Omni Flash / Plus 请求 16 kHz 下行。声纹模式 Qwen Audio 3.1 发送 PCM 格式，`qr_session_reset` 初始按 24 kHz 接收。以 `session.updated` 的有效回显及诊断核对，`accept_output` 只接受 16 或 24 kHz，未回显采样率时沿用初始值。上行为 16 kHz 单声道；多轮连续播放断音须实板验证。
 - `audio/qr_audio_board.c` 初始化 I2S。`audio/qr_audio_dsp.c` 的 `qr_render_block` 对 16 kHz 直接应用增益，24 kHz 先应用增益再跨块 3:2 转为 16 kHz。Serena 与徐小俏（`xuxiaoqiao_v3.1`）使用内置达妮娅调音，其他音色及本地提示音跳过均衡。`audio/qr_audio.c` 中 DAC 与 AEC 参考使用同一份实播样本。详见[资源记录](S31_resource_budget.md)。
 
 ## 一阶段配置与验收
@@ -29,7 +29,7 @@ ESP32-S31-Function-CoreBoard-1 v1.0 的 Qwen 服务独占 I2C0、I2S0、ES8311 �
 
 未联网时页面先向 HTTPS `POST /api/qwen-wifi` 提交 `wifi_ssid`（1–31 字节）和 `wifi_password`（空或 8–63 字节），再提交 `/api/qwen-realtime` 并请求 `/api/restart`。这些请求不是事务，中途失败可能部分保存；按提示检查当前配置再重试。HTTP 不接受 Qwen 配置，HTTPS 不可用时停止。未增加管理口令且 NVS 默认未加密；仅可信隔离网络使用。唤醒进入会话后麦克风音频上传，日志可能含敏感信息。
 
-网页运行状态中的模型来自 HTTPS `/api/status` 的 `qwen_model`，表示本次已启动服务采用的配置，等待唤醒时仍可显示。空字符串表示没有运行的服务，旧版固件或 HTTP 页面可能不提供该字段；页面区分未启用、旧版未报告和保存后未重启。编辑中的表单值和已保存但尚未重启的值不表示已生效。实际调用、免费额度抵扣与费用以百炼控制台记录为准，模型名称本身不能证明已使用免费额度。开发期 fast 和前端检查已通过，最终干净全量门禁及实板确认待完成。
+网页运行状态中的模型来自 HTTPS `/api/status` 的 `qwen_model`，表示本次已启动服务采用的配置，等待唤醒时仍可显示。空字符串表示没有运行的服务，旧版固件或 HTTP 页面可能不提供该字段；页面区分未启用、旧版未报告和保存后未重启。编辑中的表单值和已保存但尚未重启的值不表示已生效。实际调用、免费额度抵扣与费用以百炼控制台记录为准，模型名称本身不能证明已使用免费额度。代码 `41e80c90` 干净 full、compat 离线验证通过，实板和账单确认待完成。
 
 ## 已配置设备升级
 

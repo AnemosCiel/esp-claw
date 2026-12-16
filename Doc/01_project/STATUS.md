@@ -8,8 +8,8 @@
 - 下一步获授权后，复验最终包与活动槽、完整备份校验，再验证升级、唤醒、对话、灯控和声纹，记录音频及内存水位。
 - 2026-12-16 候选新出厂或空配置默认 `qwen3.8-omni-flash-realtime`，须填写与 Key 匹配的业务空间 ID 生成北京专属地址；V1/V2 既有配置不自动改模型或地址，切换主机不携带旧密钥。旧 3.5 可一键选择 3.8 草稿，不自动迁移。Serena、`server_vad` 保持默认。
 - 网页显示 HTTPS 状态报告的本次启动服务模型，区分未启用、旧版未报告及保存后未重启；草稿和已保存值不代表当前运行值，云端用量以百炼记录为准。实板验收仍待完成。
-- 开发期 dirty fast 29/29、Host 127794，见 `.ci/qa-model38-pre-fast.json`；dirty frontend 12/12、两版 UI 438/484，见 `.ci/qa-model38-frontend.json`。最终交付须以匹配提交的干净 `.ci/last-report.json` full PASS 为准。
-- 本次 reviewer 未发现阻断问题；ego-browser 离线模拟已核对桌面及移动设备显示，未向真实模型发起请求。
+- 代码 `41e80c90` 干净 full 39/39、Host 127794、UI 438+484，见 `.ci/qa-41e80c90-full.json`；干净 compat 18/18，见 `.ci/qa-41e80c90-compat.json`。专用版 OTA 占比 70.42%、静态 DIRAM 22.04%。仅完成离线验证，实板与账单待核对；后续文档提交 HEAD 的验证以匹配提交的 `.ci/last-report.json` 为准。
+- 本次 reviewer 未发现阻断问题；ego-browser 离线模拟已核对桌面及移动设备显示，375px 模拟重启后模型值刷新、待生效提示消失，零写入且未向真实模型发起请求。
 - 仅 V1 原出厂组合在 RAM 中转换为 Serena，不回写；保存为 V2 后旧固件不能读取该记录。升级与回退须备份并核验。
 - `26e73c74` 干净 full 32/32 PASS、Host 101311、UI 280，见 `.ci/qa-26e73c74-full.json`。后续交付以对应固件 HEAD 的 `.ci/last-report.json` 中 `git_dirty=false`、PASS full 为准。
 - 慢网首播候选 dirty fast 24/24 PASS、Host 127241（audio 125565），前端仅包 verify，见 `.ci/qa-slowstart-fast.json`；候选尚未上板，C 回放的收益和等待代价见[资源记录](../02_specs/S31_resource_budget.md)。
