@@ -67,7 +67,9 @@ static esp_err_t load_model(qr_wake_handle_t w, size_t *chunk)
     // Unlike the raw model method, the registry API returns NULL on success.
     ESP_RETURN_ON_FALSE(!esp_mn_commands_update(), ESP_ERR_INVALID_STATE, TAG, "wake grammar");
     *chunk = samples;
-    ESP_LOGI(TAG, "offline MultiNet7 mo tu / mo mo; stop: deng yi xia / zan ting / ting yi xia, 16kHz frame=%d", samples);
+    ESP_LOGI(TAG, "offline MultiNet7 wake: %s; stop: %s / %s / %s, 16kHz frame=%d",
+             qr_wake_words[0].syllables, qr_wake_words[1].syllables,
+             qr_wake_words[2].syllables, qr_wake_words[3].syllables, samples);
     return ESP_OK;
 }
 

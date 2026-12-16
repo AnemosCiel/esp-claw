@@ -2,6 +2,7 @@
 #include "http_server_priv.h"
 #include "qr_config.h"
 #include "qr_diag.h"
+#include "qr_profile.h"
 #include "qwen_realtime.h"
 #include "wifi_manager.h"
 
@@ -123,11 +124,12 @@ static bool is_json_type(char *type)
     return strcasecmp(type, "charset=utf-8") == 0 || strcasecmp(type, "charset=\"utf-8\"") == 0;
 }
 
-/* Bound nesting before cJSON parses the object. Brackets in quoted Wi-Fi
- * credentials are ordinary data, as is a literal escaped backslash. */
-static bool flat_object(const char *buf)
+/* Only profile saves can have a second object (styles). Count all opening
+ * braces before cJSON parsing, ignoring brackets inside quoted values. */
+static bool bounded_settings(const char *buf, unsigned max_objects)
 {
-    bool quoted = false, opened = false;
+    bool quoted = false;
+    unsigned objects = 0;
     for (const char *p = buf; *p; ++p) {
         if (*p == '"') {
             quoted = !quoted;
@@ -140,28 +142,41 @@ static bool flat_object(const char *buf)
             }
         } else if (quoted && (unsigned char)*p < 0x20) {
             return false;
+        } else if (!quoted && *p >= '0' && *p <= '9') {
+            /* Only slot/revision are numeric. Reject noncanonical values
+             * before cJSON can round a fraction or underflow it to zero. */
+            size_t digits = strspn(p, "0123456789");
+            if (digits > 10 || (digits > 1 && *p == '0') || !strchr(" \t\r\n,}", p[digits])) return false;
+            p += digits - 1;
+        } else if (!quoted && (*p == '-' || ((unsigned char)*p < 0x20 && !strchr("\t\r\n", *p)))) {
+            return false;
         } else if (!quoted && (*p == '[' || *p == '{')) {
-            if (*p == '[' || opened) {
+            if (*p == '[' || ++objects > max_objects) {
                 return false;
             }
-            opened = true;
         }
     }
-    return opened && !quoted;
+    return objects && !quoted;
 }
 
-static void free_settings(cJSON *root)
+static void wipe_values(cJSON *root)
 {
     cJSON *item = NULL;
     cJSON_ArrayForEach(item, root) {
         if (item->valuestring) {
             wipe(item->valuestring, strlen(item->valuestring));
         }
+        if (item->child) wipe_values(item);
     }
+}
+
+static void free_settings(cJSON *root)
+{
+    wipe_values(root);
     cJSON_Delete(root);
 }
 
-static cJSON *receive_settings(httpd_req_t *req, size_t max_size)
+static cJSON *receive_settings(httpd_req_t *req, size_t max_size, unsigned max_objects)
 {
     char type[40];
     if (req->content_len == 0 || req->content_len > max_size ||
@@ -181,10 +196,9 @@ static cJSON *receive_settings(httpd_req_t *req, size_t max_size)
         }
         offset += (size_t)n;
     }
-    /* Only flat string/bool fields are legal. Bound cJSON nesting and reject
-     * NULs (raw or escaped) that would silently truncate a secret/endpoint. */
+    /* Reject NULs (raw or escaped) that would silently truncate a field. */
     cJSON *root = NULL;
-    if (offset == req->content_len && strlen(buf) == offset && flat_object(buf)) {
+    if (offset == req->content_len && strlen(buf) == offset && bounded_settings(buf, max_objects)) {
         root = cJSON_ParseWithOpts(buf, NULL, true);
     }
     wipe(buf, req->content_len);
@@ -209,7 +223,7 @@ static esp_err_t settings_handler(httpd_req_t *req)
     } else if (!writing) {
         result = send_settings(req, configs, recovery);
     } else {
-        cJSON *root = receive_settings(req, 3072);
+        cJSON *root = receive_settings(req, 3072, 1);
         qr_config_t *next = &configs[1];
         const char *error = root ? parse_settings(root, next, configs) : "Expected a flat JSON object";
         free_settings(root);
@@ -297,7 +311,7 @@ static bool parse_wifi(cJSON *root, wifi_update_t *update)
 
 static esp_err_t wifi_handler(httpd_req_t *req)
 {
-    cJSON *root = receive_settings(req, 2048);
+    cJSON *root = receive_settings(req, 2048, 1);
     wifi_update_t update = {0};
     if (!parse_wifi(root, &update)) {
         free_settings(root);
@@ -392,11 +406,8 @@ static cJSON *scan_reply(wifi_manager_scan_record_t *records, uint16_t count)
     return root;
 }
 
-static bool scan_allowed(void)
+static bool service_idle(void)
 {
-    http_server_wifi_status_t status = {0};
-    if (http_server_ctx()->services.get_wifi_status(&status) != ESP_OK ||
-        (!status.ap_active && !status.wifi_connected)) return false;
     char state[24] = {0};
     /* A live service may report "error" over an active session if audio
      * faults. Allow setup errors only before a model has started. */
@@ -406,9 +417,139 @@ static bool scan_allowed(void)
            (!strcmp(state, "error") && model && !*model);
 }
 
+static bool scan_allowed(void)
+{
+    http_server_wifi_status_t status = {0};
+    return http_server_ctx()->services.get_wifi_status(&status) == ESP_OK &&
+           (status.ap_active || status.wifi_connected) && service_idle();
+}
+
+static const char *const memory_keys[QR_MEMORY_COUNT] = {"memory1", "memory2", "memory3", "memory4"};
+
+static bool unsigned_field(const cJSON *item, uint32_t max)
+{
+    return cJSON_IsNumber(item) && item->valuedouble >= 0 && item->valuedouble <= max &&
+           item->valuedouble == (uint32_t)item->valuedouble;
+}
+
+/* Empty person fields are required for guest mode. Never alias slot zero
+ * to the previously selected person, including during an activation. */
+static bool person_field(cJSON *body, const char *key, char *field, size_t size)
+{
+    if (field) return read_field(body, key, field, size);
+    const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, key));
+    return value && !*value;
+}
+
+static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned slot)
+{
+    const cJSON *revision = cJSON_GetObjectItemCaseSensitive(body, "revision");
+    const cJSON *activate = cJSON_GetObjectItemCaseSensitive(body, "activate");
+    if (!unsigned_field(revision, UINT32_MAX) || !cJSON_IsBool(activate)) return QR_PROFILE_INVALID;
+    if ((uint32_t)revision->valuedouble != p->revision) return QR_PROFILE_CONFLICT;
+    /* Older clients submit only soul and person fields. The optional object
+     * replaces all three supplements together, including explicit clears. */
+    cJSON *styles = cJSON_GetObjectItemCaseSensitive(body, "styles");
+    if (styles) {
+        if (!cJSON_IsObject(styles) || cJSON_GetArraySize(styles) != QR_STYLE_COUNT) return QR_PROFILE_INVALID;
+        memset(p->styles, 0, sizeof(p->styles));
+        for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
+            if (!read_field(styles, qr_style_voices[i], p->styles[i], sizeof(p->styles[i]))) {
+                return QR_PROFILE_INVALID;
+            }
+        }
+    }
+    qr_person_t *person = slot ? &p->people[slot - 1] : NULL;
+    memset(p->soul, 0, sizeof(p->soul));
+    if (person) memset(person, 0, sizeof(*person));
+    if (!read_field(body, "soul", p->soul, sizeof(p->soul)) ||
+        !person_field(body, "relation", person ? person->relation : NULL, sizeof(person->relation)) ||
+        !person_field(body, "care", person ? person->care : NULL, sizeof(person->care))) {
+        return QR_PROFILE_INVALID;
+    }
+    for (unsigned i = 0; i < QR_MEMORY_COUNT; ++i) {
+        if (!person_field(body, memory_keys[i], person ? person->memories[i] : NULL, sizeof(person->memories[i]))) {
+            return QR_PROFILE_INVALID;
+        }
+    }
+    if (cJSON_IsTrue(activate)) p->active = slot;
+    if (!qr_profile_valid(p)) return QR_PROFILE_INVALID;
+    if (!http_server_config_try_lock()) return QR_PROFILE_BUSY;
+    qr_profile_result_t result = service_idle() ? qr_profile_save_when_idle(p) : QR_PROFILE_BUSY;
+    http_server_config_unlock();
+    return result;
+}
+
+static cJSON *profile_reply(const qr_profile_t *p, unsigned slot)
+{
+    const qr_person_t *person = slot ? &p->people[slot - 1] : NULL;
+    cJSON *reply = cJSON_CreateObject();
+    bool ok = reply && cJSON_AddNumberToObject(reply, "slot", slot) &&
+              cJSON_AddNumberToObject(reply, "active", p->active) &&
+              cJSON_AddNumberToObject(reply, "revision", p->revision) &&
+              cJSON_AddStringToObject(reply, "soul", p->soul) &&
+              cJSON_AddStringToObject(reply, "relation", person ? person->relation : "") &&
+              cJSON_AddStringToObject(reply, "care", person ? person->care : "");
+    cJSON *styles = ok ? cJSON_AddObjectToObject(reply, "styles") : NULL;
+    ok = styles != NULL;
+    for (unsigned i = 0; ok && i < QR_STYLE_COUNT; ++i) {
+        ok = cJSON_AddStringToObject(styles, qr_style_voices[i], p->styles[i]) != NULL;
+    }
+    for (unsigned i = 0; ok && i < QR_MEMORY_COUNT; ++i) {
+        ok = cJSON_AddStringToObject(reply, memory_keys[i], person ? person->memories[i] : "") != NULL;
+    }
+    if (ok) return reply;
+    free_settings(reply);
+    return NULL;
+}
+
+static esp_err_t profile_handler(httpd_req_t *req)
+{
+    /* Compact JSON with a 10-digit revision and all 1128 text bytes escaped
+     * as quotes or backslashes occupies at most 2444 bytes. */
+    cJSON *body = receive_settings(req, 2560, 2);
+    if (!cJSON_IsObject(body)) {
+        free_settings(body);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid profile request");
+    }
+    const char *op = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "op"));
+    const cJSON *index = cJSON_GetObjectItemCaseSensitive(body, "slot");
+    const cJSON *styles = cJSON_GetObjectItemCaseSensitive(body, "styles");
+    bool save = op && !strcmp(op, "save");
+    /* Requiring every field and the exact count also rejects duplicate keys. */
+    if (!op || (!save && strcmp(op, "read")) ||
+        ((save || index) && !unsigned_field(index, QR_PROFILE_COUNT)) ||
+        cJSON_GetArraySize(body) != (save ? 7 + QR_MEMORY_COUNT + !!styles : (index ? 2 : 1))) {
+        free_settings(body);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid profile request");
+    }
+    qr_profile_t *p = calloc(1, sizeof(*p));
+    qr_profile_result_t result = p ? qr_profile_load(p) : QR_PROFILE_ERROR;
+    cJSON *reply = NULL;
+    if (result == QR_PROFILE_OK) {
+        unsigned slot = index ? (unsigned)index->valuedouble : p->active;
+        if (!qr_profile_valid(p)) result = QR_PROFILE_ERROR;
+        else if (save) result = update_profile(body, p, slot);
+        if (result == QR_PROFILE_OK) reply = profile_reply(p, slot);
+    }
+    free_settings(body);
+    if (p) {
+        wipe(p, sizeof(*p));
+        free(p);
+    }
+    if (reply) return http_server_send_json_response(req, reply);
+    if (result == QR_PROFILE_INVALID) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid profile");
+    if (result == QR_PROFILE_BUSY || result == QR_PROFILE_CONFLICT) {
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        httpd_resp_set_status(req, result == QR_PROFILE_BUSY ? "503 Service Unavailable" : "409 Conflict");
+        return httpd_resp_send(req, NULL, 0);
+    }
+    return httpd_resp_send_500(req);
+}
+
 static esp_err_t wifi_scan_handler(httpd_req_t *req)
 {
-    cJSON *body = receive_settings(req, 64);
+    cJSON *body = receive_settings(req, 64, 1);
     bool empty = cJSON_IsObject(body) && cJSON_GetArraySize(body) == 0;
     free_settings(body);
     if (!empty) {
@@ -468,5 +609,11 @@ esp_err_t http_server_register_qwen_routes(httpd_handle_t server)
     }
     route.uri = "/api/qwen-wifi/scan";
     route.handler = wifi_scan_handler;
+    err = httpd_register_uri_handler(server, &route);
+    if (err != ESP_OK) {
+        return err;
+    }
+    route.uri = "/api/qwen/profile";
+    route.handler = profile_handler;
     return httpd_register_uri_handler(server, &route);
 }

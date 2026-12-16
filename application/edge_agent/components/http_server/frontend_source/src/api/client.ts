@@ -262,10 +262,30 @@ export function fetchStatus(signal?: AbortSignal) {
   return request<StatusInfo>('/api/status', { signal }, 'Failed to load status');
 }
 
-function qwenEndpoint(path: '/api/qwen-realtime' | '/api/qwen-wifi' | '/api/qwen-wifi/scan' = '/api/qwen-realtime') {
+function qwenEndpoint(path: '/api/qwen-realtime' | '/api/qwen-wifi' | '/api/qwen-wifi/scan' | '/api/qwen/profile' = '/api/qwen-realtime') {
   if (window.location.protocol !== 'https:') throw new Error('Qwen settings require HTTPS');
   // Resolve against the device origin, independent of the page's base URL.
   return window.location.origin + path;
+}
+
+export const profileLimits = {
+  soul: 240, relation: 120, care: 96, memory1: 96, memory2: 96, memory3: 96, memory4: 96,
+};
+export type ProfileField = keyof typeof profileLimits;
+export type ProfileVoice = 'Momo' | 'Cici' | 'Tina';
+export type QwenProfile = Record<ProfileField, string> & {
+  slot: number; revision: number; active: number; styles?: Record<ProfileVoice, string>;
+};
+export type ProfileRequest =
+  | { op: 'read'; slot?: number }
+  | (Omit<QwenProfile, 'active'> & { op: 'save'; activate: boolean });
+
+// Keep personal content out of URLs, caches and the shared error-message path.
+export function postQwenProfile(body: ProfileRequest, signal: AbortSignal) {
+  return fetch(qwenEndpoint('/api/qwen/profile'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    cache: 'no-store', redirect: 'error', signal,
+  });
 }
 
 type RouterSettings = { wifi_ssid: string; wifi_password: string };

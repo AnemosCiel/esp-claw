@@ -1,4 +1,4 @@
-import { batch, createMemo, createSignal, For, onMount, Show, type Component } from 'solid-js';
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type Component } from 'solid-js';
 import { createStore } from 'solid-js/store';
 import {
   fetchQwenSettings,
@@ -21,6 +21,7 @@ import { QwenConversation, validDiagnostics } from './QwenConversation';
 import { createWifiConfig, QwenWifi } from './QwenWifi';
 import './QwenPage.css';
 import { QwenRecording } from './QwenRecording';
+import { QwenPersonaPage } from './QwenPersonaPage';
 
 const stateLabels = {
   disabled: 'qwenDisabled',
@@ -60,22 +61,43 @@ function validReference(url: string) {
     !/%(?![a-fA-F0-9]{2})|%[01]|%7[fF]/.test(match[2]);
 }
 
-type QwenProps = { onRestartRequest: (wifiChange?: boolean) => void };
+type QwenProps = {
+  onRestartRequest: (wifiChange?: boolean) => void;
+  onPersonaChange?: (open: boolean) => void;
+};
 
 export const QwenPage: Component<QwenProps> = (props) => {
   const state = () => appStatus()?.qwen_state ?? 'standby';
   const secure = window.location.protocol === 'https:';
   const available = () => secure && appStatus()?.qwen_state && appStatus()?.qwen_https === true;
+  const [requested, setRequested] = createSignal(window.location.hash === '#persona');
+  const persona = () => !!available() && requested();
+  const title = () => persona() ? t('qwenPersonaTitle') : t('qwenConsole');
+  createEffect(() => {
+    document.title = title();
+    props.onPersonaChange?.(persona());
+  });
+  onCleanup(() => {
+    document.title = t('docTitle');
+    props.onPersonaChange?.(false);
+  });
   const ip = (value: string | undefined) => value && value !== '0.0.0.0' ? value : '—';
   return (
     <section class="q-console">
       <header class="qc-hud">
-        <h1>S31 <span>//</span> {t('qwenConsole')}</h1>
+        <h1>S31 <span>//</span> {title()}</h1>
+        <Show when={available()}>
+          <a class={persona() ? 'qc-nav qc-back-setup' : 'qc-nav qc-open-persona'}
+            href={persona() ? '#qwen' : '#persona'}>
+            {persona() ? t('qwenPersonaBack') : t('qwenPersonaOpen')}
+          </a>
+        </Show>
         <span class="qc-protocol" classList={{ 'qc-connected': deviceConnected() && !!available() }}>
           {secure ? 'HTTPS' : 'HTTP'} · {deviceConnected() ? t('qwenDeviceOnline') : t('qwenDeviceOffline')}
         </span>
       </header>
-      <div class="qc-grid">
+      <div class={persona() ? 'qc-persona' : 'qc-grid'}>
+        <Show when={!persona()}>
         <div class="qc-side">
           <section class="qc-status">
             <h2><span>01 //</span> {t('qwenNetworkStatus')}</h2>
@@ -120,6 +142,7 @@ export const QwenPage: Component<QwenProps> = (props) => {
             </Show>
           </div>
         </div>
+        </Show>
         <Show when={available()} fallback={
           <div class="qc-panel">
             <h2><span>02 //</span> {t('qwenQuickLink')}</h2>
@@ -132,14 +155,14 @@ export const QwenPage: Component<QwenProps> = (props) => {
             </Show>
           </div>
         }>
-          <QwenForm onRestartRequest={props.onRestartRequest} />
+          <QwenForm onRestartRequest={props.onRestartRequest} persona={persona()} onNavigate={setRequested} />
         </Show>
       </div>
     </section>
   );
 };
 
-const QwenForm: Component<QwenProps> = (props) => {
+const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boolean) => void }> = (props) => {
   const generation = configGeneration();
   const [saved, setSaved] = createSignal<QwenResponse>();
   const [initialDiagnostics, setInitialDiagnostics] = createSignal<QwenDiagnostics>();
@@ -197,7 +220,11 @@ const QwenForm: Component<QwenProps> = (props) => {
       form.vad_mode !== base.vad_mode
     );
   });
-  useDirtyTracker('qwen', () => dirty() || wifiEdited());
+  const [profileDirty, setProfileDirty] = createSignal(false);
+  const [profileSaving, setProfileSaving] = createSignal(false);
+  const [preview, setPreview] = createSignal<string>();
+  const cardChanged = () => preview() !== undefined && preview() !== form.voice;
+  useDirtyTracker('qwen', () => dirty() || wifiEdited() || profileDirty() || cardChanged());
 
   const workspace = () =>
     form.ws_url.match(
@@ -286,7 +313,34 @@ const QwenForm: Component<QwenProps> = (props) => {
       setBusy(false);
     }
   };
-  onMount(() => void load());
+  // Preserve the setup draft in memory across both routes. Only an explicit
+  // transfer may change its voice. A route change never posts settings.
+  const navigate = (next: boolean, transfer = false) => {
+    if (props.persona === next) return true;
+    if ((busy() && saved()) || wifi.scanning() || profileSaving() || confirmOpen()) return false;
+    const voice = preview();
+    if (transfer && (!voice || personal() || !selectable(voice) || !cardChanged())) return false;
+    if (!next && (profileDirty() || (!transfer && cardChanged())) &&
+        !window.confirm(t(transfer ? 'qwenProfileDiscard' : 'qwenPersonaDiscard'))) return false;
+    batch(() => {
+      if (transfer && voice) setForm('voice', voice);
+      setPreview(undefined);
+      props.onNavigate(next);
+    });
+    return true;
+  };
+  const onHashChange = () => {
+    const next = window.location.hash === '#persona';
+    if (!navigate(next) || (!next && window.location.hash !== '#qwen')) {
+      window.history.replaceState(window.history.state, '', props.persona ? '#persona' : '#qwen');
+    }
+  };
+  onMount(() => {
+    onHashChange();
+    window.addEventListener('hashchange', onHashChange);
+    void load();
+  });
+  onCleanup(() => window.removeEventListener('hashchange', onHashChange));
 
   const canStart = () =>
     validMode() && !clearKey() && !needsKey() && !missingWorkspace() &&
@@ -295,7 +349,7 @@ const QwenForm: Component<QwenProps> = (props) => {
     dirty() && !wifiEdited() && validMode() && !needsKey() && !(form.enabled && missingWorkspace());
 
   const save = async (mode: 'start' | 'wifi' | 'advanced') => {
-    if (busy() || wifi.scanning() || !saved()) return;
+    if (busy() || profileSaving() || wifi.scanning() || !saved()) return;
     if (mode === 'start' && !canStart()) return;
     if (mode === 'wifi' && (!wifi.payload() || dirty())) return;
     if (mode === 'advanced' && !canSave()) return;
@@ -374,7 +428,7 @@ const QwenForm: Component<QwenProps> = (props) => {
     </SelectInput>
   );
 
-  return (
+  const NetworkAndVoice: Component = () => (
     <div class="qc-config">
       <Show when={saved()?.recovery_required}>
         <Banner kind="error" message={t('qwenRecovery')} />
@@ -386,7 +440,7 @@ const QwenForm: Component<QwenProps> = (props) => {
         </Show>
       </Show>
       <Show when={saved()}>
-        <fieldset disabled={busy() || wifi.scanning()} class="qc-config">
+        <fieldset disabled={busy() || wifi.scanning() || profileSaving()} class="qc-config">
           <QwenWifi wifi={wifi} busy={busy()} voiceEdited={dirty()}
             onSave={() => void save('wifi')} onDiscardVoice={() => apply(saved()!, true)} />
           <section class="qc-panel qc-voice">
@@ -462,7 +516,7 @@ const QwenForm: Component<QwenProps> = (props) => {
               onClick={() => void save('start')}>
               <span>{t('qwenQuickStart')}</span><span>START ›</span>
             </Button>
-            <details onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
+            <details open={advancedOpen()} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
               <summary class="qc-summary">{t('qwenAdvanced')}</summary>
               <div class="qc-advanced">
                 <Switch
@@ -583,5 +637,25 @@ const QwenForm: Component<QwenProps> = (props) => {
         }}
       />
     </div>
+  );
+
+  return (
+    <Show when={props.persona} fallback={<NetworkAndVoice />}>
+      <Show when={saved()} fallback={
+        <Show when={!busy()} fallback={t('statusLoading')}>
+          <Button class="qc-tool" onClick={() => void load()}>{t('configReload')}</Button>
+        </Show>
+      }>
+        {(base) => (
+          <QwenPersonaPage voice={preview() ?? form.voice} savedVoice={base().voice}
+            model={form.model} locked={personal() || !validModel()} disabled={busy() || profileSaving()}
+            changed={cardChanged()} onSelect={(voice) => {
+              if (!personal() && validModel() && selectable(voice)) setPreview(voice);
+            }}
+            onTransfer={() => { if (navigate(false, true)) window.location.hash = '#qwen'; }}
+            onDirty={setProfileDirty} onSaving={setProfileSaving} />
+        )}
+      </Show>
+    </Show>
   );
 };

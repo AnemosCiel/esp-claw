@@ -50,6 +50,7 @@ async function testApiGuard() {
     );
     assert.throws(() => mod.namespace.saveQwenWifi({ wifi_ssid: 'example', wifi_password: 'test-only' }), /HTTPS/);
     assert.throws(() => mod.namespace.scanQwenWifi(), /HTTPS/);
+    assert.throws(() => mod.namespace.postQwenProfile({ op: 'read' }), /HTTPS/);
     check(calls === 0, 'API guard prevents all requests over HTTP');
   } finally {
     dom.window.close();
@@ -168,14 +169,158 @@ async function testRecording(w, main, mode, link, text) {
   await until(() => !objects.size, 'Release offline preview');
 }
 
+async function testProfiles(w, main, input, text) {
+  const card = main.querySelector('.qc-profile');
+  const toggle = () => card.querySelector('[aria-expanded]').click();
+  const tab = (slot) => card.querySelectorAll('[aria-pressed]')[slot ? slot - 1 : 3].click();
+  const save = () => [...card.querySelectorAll('button')]
+    .find((node) => node.textContent.includes(text('只保存修改', 'Save edits only')));
+  const activate = () => card.querySelector('.qc-profile-use');
+  const controls = () => [...card.querySelectorAll('textarea')];
+  const entry = (key) => card.querySelector('[data-field="' + key + '"] textarea');
+  const selectVoice = (value) => main.querySelector('.qc-voice-card[data-voice="' + value + '"]').click();
+  const notice = () => card.querySelector('[role=status]')?.textContent;
+  const originalFetch = w.fetch;
+  const requests = [];
+  let active = 1, revision = 0, failure = 0, allow = false, confirmations = 0;
+  let soul = 'private-soul';
+  let styles = { Momo: '', Cici: '', Tina: '' };
+  const empty = { relation: '', care: '', memory1: '', memory2: '', memory3: '', memory4: '' };
+  const people = [{ ...empty }, { ...empty, relation: 'private-one' }, { ...empty }, { ...empty }];
+  w.confirm = () => { confirmations++; return allow; };
+  w.fetch = async (url, init) => {
+    if (new URL(url, w.location.href).pathname !== '/api/qwen/profile') return originalFetch(url, init);
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    check(url === 'https://esp-claw.local/api/qwen/profile' && init.method === 'POST' &&
+      init.cache === 'no-store' && init.redirect === 'error' && init.headers['Content-Type'] === 'application/json',
+      'Profiles stay on the device HTTPS origin and bypass caches');
+    if (failure) return new Response('private-error', { status: failure });
+    const slot = body.slot ?? active;
+    if (body.op === 'save') {
+      const { revision: rev, activate, slot: target, soul: shared, styles: changes, op, ...person } = body;
+      if (styles) assert.deepEqual(Object.keys(changes).sort(), ['Cici', 'Momo', 'Tina']);
+      else check(!('styles' in body), 'Older firmware receives no style fields');
+      styles = changes;
+      check(rev === revision && Object.keys(person).sort().join() === Object.keys(empty).sort().join(),
+        'Save only the selected profile and its expected revision');
+      if (!target) assert.deepEqual(person, empty);
+      people[target] = person;
+      soul = shared;
+      if (activate) active = slot;
+      revision++;
+    }
+    return Response.json({ slot, active, revision, soul, styles, ...people[slot] });
+  };
+  check(card && !controls().length, 'Closed card contains no profile fields');
+  toggle();
+  await until(() => controls().length === 8, 'Profile did not load');
+  const more = card.querySelector('.qc-profile-more');
+  check(card.closest('.qc-persona') && !more.open && !entry('relation').closest('details') &&
+    !entry('name') && more.contains(entry('care')) && more.contains(entry('soul')) &&
+    card.querySelectorAll('.qc-profile-tabs > button').length === 4 &&
+    card.querySelectorAll('.qc-profile-columns > div').length === 2,
+    'Keep secondary notes collapsed, with four profile buttons and separate responsive field groups');
+  more.querySelector('summary').click();
+  check(controls().every((field) => field.getAttribute('aria-label') && field.getAttribute('spellcheck') === 'false'),
+    'All profile text areas expose a name and opt out of spellcheck');
+  check(card.textContent.includes(text('重新读取档案', 'Reload profile')), 'Reload is specific to the selected profile');
+  assert.deepEqual(requests, [{ op: 'read' }]);
+  check(entry('relation').value === 'private-one' && save().disabled && !activate(), 'Active profile has no empty save');
+  input(entry('Tina'), '一'.repeat(33));
+  check(save().disabled && card.textContent.includes('99 / 96'), 'Enforce UTF-8 byte limits');
+  selectVoice('Cici');
+  check(!entry('Tina') && entry('Cici').value === '' && save().disabled, 'A hidden invalid style still blocks save');
+  input(entry('Cici'), 'private-style');
+  selectVoice('Tina');
+  check(entry('Tina').value.length === 33 && requests.length === 1, 'Card changes retain drafts without requests');
+  input(entry('Tina'), 'one\u202etwo');
+  check(save().disabled, 'Reject hidden direction controls');
+  input(entry('Tina'), '一'.repeat(32));
+  check(!save().disabled, 'Allow an exact byte limit');
+  main.querySelector('.qc-back-setup').click();
+  await until(() => confirmations === 1 && w.location.hash === '#persona', 'Cancel must keep the editor open');
+  tab(2);
+  toggle();
+  check(confirmations === 3 && requests.length === 1 && entry('Tina').value.length === 32,
+    'Protect draft on collapse and view changes');
+  allow = true;
+  tab(2);
+  await until(() => activate() && !entry('relation').value, 'Empty profile cannot be viewed');
+  check(active === 1 && !revision, 'Viewing a profile does not activate or write it');
+  input(entry('Tina'), 'private-energy');
+  selectVoice('Cici');
+  input(entry('Cici'), 'private-gentle');
+  selectVoice('Tina');
+  input(entry('relation'), 'private-two');
+  input(entry('care'), 'listen first');
+  input(entry('memory1'), 'tea');
+  input(entry('memory2'), 'tea');
+  check(save().disabled, 'Duplicate memories require a correction');
+  input(entry('memory2'), 'other');
+  failure = 503;
+  save().click();
+  await until(() => notice()?.includes(text('设备正忙', 'Device busy')), 'Missing busy notice');
+  check(entry('relation').value === 'private-two' && !card.textContent.includes('private-error'),
+    'Retry keeps edits and hides server error bodies');
+  failure = 0;
+  save().click();
+  await until(() => revision === 1 && save().disabled, 'Independent save did not finish');
+  assert.deepEqual(styles, { Momo: '', Cici: 'private-gentle', Tina: 'private-energy' });
+  check(active === 1 && people[2].care === 'listen first' && people[2].relation === 'private-two',
+    'Saving an inactive profile keeps the active profile and separate care preference');
+  allow = false;
+  entry('memory1').closest('.qc-profile-entry').querySelector('button').click();
+  save().click();
+  check(revision === 1 && !save().disabled && people[2].memory1 === 'tea', 'Deletion needs confirmation');
+  allow = true;
+  failure = 409;
+  save().click();
+  await until(() => notice()?.includes(text('档案已在别处更新', 'changed elsewhere')), 'Missing stale profile notice');
+  check(save().disabled && activate().disabled && !entry('memory1').value, 'Stale edits cannot overwrite a newer profile');
+  failure = 0;
+  tab(2);
+  await until(() => entry('memory1').value === 'tea', 'Reload did not reconcile a conflict');
+  input(entry('memory1'), '');
+  activate().click();
+  await until(() => !activate(), 'Failed to activate profile');
+  check(active === 2 && !people[2].memory1 && people[2].memory2 === 'other', 'Clear only the requested memory');
+  tab(0);
+  await until(() => controls().length === 2, 'Guest should only edit shared notes and voice style');
+  check(entry('soul').value === soul && entry('Tina').value === 'private-energy', 'Shared notes survive guest selection');
+  allow = false;
+  activate().click();
+  check(active === 2 && confirmations >= 6, 'Switch needs explicit confirmation');
+  allow = true;
+  activate().click();
+  await until(() => active === 0 && !activate(), 'Cannot switch to guest');
+  check(people[2].relation === 'private-two' && people[1].relation === 'private-one', 'Guest preserves personal profiles');
+  toggle();
+  check(!controls().length && !card.textContent.includes('private-') &&
+    ![w.location.href, JSON.stringify(w.localStorage), JSON.stringify(w.sessionStorage)].join().includes('private-'),
+    'Collapse clears personal fields and avoids persistent browser state');
+  styles = undefined;
+  toggle();
+  await until(() => controls().length === 1 && entry('soul'), 'Older firmware omits style editing');
+  input(entry('soul'), 'updated');
+  save().click();
+  await until(() => soul === 'updated' && save().disabled, 'Save profiles on firmware without styles');
+  toggle();
+  failure = 404;
+  toggle();
+  await until(() => notice()?.includes(text('当前固件不支持', 'does not support')), 'Explain unsupported firmware');
+  check(!controls().length, 'Read failure cannot create a blank editable profile');
+}
+
 async function test(supported, secure = false, available = true, scenario = 'advanced', lang = 'zh-cn') {
   const text = (zh, en) => lang === 'en' ? en : zh;
   const provision = ['new', 'retry', 'wifi', 'netSta', 'netDual', 'netAp', 'scan', 'dualStart'].includes(scenario);
   const sleeping = ['personal', 'migration', 'original'].includes(scenario);
+  const direct = ['persona', 'personaLocked'].includes(scenario);
   const dom = new JSDOM(html, {
     url: secure
-      ? 'https://esp-claw.local/?lang=' + lang + '#start'
-      : 'http://esp-claw.local:8080/?lang=zh-cn#' + (['status', 'start'].includes(scenario) ? scenario : 'qwen'),
+      ? 'https://esp-claw.local/?lang=' + lang + (direct ? '#persona' : '#start')
+      : 'http://esp-claw.local:8080/?lang=zh-cn#' + (['status', 'start', 'persona'].includes(scenario) ? scenario : 'qwen'),
     runScripts: 'outside-only',
     pretendToBeVisual: true,
   });
@@ -220,7 +365,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     status.readonly_reason = 'storage';
     if (!secure) delete status.qwen_state;
   }
-  if (realtime && secure && scenario === 'diagnostics') {
+  if (realtime && secure && (scenario === 'diagnostics' || direct)) {
     status.memory = {
       internal: { total: 409600, free: 153600, min_free: 102400, largest: 122880 },
       psram: { total: 16777216, free: 12582912, min_free: 10485760, largest: 8388608 },
@@ -238,6 +383,10 @@ async function test(supported, secure = false, available = true, scenario = 'adv
   };
   if (scenario !== 'advanced') {
     settings.recovery_required = false;
+    if (scenario === 'personaLocked') Object.assign(settings, {
+      has_voiceprint: true, model: 'qwen-audio-3.1-realtime-flash', voice: 'xuxiaoqiao_v3.1',
+      vad_mode: 'smart_turn_v2',
+    });
     if (sleeping || scenario === 'oldServer') settings.model = omni35;
     settings.ws_url = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=' + settings.model;
     if (sleeping || scenario === 'oldServer') settings.vad_mode = 'server_vad';
@@ -260,7 +409,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     settings.enabled = true;
     status.qwen_model = settings.model;
     status.qwen_state = 'sleeping';
-    status.qwen_reason = 'Say 茉兔 to start';
+    status.qwen_reason = 'Say 千问大小姐 to start';
   }
   let failVoice = scenario === 'retry';
   const wifiPosts = [];
@@ -347,9 +496,29 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       check(!calls.includes(endpoint), 'No voice settings on the HTTP first page');
       return;
     }
+    if (direct && secure && available) {
+      await until(() => d.querySelector('.qc-voice-card'), 'Direct persona URL did not load');
+      const cards = [...d.querySelectorAll('.qc-voice-card')];
+      check(cards.every((card) => !card.querySelector('img,svg,canvas,picture,video,object,embed,iframe')),
+        'Voice cards are text only and contain no illustrations or embedded media');
+      check(w.location.hash === '#persona' && cards.length === 3 &&
+        d.querySelector('h1').textContent.includes('千问大小姐') &&
+        !d.querySelector('main input,main select,main textarea,main details,aside,.qc-status,.qc-grid') &&
+        !d.querySelector('main').textContent.includes('DashScope API Key') &&
+        !requests.some((r) => r.method === 'POST'), 'Secure direct entry only displays the voice cards and closed editor');
+      if (scenario === 'personaLocked') {
+        check(cards.every((card) => card.disabled) && d.querySelector('.qc-persona-apply').disabled,
+          'Keep existing voiceprint settings locked');
+      }
+      d.querySelector('.qc-back-setup').click();
+      await until(() => d.querySelector('main input[type=password]'), 'Return from direct entry did not load setup');
+      check(w.location.hash === '#qwen' && !d.querySelector('.qc-profile,.qc-voice-card') &&
+        !requests.some((r) => r.method === 'POST'), 'Return to setup without writing settings or profiles');
+      return;
+    }
     await until(
       () => d.querySelector('main')?.textContent.includes(sleeping
-        ? text('等待唤醒 · 茉兔', 'Waiting for wake word · 茉兔')
+        ? text('等待唤醒 · 千问大小姐', 'Waiting for wake word · 千问大小姐')
         : scenario === 'oldServer' ? status.qwen_reason : text('未配置 API Key', 'API key not configured')),
       'Qwen status not visible',
     );
@@ -357,7 +526,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       const main = d.querySelector('main');
       check(!main.textContent.includes('当前运行模型'), 'No runtime model on HTTP or unavailable HTTPS');
       check(
-        !main.querySelector('input, select, form, textarea'),
+        !main.querySelector('input, select, form, textarea, .qc-voice-card, .qc-profile, .qc-open-persona'),
         'No Qwen form outside available HTTPS',
       );
       check(
@@ -421,6 +590,46 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       ? text('设备未上报', 'Not reported by device') : text('暂无模型运行', 'No model running')),
       'Runtime model comes only from status in ' + scenario);
     check(!workspace().closest('details'), 'Workspace ID is available without advanced settings');
+    check(!calls.includes('/api/qwen/profile'), 'No profile request before explicit expansion');
+    if (scenario === 'profile') {
+      const card = (id) => main.querySelector('.qc-voice-card[data-voice="' + id + '"]');
+      const open = async () => {
+        main.querySelector('.qc-open-persona').click();
+        await until(() => w.location.hash === '#persona' && card('Tina'), 'Persona navigation failed');
+      };
+      check(!main.querySelector('.qc-profile, .qc-voice-card') && main.querySelector('h1').textContent.includes('千问大小姐'),
+        'Setup contains only a link to the separate persona page');
+      chooseField(quickModel(), omni35);
+      input(key(), 'setup-draft');
+      await open();
+      const selection = () => main.querySelector('.qc-persona-actions strong').textContent.trim();
+      check(selection() === text('已保存 · Momo', 'Saved · Momo') &&
+        main.querySelector('.qc-persona-apply').textContent.trim() === text('选用并返回配网', 'Select and return to setup'),
+        'Show a matching saved voice once and explain the return action');
+      check(!main.querySelector('input,select,textarea,.qc-status') && !main.textContent.includes('setup-draft') &&
+        card('Cici').disabled && card('Momo').getAttribute('aria-pressed') === 'true',
+        'Hide setup fields and disable Cici on the draft 3.5 model');
+      card('Tina').click();
+      check(card('Tina').getAttribute('aria-pressed') === 'true' && card('Momo').dataset.saved === 'true' &&
+        selection() === text('已保存 · Momo　已选 · Tina', 'Saved · Momo　Selected · Tina'),
+        'Separate selected voice from saved voice');
+      main.querySelector('.qc-persona-apply').click();
+      await until(() => w.location.hash === '#qwen' && main.querySelector('input[type=password]'), 'Transfer failed');
+      check(voice().value === 'Tina' && quickModel().value === omni35 && key().value === 'setup-draft' &&
+        !requests.some((r) => r.method === 'POST'), 'Transfer changes only the draft voice');
+      w.history.back();
+      await until(() => card('Tina')?.getAttribute('aria-pressed') === 'true', 'Back did not restore persona');
+      w.history.forward();
+      await until(() => main.querySelector('.qc-open-persona'), 'Forward did not restore setup');
+      chooseField(quickModel(), omni38);
+      await open();
+      check(!card('Cici').disabled && !requests.some((r) => r.method === 'POST'),
+        'Switching routes never opens profiles or saves drafts');
+      await testProfiles(w, main, input, text);
+      check(!posts.length && !wifiPosts.length && !calls.includes('/api/restart'),
+        'Profile edits never save network or voice settings or restart the device');
+      return;
+    }
     const conversation = [...main.querySelectorAll('summary')]
       .find((s) => s.textContent === text('最近一次对话', 'Last conversation'))?.parentElement;
     if (scenario === 'diagnostics') {
@@ -757,7 +966,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         await until(() => d.querySelector('[role=dialog]'), 'Missing restart dialog in ' + lang);
         button(text('取消', 'Cancel')).click();
       };
-      check(['茉兔', 'Momo', '30', '关机', '就聊到这吧', '等一下', '停一下', '暂停',
+      check(['千问大小姐', 'Momo', '30', '关机', '就聊到这吧', '等一下', '停一下', '暂停',
         '在哦', '你说', text('短提示音', 'short tone'), text('蓝色', 'light blue')]
         .every((s) => main.textContent.includes(s)), 'Wake, cue, interruptions, light and sleep guidance ' + lang);
       check(!start().disabled && voice().value === 'Tina' && vad().value === 'server_vad',
@@ -1094,6 +1303,12 @@ testApiGuard()
   .then(() => test(true, true, true, 'personal', 'en'))
   .then(() => test(true, true, true, 'diagnostics', 'zh-cn'))
   .then(() => test(true, true, true, 'diagnostics', 'en'))
+  .then(() => test(true, false, true, 'persona'))
+  .then(() => test(true, true, false, 'persona'))
+  .then(() => test(true, true, true, 'persona'))
+  .then(() => test(true, true, true, 'personaLocked', 'en'))
+  .then(() => test(true, true, true, 'profile'))
+  .then(() => test(true, true, true, 'profile', 'en'))
   .then(() => {
     console.log((realtime ? 'Qwen realtime UI' : 'Qwen UI') + ': %d/%d checks PASS', checks, checks);
   })

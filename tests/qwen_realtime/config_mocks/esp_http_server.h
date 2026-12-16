@@ -14,7 +14,7 @@ typedef struct {
     const char *body;
     size_t pos;
     int status;
-    char reply[2048];
+    char reply[2560];
 } httpd_req_t;
 
 typedef struct {

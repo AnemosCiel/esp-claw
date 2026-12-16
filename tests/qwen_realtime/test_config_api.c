@@ -13,14 +13,15 @@
 #include "qwen_realtime.h"
 #include "qr_config.h"
 #include "qr_diag.h"
+#include "qr_profile.h"
 #include "wifi_manager.h"
 
 #ifdef NDEBUG
 #error "This test requires active assertions"
 #endif
 
-enum { WIFI_POST = 2, WIFI_SCAN };
-static httpd_uri_t routes[4], status_route, restart_route;
+enum { WIFI_POST = 2, WIFI_SCAN, PROFILE_POST };
+static httpd_uri_t routes[5], status_route, restart_route;
 static int plain_server, tls_server;
 static httpd_req_t req;
 static qr_config_t pending, stored;
@@ -40,6 +41,26 @@ static bool status_fail, network_off;
 static enum { SCAN_SAMPLE, SCAN_ERROR, SCAN_EMPTY, SCAN_FULL, SCAN_OVERRUN } scan_mode;
 static unsigned diag_reads;
 static qr_diag_t snapshot;
+static qr_profile_t profile;
+static qr_profile_result_t load_result, save_result;
+static unsigned profile_loads;
+
+qr_profile_result_t qr_profile_load(qr_profile_t *out)
+{
+    ++profile_loads;
+    if (load_result == QR_PROFILE_OK) *out = profile;
+    return load_result;
+}
+
+qr_profile_result_t qr_profile_save_when_idle(qr_profile_t *next)
+{
+    assert(qr_profile_valid(next));
+    if (save_result != QR_PROFILE_OK) return save_result;
+    assert(next->revision == profile.revision);
+    ++next->revision;
+    profile = *next;
+    return QR_PROFILE_OK;
+}
 
 void qr_diag_get(qr_diag_t *out)
 {
@@ -159,6 +180,7 @@ esp_err_t http_server_qwen_tls_stop(void)
 esp_err_t httpd_resp_set_status(httpd_req_t *req, const char *status)
 {
     assert(req && status);
+    req->status = atoi(status);
     return ESP_OK;
 }
 
@@ -245,7 +267,10 @@ esp_err_t httpd_register_uri_handler(httpd_handle_t server, const httpd_uri_t *r
     }
     assert(server == &tls_server);
     assert(route->method == HTTP_GET || route->method == HTTP_POST);
-    if (!strcmp(route->uri, "/api/qwen-wifi/scan")) {
+    if (!strcmp(route->uri, "/api/qwen/profile")) {
+        assert(route->method == HTTP_POST && !routes[PROFILE_POST].handler);
+        routes[PROFILE_POST] = *route;
+    } else if (!strcmp(route->uri, "/api/qwen-wifi/scan")) {
         assert(route->method == HTTP_POST && !routes[WIFI_SCAN].handler);
         routes[WIFI_SCAN] = *route;
     } else if (!strcmp(route->uri, "/api/qwen-wifi")) {
@@ -483,6 +508,160 @@ static void test_wifi_modes(void)
 }
 
 #define SCAN(body, wanted) request(WIFI_SCAN, body, "application/json", wanted)
+
+#define PROFILE(body, wanted) request(PROFILE_POST, body, "application/json", wanted)
+#define READ_ACTIVE "{\"op\":\"read\"}"
+#define PROFILE_FIELDS(slot, rev, activate, relation, memory, care) \
+    "{\"op\":\"save\",\"slot\":" slot ",\"revision\":" rev ",\"activate\":" activate \
+    ",\"soul\":\"shared-note\",\"relation\":\"" relation "\",\"care\":\"" care "\",\"memory1\":\"" memory \
+    "\",\"memory2\":\"\",\"memory3\":\"\",\"memory4\":\"\""
+#define PROFILE_CARE(slot, rev, activate, relation, memory, care) \
+    PROFILE_FIELDS(slot, rev, activate, relation, memory, care) "}"
+#define STYLE_EDIT(rev, obj) PROFILE_FIELDS("0", rev, "false", "", "", "") ",\"styles\":" obj "}"
+#define PROFILE_EDIT(slot, rev, activate, relation, memory) PROFILE_CARE(slot, rev, activate, relation, memory, "")
+#define EDIT_SECOND PROFILE_CARE("2", "0", "false", "second-relation", "tea", "listen-first")
+
+static void test_profiles(void)
+{
+    assert(routes[PROFILE_POST].handler && !profile_loads);
+    qr_profile_defaults(&profile);
+    strcpy(profile.people[0].relation, "first-relation");
+    strcpy(profile.people[0].memories[3], "first-secret");
+    request(PROFILE_POST, READ_ACTIVE, "text/plain", 400);
+    char oversized[2562];
+    memset(oversized, ' ', sizeof(oversized) - 1);
+    oversized[sizeof(oversized) - 1] = 0;
+    PROFILE(oversized, 400);
+    assert(req.pos == 0);
+    PROFILE("{}", 400);
+    PROFILE("{\"op\":\"read\",\"slot\":-1}", 400);
+    PROFILE("{\"op\":\"read\",\"slot\":1.5}", 400);
+    PROFILE("{\"op\":\"read\",\"slot\":01}", 400);
+    PROFILE("{\"op\":\"read\",\"slot\":1e-500}", 400);
+    PROFILE("{\"op\":\"read\",\"slot\":4}", 400);
+    PROFILE("{\"op\":\"read\",\"slot\":\"1\"}", 400);
+    PROFILE("{\"op\":\"read\",\"slot\":1,\"slot\":2}", 400);
+    PROFILE("{\"op\":\"read\",\"other\":true}", 400);
+    PROFILE("{\"op\":\"read\",\"slot\":{}}", 400);
+    PROFILE("{\"op\":\"save\",\"slot\":1}", 400);
+    assert(!profile_loads);
+    PROFILE(READ_ACTIVE, 200);
+    assert(strstr(req.reply, "\"slot\":1") && strstr(req.reply, "first-secret"));
+    assert(!strstr(req.reply, "\"name\":") &&
+           strstr(req.reply, "\"styles\":{\"Momo\":\"\",\"Cici\":\"\",\"Tina\":\"\"}"));
+    PROFILE("{\"op\":\"read\",\"slot\":3}", 200);
+    assert(strstr(req.reply, "\"slot\":3") && !strstr(req.reply, "first-"));
+    PROFILE(PROFILE_EDIT("0", "0", "true", "no", ""), 400);
+    PROFILE(PROFILE_EDIT("0", "0", "true", "", "no"), 400);
+    PROFILE(PROFILE_CARE("0", "0", "true", "", "", "private"), 400);
+    PROFILE(PROFILE_CARE("2", "0", "true", "", "", "hidden\\u202etext"), 400);
+    PROFILE(PROFILE_EDIT("2", "0", "1", "", ""), 400);
+    PROFILE(PROFILE_EDIT("2", "4294967296", "true", "", ""), 400);
+    PROFILE(PROFILE_EDIT("2", "-1", "true", "", ""), 400);
+    PROFILE(PROFILE_EDIT("2", "0", "true", "bad\\nrelation", ""), 400);
+    PROFILE(PROFILE_EDIT("2", "0", "true", "", "bad\\u0000tail"), 400);
+    PROFILE(PROFILE_EDIT("2", "0", "true", "", "bad\\ntail"), 400);
+    PROFILE(PROFILE_FIELDS("1", "0", "true", "", "", "") ",\"name\":\"unused\"}", 400);
+    PROFILE(STYLE_EDIT("0", "null"), 400);
+    PROFILE(STYLE_EDIT("0", "[]"), 400);
+    PROFILE(STYLE_EDIT("0", "{\"Momo\":\"a\",\"Cici\":\"b\"}"), 400);
+    PROFILE(STYLE_EDIT("0", "{\"Momo\":\"a\",\"Momo\":\"b\",\"Tina\":\"c\"}"), 400);
+    PROFILE(STYLE_EDIT("0", "{\"Momo\":\"a\",\"Cici\":\"b\",\"tina\":\"c\"}"), 400);
+    PROFILE(STYLE_EDIT("0", "{\"Momo\":\"a\",\"Cici\":true,\"Tina\":\"c\"}"), 400);
+    PROFILE(STYLE_EDIT("0", "{\"Momo\":\"a\",\"Cici\":\"b\",\"Tina\":{}}"), 400);
+    PROFILE(STYLE_EDIT("0", "{\"Momo\":\"a\\u0000b\",\"Cici\":\"b\",\"Tina\":\"c\"}"), 400);
+    PROFILE(STYLE_EDIT("0", "{\"Momo\":\"a\",\"Cici\":\"b\",\"Tina\":\"c\\n\"}"), 400);
+    PROFILE(STYLE_EDIT("0", "{\"Momo\":\"a\",\"Cici\":\"b\",\"Tina\":\"c\",\"extra\":\"\"}"), 400);
+    PROFILE(STYLE_EDIT("0", "{\"Momo\":\"a\",\"Cici\":\"b\",\"Tina\":\"c\"},\"styles\":null"), 400);
+    voice_state = "ready";
+    PROFILE(EDIT_SECOND, 503);
+    voice_state = "sleeping";
+    assert(http_server_config_try_lock());
+    PROFILE(EDIT_SECOND, 503);
+    http_server_config_unlock();
+    load_result = QR_PROFILE_ERROR;
+    PROFILE(READ_ACTIVE, 500);
+    PROFILE(EDIT_SECOND, 500);
+    load_result = QR_PROFILE_OK;
+    save_result = QR_PROFILE_CONFLICT;
+    PROFILE(EDIT_SECOND, 409);
+    save_result = QR_PROFILE_BUSY;
+    PROFILE(EDIT_SECOND, 503);
+    save_result = QR_PROFILE_ERROR;
+    PROFILE(EDIT_SECOND, 500);
+    save_result = QR_PROFILE_OK;
+    assert(!profile.revision && profile.active == 1 && !profile.people[1].relation[0]);
+    PROFILE(EDIT_SECOND, 200);
+    assert(profile.revision == 1 && profile.active == 1 && strstr(req.reply, "second-relation"));
+    assert(strstr(req.reply, "\"memory1\":\"tea\"") && !strstr(req.reply, "first-"));
+    assert(strstr(req.reply, "\"care\":\"listen-first\"") && !strcmp(profile.people[1].care, "listen-first"));
+    PROFILE(EDIT_SECOND, 409);
+    PROFILE(PROFILE_EDIT("0", "1", "true", "", ""), 200);
+    PROFILE(READ_ACTIVE, 200);
+    assert(profile.active == 0 && strstr(req.reply, "shared-note") && !strstr(req.reply, "first-") &&
+           !strstr(req.reply, "second-") && !strstr(req.reply, "tea") && !strstr(req.reply, "listen-first"));
+    assert(!strcmp(profile.people[0].memories[3], "first-secret") &&
+           !strcmp(profile.people[1].relation, "second-relation"));
+    PROFILE(PROFILE_EDIT("2", "2", "true", "second-relation", ""), 200);
+    assert(profile.active == 2 && !profile.people[1].memories[0][0]);
+    unsigned before = profile_loads;
+    GET(200);
+    assert(profile_loads == before && !strstr(req.reply, "shared-note") && !strstr(req.reply, "second-relation"));
+    httpd_req_t status = {.method = HTTP_GET, .handle = &tls_server};
+    assert(status_route.handler(&status) == ESP_OK && status.status == 200 && profile_loads == before);
+    assert(!strstr(status.reply, "shared-note") && !strstr(status.reply, "second-relation"));
+
+    PROFILE(STYLE_EDIT("3", "{\"Momo\":\"轻松\",\"Cici\":\"从容\",\"Tina\":\"明快\"}"), 200);
+    assert(profile.revision == 4 && profile.active == 2 && !strcmp(profile.styles[0], "轻松"));
+    PROFILE(PROFILE_EDIT("0", "4", "false", "", ""), 200); /* styles omitted */
+    PROFILE(READ_ACTIVE, 200);
+    assert(strstr(req.reply, "\"styles\":{\"Momo\":\"轻松\",\"Cici\":\"从容\",\"Tina\":\"明快\"}"));
+    assert(strstr(req.reply, "second-relation") && !strstr(req.reply, "first-"));
+    PROFILE(STYLE_EDIT("5", "{\"Momo\":\"\",\"Cici\":\"\",\"Tina\":\"\"}"), 200);
+    assert(profile.revision == 6 && !profile.styles[0][0] && !profile.styles[1][0] && !profile.styles[2][0]);
+
+    /* All bytes require escaping, even the fourth full-size memory. */
+    profile.revision = UINT32_MAX - 1;
+    cJSON *full = cJSON_CreateObject();
+    assert(full && cJSON_AddStringToObject(full, "op", "save") && cJSON_AddNumberToObject(full, "slot", 3) &&
+           cJSON_AddNumberToObject(full, "revision", profile.revision) && cJSON_AddBoolToObject(full, "activate", false));
+    const char *keys[] = {"relation", "care", "soul", "memory1", "memory2", "memory3", "memory4"};
+    const size_t limits[] = {120, 96, 240, 96, 96, 96, 96};
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+        char value[241];
+        memset(value, '"', limits[i]);
+        value[i] = '\\';
+        value[limits[i]] = '\0';
+        assert(cJSON_AddStringToObject(full, keys[i], value));
+    }
+    cJSON *styles = cJSON_AddObjectToObject(full, "styles");
+    assert(styles);
+    for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
+        char value[98];
+        memset(value, '\\', 97);
+        value[97] = 0;
+        value[i] = '"';
+        assert(cJSON_AddStringToObject(styles, qr_style_voices[i], value));
+    }
+    char *payload = cJSON_PrintUnformatted(full);
+    assert(payload && strlen(payload) == 2450);
+    PROFILE(payload, 400);
+    free(payload);
+    for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
+        cJSON_GetObjectItemCaseSensitive(styles, qr_style_voices[i])->valuestring[96] = 0;
+    }
+    payload = cJSON_PrintUnformatted(full);
+    assert(payload && strlen(payload) == 2444);
+    PROFILE(payload, 200);
+    assert(strlen(profile.people[2].care) == 96 && strlen(profile.soul) == 240 && profile.active == 2);
+    assert(strlen(req.reply) == 2426 && profile.revision == UINT32_MAX);
+    for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
+        assert(strlen(profile.styles[i]) == 96 && profile.styles[i][i] == '"');
+    }
+    cJSON_Delete(full);
+    free(payload);
+    voice_state = "standby";
+}
 
 static void test_wifi_scan(void)
 {
@@ -860,7 +1039,7 @@ int main(void)
     ++checks;
     assert(http_server_register_qwen_routes(&plain_server) == ESP_ERR_INVALID_ARG);
     assert(!routes[HTTP_GET].handler && !routes[HTTP_POST].handler && !routes[WIFI_POST].handler &&
-           !routes[WIFI_SCAN].handler);
+           !routes[WIFI_SCAN].handler && !routes[PROFILE_POST].handler);
     ++checks;
     assert(http_server_register_qwen_routes(&tls_server) == ESP_OK);
     ++checks;
@@ -873,6 +1052,7 @@ int main(void)
     test_wifi();
     test_wifi_modes();
     test_wifi_scan();
+    test_profiles();
     POST(OMNI38_FORM("true", PUBLIC_WS, "dummy-for-test", "false"), 400);
     assert(!has_record && !commits);
     POST(FORM("dummy-for-test", "false"), 200);

@@ -26,6 +26,7 @@
 #include "qr_worker.h"
 
 #include "qr_protocol.h"
+#include "qr_persona.h"
 #include "qr_diag.h"
 #include "qr_light.h"
 #include "qr_latency.h"
@@ -82,6 +83,7 @@ typedef struct {
     int16_t mic[2 * QR_AUDIO_FRAME_SAMPLES];
     char append[3072];
     char update[QR_UPDATE_CAP];
+    qr_persona_t persona;
     qr_session_t session;
     char auth[sizeof(((qr_config_t *)0)->api_key) + 32];
     esp_websocket_client_config_t ws_cfg;
@@ -343,6 +345,7 @@ static void report_turn(net_t *n, const char *reason)
 static void cancel_turn(net_t *n)
 {
     n->pending_tool = QR_IGNORE;
+    qr_persona_settle(&n->buf->persona, NULL, false);
     if (qr_session_interrupt(&n->buf->session)) {
         // Only control messages use RX. The client serializes complete sends
         // with TX. Mute before touching the network, even on a stalled socket.
@@ -460,6 +463,8 @@ static void handle_packet(net_t *n, const packet_t *packet)
         n->turn_end = "vad_interrupt";
         break;
     case QR_USER_TEXT:
+        qr_persona_stage(&n->buf->persona, event.value);
+        break;
     case QR_ASSISTANT_TEXT:
         // Transcripts may contain private data. Never echo them to UART.
         break;
@@ -481,6 +486,9 @@ static void handle_packet(net_t *n, const packet_t *packet)
     case QR_IGNORE:
         break;
     }
+    // Retract on server cancel, supersession or a new utterance. A successful
+    // response still has to survive the locally interruptible playback tail.
+    qr_persona_settle(&n->buf->persona, session, false);
     qr_event_free(&event);
 }
 
@@ -495,7 +503,10 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         if (atomic_load(&n->fault) == NET_OK) {
             qr_audio_resume(n->audio);
         }
-    } else if (tool_ready && n->pending_tool != QR_IGNORE) {
+        return;
+    }
+    qr_persona_settle(&n->buf->persona, s, !s->input_blocked || tool_ready);
+    if (tool_ready && n->pending_tool != QR_IGNORE) {
         qr_action_t action = n->pending_tool;
         n->pending_tool = QR_IGNORE;
         if (action == QR_SLEEP) {
@@ -654,7 +665,7 @@ static void rx_worker(void *arg)
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
         if (!n->keep_error) {
-            qr_status_set("sleeping", "Say 茉兔 or Momo to start");
+            qr_status_set("sleeping", "Say 千问大小姐 to start");
         }
         while (!qr_audio_take_wake(n->audio)) {
             vTaskDelay(pdMS_TO_TICKS(POLL_MS));
@@ -663,6 +674,8 @@ static void rx_worker(void *arg)
         n->ended_by_tool = false;
         n->keep_error = false;
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
+        qr_profile_session_active(true);
+        qr_persona_open(&n->buf->persona, n->cfg);
         qr_retry_t retry = {0};
         int64_t retry_at = 0;
         while (qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
@@ -686,6 +699,13 @@ static void rx_worker(void *arg)
                          heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
                 break;
             }
+            if (!qr_persona_update(&n->buf->persona, n->cfg, n->buf->update, sizeof(n->buf->update))) {
+                n->keep_error = true;
+                n->dialog.awake = false;
+                qr_diag_issue(QR_ISSUE_LOCAL);
+                qr_status_set("error", "Cannot prepare session. Check the model and voice");
+                break;
+            }
             run_session(n);
             if (!qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
                 break;
@@ -703,6 +723,13 @@ static void rx_worker(void *arg)
         xQueueReset(n->packets);
         xQueueReset(n->free_slots);
         qr_rx_pool_release(&n->rx_pool, dispose_rx);
+        mbedtls_platform_zeroize(n->buf->update, sizeof(n->buf->update));
+        // One optimistic save at most, after audio shutdown and TX teardown.
+        // A concurrent web edit wins. Never retry against another revision.
+        if (qr_persona_close(&n->buf->persona) != QR_PROFILE_OK) {
+            ESP_LOGW(TAG, "Local profile edit not saved");
+        }
+        qr_profile_session_active(false);
         qr_diag_end(n->ended_by_tool);
     }
 }
@@ -731,8 +758,6 @@ esp_err_t qr_net_start(const qr_config_t *cfg, qr_audio_handle_t audio)
     n->tx_idle = xSemaphoreCreateBinary();
     qr_link.io = xSemaphoreCreateMutex();
     if (qr_link.io && n->buf && n->packets && n->free_slots && n->tx_idle &&
-        qr_session_update(n->buf->update, sizeof(n->buf->update), cfg->model, cfg->voice, cfg->vad_mode,
-                          cfg->voiceprint_url) &&
         qr_worker_start(uplink, "qwen_tx", TX_STACK, n, TX_PRIORITY, &n->tx)) {
         // RX also configures Wi-Fi and TLS. Keep that control path on internal RAM.
         if (xTaskCreate(rx_worker, "qwen_rx", RX_STACK, n, RX_PRIORITY, NULL) == pdPASS) {

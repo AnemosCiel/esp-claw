@@ -55,6 +55,7 @@ type RouteId = TabId | 'start';
 function readTabFromHash(): RouteId {
   const hash = window.location.hash.replace(/^#\/?/, '');
   if (hash === 'search') return 'webreq';
+  if (hash === 'persona') return 'qwen';
   if (hash === 'start') return 'start';
   return LEAF_IDS.includes(hash as TabId) ? (hash as TabId) : 'status';
 }
@@ -67,7 +68,8 @@ const App: Component = () => {
 
   const onHashChange = () => {
     if (dedicatedQwen()) {
-      window.location.hash = '#qwen';
+      // The secure Qwen form owns both subpages and their shared draft.
+      if (window.location.hash !== '#persona') window.location.hash = '#qwen';
       return;
     }
     const next = readTabFromHash();
@@ -91,7 +93,9 @@ const App: Component = () => {
   });
 
   createEffect(() => {
-    window.location.hash = '#' + currentTab();
+    const tab = currentTab();
+    if (tab === 'qwen' && window.location.protocol === 'https:' && window.location.hash === '#persona') return;
+    window.location.hash = '#' + tab;
   });
 
   createEffect(() => {

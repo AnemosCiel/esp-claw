@@ -4,8 +4,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "qr_profile.h"
 
-enum { QR_MESSAGE_MAX = 64 * 1024, QR_UPDATE_CAP = 4096, QR_CALL_LIMIT = 4, QR_ID_CAP = 96 };
+// Includes a JSON-encoded profile inside the instructions string (up to 4x
+// expansion for quotes/backslashes), the signed enrollment URL and tools.
+enum { QR_MESSAGE_MAX = 64 * 1024, QR_UPDATE_CAP = 8192, QR_CALL_LIMIT = 4, QR_ID_CAP = 96 };
 
 // Owned by RX across WSS reconnects. Nothing except a local wake can reopen it.
 typedef struct {
@@ -50,6 +53,10 @@ typedef struct {
     bool wait_for_speech; // Reject unsourced continuations after a local stop.
     char registration_id[QR_ID_CAP];
     char speech_id[QR_ID_CAP];
+    enum { QR_ASR_NONE, QR_ASR_STARTED, QR_ASR_STOPPED, QR_ASR_COMMITTED, QR_ASR_ACCEPTED } asr;
+    bool turn_completed;
+    // Per-WSS replay filter. A collision can only suppress a proposed edit.
+    uint32_t speech_history[256];
     bool active;
     bool audio_finished;
     bool speaking;
@@ -81,7 +88,7 @@ typedef struct {
 qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event);
 void qr_event_free(qr_event_t *event);
 bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                       const char *voiceprint_url);
+                       const char *voiceprint_url, const qr_profile_t *profile);
 void qr_session_update_sent(qr_session_t *s);
 void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint);
 

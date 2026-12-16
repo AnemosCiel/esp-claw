@@ -195,16 +195,20 @@ def toolchain():
     # Managed dependencies are shared by both build trees. Retry configuration
     # after a failed profile switch, but not just because build outputs are absent.
     active = CI / "configured-profile"
+    # IDF expands SRC_DIRS only when configuring. A fast build must also pick
+    # up newly added or removed Qwen sources in an existing build tree.
+    sources = sorted(path.relative_to(QR).as_posix() for path in QR.rglob("*.c"))
+    signature = json.dumps([PROFILE, sources])
     if (refresh or not SDKCONFIG.exists() or common.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
             or defaults.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
             or not (BUILD / "config/sdkconfig.json").exists()
             or not (CJSON / "cJSON.c").exists() or not (BUILD / "CMakeCache.txt").exists()
             or not (BUILD / "build.ninja").exists()
-            or not active.is_file() or active.read_text(encoding="ascii") != PROFILE):
+            or not active.is_file() or active.read_text(encoding="ascii") != signature):
         active.unlink(missing_ok=True)
         SDKCONFIG.unlink(missing_ok=True)
         run("reconfigure", [*IDF_BUILD, "reconfigure"], APP)
-        active.write_text(PROFILE, encoding="ascii")
+        active.write_text(signature, encoding="ascii")
 
 
 def host_tally(name, result):
@@ -214,6 +218,7 @@ def host_tally(name, result):
         "ack": r"ack: {} checks PASS",
         "render_ack": r"render_ack: {} checks PASS",
         "config": r"Qwen config: {} checks PASS",
+        "profile": r"profile: {} checks PASS",
         "app_config": r"app_config: {} checks PASS",
         "config_api": r"Qwen HTTP/NVS: {} checks PASS, [0-9]+ commits",
         "service": r"service: {} checks PASS",
@@ -235,20 +240,25 @@ def host():
     env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ["PATH"])
     common = [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
     config = QR / "config"
+    dialogue = ["-pedantic", "-I", QR / "net", "-I", config, "-I", CJSON,
+                QR / "net/qr_protocol.c", QR / "net/qr_persona.c", config / "qr_config.c",
+                config / "qr_profile.c", CJSON / "cJSON.c"]
     suites = {
         "audio": ["-pedantic", "-I", QR / "audio", QR / "audio/qr_audio_dsp.c"],
         "light": ["-pedantic", "-I", QR],
         "config": ["-pedantic", "-I", config, config / "qr_config.c"],
+        "profile": ["-I", TEST / "profile_mocks", *dialogue, config / "qr_profile_nvs.c"],
         "app_config": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME_ONLY=1", "-I", TEST / "app_config_mocks",
                        "-I", COMPONENTS / "app_config/include", COMPONENTS / "app_config/app_config.c"],
         "service": ["-pedantic", "-DESP_PLATFORM", "-I", TEST / "service_mocks", "-I", QR / "include",
                     "-I", QR / "audio", "-I", QR / "net", "-I", config,
                     QR / "qwen_realtime.c", config / "qr_config.c"],
-        "net": ["-pedantic", "-I", QR / "net", "-I", CJSON, QR / "net/qr_protocol.c", CJSON / "cJSON.c"],
+        "net": dialogue,
         "config_api": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME=1", "-DCONFIG_QWEN_REALTIME_ONLY=1",
                        "-I", TEST / "config_mocks", "-I", COMPONENTS / "app_config/include",
                        "-I", QR / "include", "-I", config, "-I", CJSON,
-                       config / "qr_config.c", config / "qr_config_nvs.c", CJSON / "cJSON.c",
+                       config / "qr_config.c", config / "qr_config_nvs.c", config / "qr_profile.c",
+                       CJSON / "cJSON.c",
                        COMPONENTS / "http_server/http_server_qwen_api.c",
                        COMPONENTS / "http_server/http_server_core.c",
                        COMPONENTS / "http_server/http_server_status_api.c"],
@@ -288,6 +298,7 @@ def frontend():
         for name, dist, *_ in variants:
             html = gzip.decompress(dist.read_bytes())
             require(b"qwen" in html.lower(), f"Missing Qwen UI in {name}")
+            require(b"#persona" in html and b"/api/qwen/profile" in html, f"Missing {name} persona page")
             if MODE not in {"fast", "compat"}:
                 require(html == dist.with_suffix("").read_bytes(), f"{name} frontend gzip mismatch")
             current = artifact(dist)
@@ -430,8 +441,11 @@ def verify_embedded_wake(app_path):
     require(stream.eof and not stream.unused_data and len(raw) == size, "Wake model length mismatch")
     source = ESP_SR / "model/multinet_model"
     expected = {f"mn7_cn/{p.name}": p.read_bytes() for p in (source / "mn7_cn").iterdir() if p.is_file()}
-    # Independent of the packer: all five IDs and phrases, a terminating NUL and word alignment.
-    expected["fst/commands_cn.txt"] = b"1,mo tu\n2,mo mo\n3,deng yi xia\n4,zan ting\n5,ting yi xia\n\0"
+    # Independently require one wake phrase, three interrupts, a NUL and word alignment.
+    commands = [dict(id=1, phrase="qian wen da xiao jie"), dict(id=2, phrase="deng yi xia"),
+                dict(id=3, phrase="zan ting"), dict(id=4, phrase="ting yi xia")]
+    text = "".join(f"{c['id']},{c['phrase']}\n" for c in commands).encode("ascii") + b"\0"
+    expected["fst/commands_cn.txt"] = text.ljust((len(text) + 3) & ~3, b"\0")
     require(struct.unpack_from("<I", raw)[0] == 2, "Unexpected wake model count")
     pos, ranges, hashes = 4, [], {}
     for _ in range(2):
@@ -454,9 +468,7 @@ def verify_embedded_wake(app_path):
     require(not expected and pos == size, "Incomplete embedded wake model")
     REPORT["embedded_wake"] = dict(offset_bytes=offset, size_bytes=len(bundle), sha256=digest,
                                    compressed_bytes=packed, uncompressed_bytes=size,
-                                   commands=[dict(id=1, phrase="mo tu"), dict(id=2, phrase="mo mo"),
-                                             dict(id=3, phrase="deng yi xia"), dict(id=4, phrase="zan ting"),
-                                             dict(id=5, phrase="ting yi xia")],
+                                   commands=commands,
                                    uncompressed_sha256=hashlib.sha256(raw).hexdigest(), files=hashes)
 
 
@@ -489,6 +501,8 @@ def verify_runtime():
         require(not legacy, f"Legacy code in realtime firmware: {legacy}")
         require(("main", "realtime_main.c.obj") in objects, "Missing realtime entry point")
     require("http_server_qwen_api.c.obj" in http_objects, "Missing realtime provisioning")
+    for obj in ("qr_persona.c.obj", "qr_profile.c.obj", "qr_profile_nvs.c.obj"):
+        require(("qwen_realtime", obj) in objects, f"Missing local profile support: {obj}")
 
 
 def static_psram(elf):
@@ -720,7 +734,7 @@ def package(names):
         "首次配置默认 qwen3.8-omni-flash-realtime。核对证书后填写北京业务空间 ID 和匹配的百炼 API Key。\n"
         "已有配置保留原模型。切换业务空间地址须重新输入密钥，重启后在 HTTPS 页核对当前模型。\n"
         "保存并启用语音后设备自动重启。待机时只做本地唤醒识别，不上传麦克风音频。\n"
-        "说“茉兔”或“Momo”（按普通话 mo mo 发音），听完“在哦”再开口。仅聆听时上传麦克风音频。\n"
+        "所有音色统一说“千问大小姐”唤醒，听完“在哦”或短提示音再开口。仅聆听时上传麦克风音频。\n"
         "回答时不上传麦克风音频。说“等一下”“暂停”或“停一下”可在本地打断，听完“你说”再开口。\n"
         f"固件预制反馈语音 {REPORT['embedded_ack']['clip_count']} 条。没有匹配音色时使用 80 毫秒短提示音。\n"
         "试说“把灯改成蓝色”。说“就聊到这吧”“关机”或停止交谈 30 秒会断开并回到本地待机。\n"
@@ -730,7 +744,7 @@ def package(names):
         "可选 Qwen Audio 本人声纹模式需要填写官方服务可访问的 HTTPS 本人录音链接。\n"
         "云端会读取该录音，聆听时周围声音仍会上传供云端筛选。声纹模式失败时不会自动降级为普通对话。\n"
         "New setups use Qwen 3.8 Omni Flash Realtime, Momo and semantic_vad. Use a workspace-specific WSS endpoint.\n"
-        "Wake locally with Mandarin mo tu or mo mo. Wait for the local reply (在哦) to finish.\n"
+        "For every voice, say 千问大小姐 (qian wen da xiao jie). Wait for the local reply (在哦) or short tone.\n"
         "Mic uploads pause during replies. Say deng yi xia, zan ting or ting yi xia, then wait for 你说.\n"
         "Voices without matching recordings use a short tone for both cues.\n"
         "Existing settings keep their model. Re-enter the key when changing hosts, then restart and check\n"

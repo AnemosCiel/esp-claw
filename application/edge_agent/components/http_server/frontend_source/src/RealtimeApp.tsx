@@ -1,4 +1,4 @@
-import { onMount, Show } from 'solid-js';
+import { createSignal, onMount, Show } from 'solid-js';
 import type { HeapInfo } from './api/client';
 import { Banner } from './components/ui/Banner';
 import { t } from './i18n';
@@ -39,7 +39,10 @@ function HeapCard(props: { title: string; heap?: HeapInfo }) {
 
 export default function RealtimeApp() {
   const { handleRestartRequest, SessionOverlays } = useDeviceSession();
-  onMount(() => { window.location.hash = '#qwen'; });
+  const [persona, setPersona] = createSignal(false);
+  onMount(() => {
+    if (window.location.protocol !== 'https:' || window.location.hash !== '#persona') window.location.hash = '#qwen';
+  });
   const memory = () => appStatus()?.memory;
   return (
     <>
@@ -51,13 +54,14 @@ export default function RealtimeApp() {
                 <Show when={!appStatus()?.readonly_reason}
                   fallback={<Banner kind="error" message={t('qwenStorageReadonly')} />}>
                   <QwenPage
+                    onPersonaChange={setPersona}
                     onRestartRequest={(wifiChange) => void handleRestartRequest({ reloadOnSuccess: true, wifiChange })}
                   />
                 </Show>
               </fieldset>
             )}
           </Show>
-          <Show when={validHeap(memory()?.internal) || validHeap(memory()?.psram)}>
+          <Show when={!persona() && (validHeap(memory()?.internal) || validHeap(memory()?.psram))}>
             <details class="mt-4 p-4 rounded-[var(--radius-lg)] bg-[var(--color-bg-card)]">
               <summary class="cursor-pointer font-semibold">{t('heapTitle')}</summary>
               <div class="mt-3 grid sm:grid-cols-2 gap-3">

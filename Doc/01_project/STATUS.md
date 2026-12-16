@@ -1,5 +1,11 @@
 # 项目状态
 
+2026-12-16 最新候选基于 `5874e3fc` 开发，独立审查无阻断；正式 QA 和实板验收待完成。唯一固定唤醒词为“千问大小姐”；三人手动选档，关系、情绪与陪伴及每人四条记忆本机保存，无单独称呼字段；音色仅改变表达。配网页保留 Wi-Fi、Key、模型、音色等配置，HTTPS 独立人设页为无图文字卡并按需加载档案。长会话去重可能保守跳过记忆写入，详见[现场指南](../02_specs/S31_Qwen_guide.md)及[验收清单](../03_qa/S31_field_checklist.md)。历史报告和以下旧唤醒词不代表本轮结果。
+
+本轮 dirty 工作区预检 frontend 12/12 PASS、UI 697+757，见 `.ci/qa-soul-frontend-text.json`；fast 34/34 PASS、Host 129642、56.204 秒，见 `.ci/qa-soul-fast-text.json`。ego-browser 在 320–1280 七个宽度核对无图、无溢出及默认不读写档案；上述均非干净提交或实板验收。正式索引 `.ci/qa-<当前提交短哈希>-full.json` 和 `.ci/qa-<当前提交短哈希>-compat.json`，须核对 git_head 与 git_dirty，不预设通过。
+
+以下为历史状态，版本和结果仅适用于各自记录。
+
 2026-12-15 上一次资源重整已完成双模式预验收与复审，相关版本尚未烧录及实板验收。S31 默认实时语音专用构建，保留原双 OTA 分区和旧数据。启动路径为 `realtime_main` → Wi-Fi 与授时 → HTTP 只读状态和 HTTPS 配置 → Qwen 离线唤醒与会话。通用 Agent、Lua、WebIM 不进入专用镜像，关闭专用开关可恢复完整架构。资源重整代码提交 `4dbde295`，提交前 fast `.ci/qa-rt-9-fast.json` 30/30 PASS、Host 127761，`a5329720` 干净兼容构建 `.ci/qa-a5329720-compat.json` 18/18 PASS，耗时 284.078 秒；当前模型候选验收见下文。资源方案见[资源记录](../02_specs/S31_resource_budget.md)。
 
 2026-12-16 · `feat/s31-qwen-realtime` · 当前候选未烧录、未发布，未合入主干或推送。

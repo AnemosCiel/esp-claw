@@ -318,20 +318,25 @@ static void check_reference(void)
 
 static void check_wake_words(void)
 {
-    const char *phrases[] = {"mo tu", "mo mo", "deng yi xia", "zan ting", "ting yi xia"};
+    const char *phrases[] = {"qian wen da xiao jie", "deng yi xia", "zan ting", "ting yi xia"};
     CHECK(QR_WAKE_WORD_COUNT == COUNT(phrases));
     for (int i = 0; i < QR_WAKE_WORD_COUNT; ++i) {
         int id = i + 1;
         CHECK(qr_wake_words[i].id == id && !strcmp(qr_wake_words[i].syllables, phrases[i]));
-        CHECK(qr_wake_matches(1, &id, false) == (i < 2));
-        CHECK(qr_wake_matches(1, &id, true) == (i >= 2));
+        CHECK(qr_wake_matches(1, &id, false) == (id == 1));
+        CHECK(qr_wake_matches(1, &id, true) == (id != 1));
     }
     CHECK(!qr_wake_matches(1, NULL, true));
     CHECK(!qr_wake_matches(0, (int[]){1}, false));
     CHECK(!qr_wake_matches(1, (int[]){0}, false));
-    CHECK(!qr_wake_matches(1, (int[]){6}, true));
-    CHECK(!qr_wake_matches(2, (int[]){3, 1}, false));
-    CHECK(!qr_wake_matches(2, (int[]){1, 5}, true));
+    CHECK(!qr_wake_matches(1, (int[]){5}, true));
+    CHECK(!qr_wake_matches(1, (int[]){5}, false));
+    CHECK(!qr_wake_matches(2, (int[]){2, 1}, false)); // Former alias ID is interrupt-only.
+    CHECK(!qr_wake_matches(2, (int[]){1, 4}, true));
+    CHECK(!qr_wake_matches(2, (int[]){-1, 1}, false));
+    CHECK(!qr_wake_matches(2, (int[]){5, 2}, true));
+    CHECK(qr_wake_matches(2, (int[]){1, 2}, false));
+    CHECK(qr_wake_matches(2, (int[]){2, 1}, true));
 }
 
 static void check_wake_queue(void)

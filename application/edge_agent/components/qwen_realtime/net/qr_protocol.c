@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_protocol.h"
+#include "qr_persona.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -96,7 +97,7 @@ void qr_session_reset(qr_session_t *s, const char *model, bool voiceprint)
 }
 
 bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                       const char *voiceprint_url)
+                       const char *voiceprint_url, const qr_profile_t *profile)
 {
     if (!dst || !cap || !model || !*model || !voice || !*voice || strlen(voice) >= 128 ||
         !vad || !voiceprint_url) {
@@ -123,12 +124,19 @@ bool qr_session_update(char *dst, size_t cap, const char *model, const char *voi
     }
     const char *layout = omni38 ? ",\"sample_format\":\"s16le\",\"channels\":1,"
                                   "\"packing\":\"interleaved\",\"channel_layout\":\"mono\"" : "";
-    static const char persona[] =
-        "你叫茉兔，英文名 Momo，是用户的语音助手。用温暖自然的中文和对方聊天，认真倾听，适时回应。"
-        "每次简短回答一两句，不朗读动作、旁白或工具名。"
-        "只在对方明确要求时使用工具。听到就聊到这吧、关机、休息吧、先这样吧等结束对话的意思，"
-        "直接调用end_conversation，不再说话。关灯只调用set_light，三个分量都为零。"
-        "调色时把要求转换为RGB，调用set_light并根据结果简短回应。";
+    static const char prefix[] = "{\"type\":\"session.update\",\"session\":{\"instructions\":";
+    if (cap <= sizeof(prefix)) {
+        return false;
+    }
+    memcpy(dst, prefix, sizeof(prefix) - 1);
+    dst += sizeof(prefix) - 1;
+    cap -= sizeof(prefix) - 1;
+    size_t used = qr_persona_instructions(dst, cap, voice, profile);
+    if (!used) {
+        return false;
+    }
+    dst += used;
+    cap -= used;
     static const char tools[] =
         "[{\"type\":\"function\",\"function\":{\"name\":\"end_conversation\","
         "\"description\":\"结束当前对话并回到本地待唤醒状态，不关灯。\","
@@ -152,25 +160,22 @@ bool qr_session_update(char *dst, size_t cap, const char *model, const char *voi
             return false;
         }
         int length = snprintf(dst, cap,
-                              "{\"type\":\"session.update\",\"session\":{"
-                              "\"modalities\":[\"audio\",\"text\"],\"voice\":\"%s\","
-                              "\"instructions\":\"%s\",\"tools\":%s,"
+                              ",\"modalities\":[\"audio\",\"text\"],\"voice\":\"%s\",\"tools\":%s,"
                               "\"input_audio_format\":\"pcm\",\"output_audio_format\":\"pcm\","
                               "\"speech_rate\":0.96,\"enable_speech_emotion\":true,"
                               "\"turn_detection\":{\"type\":\"smart_turn_v2\","
-                              "\"voiceprint_audio_urls\":[%s]}}}", voice, persona, tools, encoded);
+                              "\"voiceprint_audio_urls\":[%s]}}}", voice, tools, encoded);
         cJSON_free(encoded);
         return length > 0 && (size_t)length < cap;
     }
     int n = snprintf(dst, cap,
-                     "{\"type\":\"session.update\",\"session\":{"
-                     "\"instructions\":\"%s\",\"tools\":%s,"
+                     ",\"tools\":%s,"
                      "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
                      "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000%s}},"
                      "\"output\":{%s%s%s\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
                      "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},"
                      "\"turn_detection\":{\"type\":\"%s\",\"silence_duration_ms\":650}}}",
-                     persona, tools, voice, layout,
+                     tools, voice, layout,
                      omni38 ? "\"voice\":\"" : "", omni38 ? voice : "", omni38 ? "\"," : "",
                      requested_output_hz(model), vad);
     return n > 0 && (size_t)n < cap;
@@ -468,6 +473,8 @@ bool qr_session_interrupt(qr_session_t *s)
     s->awaiting_reply = false;
     s->tools_allowed = false;
     s->user_turn = false;
+    s->asr = QR_ASR_NONE;
+    s->turn_completed = false;
     s->call_count = 0;
     s->wait_for_speech = true;
     // Keep recent response and call IDs so a replay cannot reclaim this turn.
@@ -500,6 +507,10 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         s->audio_finished = false;
         s->call_count = 0;
         s->tools_allowed = s->user_turn;
+        if (!s->user_turn) {
+            s->asr = QR_ASR_NONE; // An unsolicited reply cannot adopt a previous user's ASR.
+        }
+        s->turn_completed = false;
         s->awaiting_reply = false;
         s->user_turn = false;
         return QR_BEGIN;
@@ -520,6 +531,10 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
             return QR_INVALID;
         }
         const char *status = field(response, "status");
+        s->turn_completed = allowed && equals(status, "completed");
+        if (!s->turn_completed) {
+            s->asr = QR_ASR_NONE;
+        }
         if (equals(status, "failed")) {
             return QR_SERVER_ERROR;
         }
@@ -559,9 +574,31 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
 static qr_action_t block_voice(qr_session_t *s)
 {
     s->phase = QR_BLOCKED;
+    s->asr = QR_ASR_NONE;
     s->speaking = s->active = s->tools_allowed = false;
     s->call_count = 0;
     return QR_VOICE_ERROR;
+}
+
+// A bounded, non-evicting Bloom filter over item IDs. Never use a hash to
+// authorize an event: both VAD edges, commit and final must match verbatim.
+static bool fresh_speech(qr_session_t *s, const char *id)
+{
+    if (!id || !*id || strlen(id) >= sizeof(s->speech_id)) {
+        return false;
+    }
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)id; *p; ++p) {
+        hash = (hash ^ *p) * UINT64_C(1099511628211);
+    }
+    bool fresh = false;
+    for (unsigned i = 0; i < 4; ++i, hash >>= 13) {
+        uint32_t *word = &s->speech_history[(hash >> 5) & 255];
+        uint32_t bit = UINT32_C(1) << (hash & 31);
+        fresh |= !(*word & bit);
+        *word |= bit;
+    }
+    return fresh;
 }
 
 static qr_action_t registration(qr_session_t *s, const cJSON *root, const char *type)
@@ -636,18 +673,21 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     }
     // Delayed server VAD events must not kill buffered local playback or
     // authorize tool calls. Both edges belong to the protected interval.
-    if (s->input_blocked && (equals(type, "input_audio_buffer.speech_started") ||
-                             equals(type, "input_audio_buffer.speech_stopped"))) {
-        return QR_IGNORE;
-    }
     if (equals(type, "input_audio_buffer.speech_started")) {
-        if (s->voiceprint) {
-            const char *id = field(root, "item_id");
-            if (!id || !*id || strlen(id) >= sizeof(s->speech_id)) {
+        const char *id = field(root, "item_id");
+        bool fresh = fresh_speech(s, id);
+        if (s->input_blocked) {
+            return QR_IGNORE;
+        }
+        if (!id || !*id || strlen(id) >= sizeof(s->speech_id)) {
+            if (s->voiceprint) {
                 return block_voice(s);
             }
-            strcpy(s->speech_id, id);
+            id = ""; // Legacy events still drive playback, never profile edits.
         }
+        strcpy(s->speech_id, id);
+        s->asr = fresh ? QR_ASR_STARTED : QR_ASR_NONE;
+        s->turn_completed = false;
         // VAD owns turn transitions. A late response.cancel has no target
         // response ID and could cancel the next turn or raise a server error.
         bool interrupted = s->active;
@@ -660,22 +700,57 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         return interrupted ? QR_BARGE : QR_MUTE;
     }
     if (equals(type, "input_audio_buffer.speech_stopped") && s->speaking) {
-        if (s->voiceprint && !equals(field(root, "item_id"), s->speech_id)) {
+        if (s->input_blocked) {
+            s->asr = QR_ASR_NONE;
+            return QR_IGNORE;
+        }
+        bool same = equals(field(root, "item_id"), s->speech_id);
+        if (s->voiceprint && !same) {
             return block_voice(s);
         }
         s->speaking = false;
-        if (s->voiceprint && cJSON_GetObjectItemCaseSensitive(root, "reason")) {
+        bool retracted = cJSON_GetObjectItemCaseSensitive(root, "reason") != NULL;
+        s->asr = same && !retracted && s->asr == QR_ASR_STARTED ? QR_ASR_STOPPED : QR_ASR_NONE;
+        if (s->voiceprint && retracted) {
             return QR_IGNORE; // smart_turn_v2 retracted this provisional turn
         }
         s->user_turn = true;
         s->wait_for_speech = false;
         return QR_SPEECH_END;
     }
+    if (equals(type, "input_audio_buffer.committed")) {
+        if (s->asr == QR_ASR_STOPPED && equals(field(root, "item_id"), s->speech_id)) {
+            s->asr = s->input_blocked ? QR_ASR_NONE : QR_ASR_COMMITTED;
+        }
+        return QR_IGNORE;
+    }
+    if (equals(type, "input_audio_buffer.cleared") ||
+        (equals(type, "conversation.item.deleted") && equals(field(root, "item_id"), s->speech_id))) {
+        s->asr = QR_ASR_NONE;
+        return QR_IGNORE;
+    }
     if (equals(type, "conversation.item.input_audio_transcription.completed")) {
+        // ASR can finish after response.created has muted the microphone.
+        // Its own accepted, unblocked input item is the authorization.
+        if (s->asr != QR_ASR_COMMITTED || !equals(field(root, "item_id"), s->speech_id)) {
+            return QR_IGNORE;
+        }
+        s->asr = QR_ASR_NONE;
+        if (!optional_string(root, "role", "user") || !optional_string(root, "status", "completed") ||
+            cJSON_GetObjectItemCaseSensitive(root, "error")) {
+            return QR_IGNORE;
+        }
         event->value = field(root, "transcript");
-        return event->value ? QR_USER_TEXT : QR_IGNORE;
+        if (!event->value || !*event->value) {
+            return QR_IGNORE;
+        }
+        s->asr = QR_ASR_ACCEPTED;
+        return QR_USER_TEXT;
     }
     if (equals(type, "conversation.item.input_audio_transcription.failed")) {
+        if (equals(field(root, "item_id"), s->speech_id)) {
+            s->asr = QR_ASR_NONE;
+        }
         return QR_TRANSCRIPTION_ERROR;
     }
     return response_event(s, root, type, event);
