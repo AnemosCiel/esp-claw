@@ -18,14 +18,15 @@ esp_err_t qr_audio_start(qr_audio_handle_t *out, const char *voice);
  * A failed path recovers after eight consecutive successful operations on that path. */
 bool qr_audio_faulted(qr_audio_handle_t audio);
 
-/** Starts armed. A hit disarms recognition until the next explicit sleep. */
-bool qr_audio_take_wake(qr_audio_handle_t audio);
+/** Single RX waiter, up to 1000 ms. Only an offline hit wakes RX and
+ * disarms recognition until the next explicit sleep. Zero polls once. */
+bool qr_audio_take_wake(qr_audio_handle_t audio, unsigned timeout_ms);
 void qr_audio_arm_wake(qr_audio_handle_t audio);
 
 /** RX claims the locally staged wake once, before the first connection attempt. */
 void qr_audio_connecting(qr_audio_handle_t audio);
 
-/** After first set_ready(true), before TX. Wait up to ~400 ms for speech.
+/** After first set_ready(true), before TX. Count quiet frames from the handshake.
  * True requests a synthetic name prompt. False preserves direct user audio. */
 bool qr_audio_wake_greeting(qr_audio_handle_t audio);
 
@@ -51,6 +52,9 @@ void qr_audio_set_ready(qr_audio_handle_t audio, bool ready, unsigned output_hz)
 
 /** RX starts protection before consuming deltas. False if a local stop won the race. */
 bool qr_audio_begin(qr_audio_handle_t audio);
+
+/** Same protection, with a one-shot startup gate for a confirmed wake-only reply. */
+bool qr_audio_begin_greeting(qr_audio_handle_t audio);
 
 /** RX consumes the local stop exactly once. Also reject queued VAD from before release. */
 bool qr_audio_poll(qr_audio_handle_t audio, int64_t arrival_us, bool *blocked, bool *tool_ready);

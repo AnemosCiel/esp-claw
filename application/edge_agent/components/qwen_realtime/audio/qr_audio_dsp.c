@@ -334,6 +334,7 @@ bool qr_jitter_push(qr_jitter_t *jitter, const int16_t *pcm, size_t n, int64_t n
         // A tool follow-up can arrive before the previous tail has reached the DAC.
         // Drain that prefix independently, then apply a fresh startup gate.
         jitter->drain = jitter->ring.count - n;
+        jitter->greeting = false;
         jitter->draining = jitter->playing || jitter->drain;
         jitter->playing = false;
         jitter->stalls = 0;
@@ -357,6 +358,7 @@ void qr_jitter_reset(qr_jitter_t *jitter)
     jitter->first_samples = 0;
     jitter->hold_us = 0;
     jitter->drain = 0;
+    jitter->greeting = false;
     jitter->draining = false;
     jitter->stalls = 0;
     jitter->wait_blocks = 0;
@@ -407,16 +409,18 @@ static bool hold_slow_start(qr_jitter_t *jitter, int64_t now_us)
     return now_us - jitter->hold_us < LIMIT_US;
 }
 
-// Keep more than the historical 1072 ms gap even on the fast path. Require
-// multiple spaced deliveries over at least 288 ms and >1.25x real-time PCM
-// after the first packet. No acceleration on starvation or a missing clock.
+// Normal speech covers the historical 1072 ms gap. A wake-only greeting
+// may start on the first spaced continuation. Both require >1.25x real-time
+// PCM after the first packet. Never accelerate recovery or an invalid clock.
 static bool steady_start(const qr_jitter_t *jitter, int64_t now_us)
 {
+    const size_t target_ms = jitter->greeting ? 320 : 1120;
+    const int64_t span_us = jitter->greeting ? 32000 : 288000;
     if ((jitter->block != QR_NATIVE_BLOCK && jitter->block != QR_CLOUD_BLOCK) ||
-        jitter->ring.count < jitter->block * (1120 / QR_BLOCK_MS) ||
+        jitter->ring.count < jitter->block * (target_ms / QR_BLOCK_MS) ||
         jitter->stalls || jitter->hold_us || !jitter->cadence_us || jitter->startup_us <= 0 ||
         now_us < jitter->cadence_us || now_us - jitter->cadence_us > 32000 ||
-        jitter->cadence_us - jitter->startup_us < 288000) {
+        jitter->cadence_us - jitter->startup_us < span_us) {
         return false;
     }
     int64_t samples = jitter->ring.count - jitter->first_samples;
@@ -472,6 +476,7 @@ size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end, in
         jitter->playing = false;
         return 0;
     }
+    jitter->greeting = false;
     jitter->playing = true;
     jitter->wait_blocks = 0;
     size_t got = qr_pcm_read(&jitter->ring, pcm, n);

@@ -120,6 +120,9 @@ typedef struct {
     bool keep_error;
     bool wake_pending; // First attempt only, through the first greeting audio.
     int64_t wake_deadline_us;
+    struct {
+        int64_t taken, connect, enabled, upload, committed, confirmed;
+    } wake_us;
     uint32_t cancel_id;
     int64_t update_us;
     int64_t ready_us;
@@ -288,23 +291,32 @@ static bool send_text(void *ctx, const char *text, size_t len)
     return true;
 }
 
-// RX only borrows TX scratch before notifying the uplink worker.
-static size_t encode_append(net_t *n, const int16_t *pcm, size_t bytes)
+static const char append_prefix[] = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"";
+static const char append_suffix[] = "\"}";
+// Three PCM16 samples encode to eight characters. Leave the terminating
+// NUL in scratch only, outside the WS payload.
+enum {
+    APPEND_OVERHEAD = sizeof(append_prefix) + sizeof(append_suffix) - 2,
+    WAKE_BATCH_SAMPLES = (IO_BYTES - APPEND_OVERHEAD) / 8 * 3,
+};
+_Static_assert(QR_UPDATE_CAP >= IO_BYTES + 1 && WAKE_BATCH_SAMPLES > 0, "wake append scratch");
+
+static size_t encode_append(net_t *n, char *dst, size_t cap, const int16_t *pcm, size_t bytes)
 {
-    buffers_t *b = n->buf;
-    static const char prefix[] = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"";
-    static const char suffix[] = "\"}";
-    const size_t head = sizeof(prefix) - 1;
-    memcpy(b->append, prefix, head);
+    const size_t head = sizeof(append_prefix) - 1;
+    if (cap <= APPEND_OVERHEAD) {
+        fail(n, NET_TX);
+        return 0;
+    }
+    memcpy(dst, append_prefix, head);
     size_t encoded = 0;
-    if (mbedtls_base64_encode((unsigned char *)b->append + head,
-                              sizeof(b->append) - head - sizeof(suffix), &encoded,
+    if (mbedtls_base64_encode((unsigned char *)dst + head, cap - APPEND_OVERHEAD, &encoded,
                               (const unsigned char *)pcm, bytes) != 0) {
         fail(n, NET_TX);
         return 0;
     }
-    memcpy(b->append + head + encoded, suffix, sizeof(suffix));
-    return head + encoded + sizeof(suffix) - 1;
+    memcpy(dst + head + encoded, append_suffix, sizeof(append_suffix));
+    return APPEND_OVERHEAD + encoded;
 }
 
 static void uplink(void *arg)
@@ -326,7 +338,7 @@ static void uplink(void *arg)
                 continue;
             }
             size_t bytes = pair ? sizeof(b->mic) : sizeof(b->mic) / 2;
-            size_t length = encode_append(n, b->mic, bytes);
+            size_t length = encode_append(n, b->append, sizeof(b->append), b->mic, bytes);
             if (!length) {
                 break;
             }
@@ -426,15 +438,19 @@ static void commit_wake(net_t *n)
         fail(n, NET_FRAME);
         return;
     }
-    n->wake_deadline_us = esp_timer_get_time() + WAKE_TIMEOUT_MS * 1000;
+    n->wake_us.upload = esp_timer_get_time();
+    n->wake_deadline_us = n->wake_us.upload + WAKE_TIMEOUT_MS * 1000;
+    // session.updated consumed the initial payload. RX rebuilds the VAD
+    // update only after the commit acknowledgement.
+    char *scratch = n->buf->update;
     while (samples) {
         if (esp_timer_get_time() >= n->wake_deadline_us) {
             fail(n, NET_REPLY);
             return;
         }
-        size_t chunk = samples > 2 * QR_AUDIO_FRAME_SAMPLES ? 2 * QR_AUDIO_FRAME_SAMPLES : samples;
-        size_t length = encode_append(n, pcm, chunk * sizeof(*pcm));
-        if (!length || !send_text(n, n->buf->append, length)) {
+        size_t chunk = samples > WAKE_BATCH_SAMPLES ? WAKE_BATCH_SAMPLES : samples;
+        size_t length = encode_append(n, scratch, IO_BYTES + 1, pcm, chunk * sizeof(*pcm));
+        if (!length || !send_text(n, scratch, length)) {
             return;
         }
         pcm += chunk;
@@ -442,6 +458,7 @@ static void commit_wake(net_t *n)
     }
     static const char commit[] = "{\"type\":\"input_audio_buffer.commit\"}";
     if (send_text(n, commit, sizeof(commit) - 1)) {
+        n->wake_us.committed = esp_timer_get_time();
         n->buf->session.phase = QR_WAIT_WAKE_COMMIT;
     }
 }
@@ -464,6 +481,12 @@ static void start_uplink(net_t *n, bool greeting)
     n->ready_us = esp_timer_get_time();
     xTaskNotifyGive(n->tx);
     qr_status_set("ready", "Session updated. Listening");
+}
+
+static unsigned elapsed_ms(int64_t start, int64_t end)
+{
+    // An entire response can already be queued when the RX task resumes.
+    return end > start ? (unsigned)((end - start) / 1000) : 0;
 }
 
 static void handle_packet(net_t *n, const packet_t *packet)
@@ -492,6 +515,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
         }
         qr_diag_connected(session->output_hz);
         qr_audio_set_ready(n->audio, true, session->output_hz);
+        n->wake_us.enabled = esp_timer_get_time();
         if (n->wake_pending && qr_audio_wake_greeting(n->audio)) {
             commit_wake(n);
         } else {
@@ -500,6 +524,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
         ESP_LOGI(TAG, "Session ready, 16000 Hz input / %u Hz output", session->output_hz);
         break;
     case QR_WAKE_COMMITTED: {
+        n->wake_us.confirmed = esp_timer_get_time();
         bool greeting = qr_audio_wake_quiet(n->audio, false);
         static const char create[] = "{\"type\":\"response.create\"}";
         if (!greeting || send_text(n, create, sizeof(create) - 1)) {
@@ -535,13 +560,23 @@ static void handle_packet(net_t *n, const packet_t *packet)
                 cancel_turn(n);
                 break;
             }
-            if (!qr_audio_begin(n->audio)) {
+            if (!qr_audio_begin_greeting(n->audio)) {
                 fail(n, NET_REPLY);
                 break;
             }
         }
         audio_delta(n, event.value, packet->arrival_us);
         if (atomic_load(&n->fault) == NET_OK && session->active) {
+            if (n->wake_pending) {
+                ESP_LOGI(TAG, "wake_ms prep=%u created=%u updated=%u quiet=%u send=%u ack=%u first=%u",
+                         elapsed_ms(n->wake_us.taken, n->wake_us.connect),
+                         elapsed_ms(n->wake_us.connect, n->update_us),
+                         elapsed_ms(n->update_us, n->wake_us.enabled),
+                         elapsed_ms(n->wake_us.enabled, n->wake_us.upload),
+                         elapsed_ms(n->wake_us.upload, n->wake_us.committed),
+                         elapsed_ms(n->wake_us.committed, n->wake_us.confirmed),
+                         elapsed_ms(n->wake_us.confirmed, packet->arrival_us));
+            }
             n->wake_pending = false;
         }
         break;
@@ -705,6 +740,7 @@ static void run_session(net_t *n)
     qr_wifi_lease_t lease = {0};
     bool no_sleep = qr_wifi_begin(&lease);
     int64_t deadline = esp_timer_get_time() + HANDSHAKE_TIMEOUT_MS * 1000;
+    n->wake_us.connect = esp_timer_get_time();
     if (!start_client(n)) {
         fail(n, NET_ALLOC);
     }
@@ -819,9 +855,10 @@ static void rx_worker(void *arg)
         if (!n->keep_error) {
             qr_status_set("sleeping", "Say 大小姐 to start");
         }
-        while (!qr_audio_take_wake(n->audio)) {
-            vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+        while (!qr_audio_take_wake(n->audio, 1000)) {
+            // The audio worker signals a hit. A timeout only re-arms the wait.
         }
+        n->wake_us.taken = esp_timer_get_time();
         qr_audio_connecting(n->audio);
         n->wake_pending = true;
         n->wake_deadline_us = 0;

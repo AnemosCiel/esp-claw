@@ -990,6 +990,41 @@ static unsigned replay_steady(unsigned rate, bool timed, unsigned gap)
     return first;
 }
 
+static void check_greeting_start(unsigned rate)
+{
+    static int16_t storage[QR_REBUFFER_SAMPLES], input[QR_CLOUD_BLOCK * 20], out[QR_CLOUD_BLOCK];
+    qr_jitter_t j = {.ring = {.pcm = storage, .capacity = COUNT(storage)}};
+    CHECK(qr_jitter_configure(&j, rate));
+    const size_t packet = 10 * j.block;
+    bool end;
+    j.greeting = true;
+    CHECK(qr_jitter_push(&j, input, 2 * packet, 1));
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 1)); // One packet is insufficient.
+    qr_jitter_reset(&j);
+    CHECK(!j.greeting);
+    j.greeting = true;
+    CHECK(qr_jitter_push(&j, input, packet, 1));
+    CHECK(qr_jitter_push(&j, input, packet, 96001));
+    CHECK(qr_jitter_pull(&j, out, j.block, &end, 112001) == j.block && !end && !j.greeting);
+    while (j.ring.count) {
+        CHECK(qr_jitter_pull(&j, out, j.block, &end, 112001) == j.block);
+    }
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 432001) && j.stalls == 1);
+    CHECK(qr_jitter_push(&j, input, 2 * packet, 528001));
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 528001));
+
+    qr_jitter_reset(&j);
+    j.greeting = true;
+    CHECK(qr_jitter_push(&j, input, packet, 1));
+    CHECK(qr_jitter_push(&j, input, packet, 200001));
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 200001)); // Slow delivery.
+    j.finished = true;
+    CHECK(qr_jitter_push(&j, input, packet, 300001) && !j.greeting);
+    CHECK(qr_jitter_pull(&j, input, 2 * packet, &end, 300001) == 2 * packet && end);
+    CHECK(qr_jitter_push(&j, input, packet, 396001));
+    CHECK(!qr_jitter_pull(&j, out, j.block, &end, 396001)); // Same ring, ordinary follow-up.
+}
+
 static void check_steady_start(unsigned rate)
 {
     CHECK(replay_steady(rate, false, 96) == 672);
@@ -1379,6 +1414,7 @@ int main(void)
     const unsigned rates[] = {QR_NATIVE_RATE, QR_CLOUD_RATE};
     for (size_t i = 0; i < COUNT(rates); ++i) {
         check_steady_start(rates[i]);
+        check_greeting_start(rates[i]);
         check_rate_gates(rates[i]);
         check_stall_stats(rates[i]);
         check_render(rates[i], NULL);

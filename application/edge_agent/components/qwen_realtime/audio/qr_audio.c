@@ -88,6 +88,7 @@ struct qr_audio {
     SemaphoreHandle_t lock;
     SemaphoreHandle_t available;
     SemaphoreHandle_t wake_available;
+    SemaphoreHandle_t wake_detected; // Offline keyword -> RX, independent of PCM availability.
     qr_wake_handle_t wake;
     qr_turn_t turn;
     qr_wake_queue_t standby;
@@ -217,15 +218,27 @@ static void handoff_locked(qr_audio_handle_t a)
     }
 }
 
-bool qr_audio_begin(qr_audio_handle_t a)
+static bool begin_answer(qr_audio_handle_t a, bool greeting)
 {
     xSemaphoreTake(a->lock, portMAX_DELAY);
     bool begin = a->ready && !qr_mic_interrupting(&a->gate);
     if (begin) {
         switch_mic_locked(a, QR_MIC_ANSWER);
+        a->jitter.greeting = greeting && !a->jitter.ring.count && !a->jitter.finished &&
+                             !a->jitter.playing && !a->jitter.stalls && !a->jitter.draining;
     }
     xSemaphoreGive(a->lock);
     return begin;
+}
+
+bool qr_audio_begin(qr_audio_handle_t a)
+{
+    return begin_answer(a, false);
+}
+
+bool qr_audio_begin_greeting(qr_audio_handle_t a)
+{
+    return begin_answer(a, true);
 }
 
 static uint32_t rounded_ms(int64_t us)
@@ -372,13 +385,14 @@ bool qr_audio_listening(qr_audio_handle_t a)
     return listening;
 }
 
-bool qr_audio_take_wake(qr_audio_handle_t a)
+bool qr_audio_take_wake(qr_audio_handle_t a, unsigned timeout_ms)
 {
-    if (!a) {
+    if (timeout_ms > 1000) timeout_ms = 1000;
+    if (!a || xSemaphoreTake(a->wake_detected, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
         return false;
     }
     xSemaphoreTake(a->lock, portMAX_DELAY);
-    bool hit = !a->ready && a->wake_pending;
+    bool hit = !a->ready && a->wake_pending && !atomic_load(&a->stopping);
     a->wake_pending = false;
     xSemaphoreGive(a->lock);
     return hit;
@@ -394,6 +408,7 @@ void qr_audio_arm_wake(qr_audio_handle_t a)
             }
             qr_mic_switch(&a->gate, QR_MIC_OFFLINE, &a->uplink);
             a->wake_pending = false;
+            xSemaphoreTake(a->wake_detected, 0); // Clear stale notification before rearming.
             a->failure_armed = false;
             a->wake_hit_us = 0;
             a->probe.active = false;
@@ -449,7 +464,7 @@ bool qr_audio_wake_greeting(qr_audio_handle_t a)
 {
     if (!a) return false;
     TickType_t start = xTaskGetTickCount();
-    const TickType_t limit = pdMS_TO_TICKS(416);
+    const TickType_t limit = pdMS_TO_TICKS(QR_WAKE_QUIET_FRAMES * QR_AUDIO_FRAME_SAMPLES * 1000 / QR_CODEC_RATE);
     for (;;) {
         xSemaphoreTake(a->lock, portMAX_DELAY);
         if (!a->ready || !a->probe.active || atomic_load(&a->stopping)) {
@@ -709,6 +724,7 @@ static void wake_task(void *arg)
                 a->wake_hit_us = hit_us;
                 a->failure_armed = false;
                 if (qr_audio_faulted(a)) qr_mic_abort_preroll(&a->gate, &a->uplink);
+                xSemaphoreGive(a->wake_detected);
             } else if (latched) {
                 a->cue_hit_us = hit_us;
             }
@@ -1173,7 +1189,9 @@ static esp_err_t initialize(qr_audio_handle_t a)
     a->lock = xSemaphoreCreateMutex();
     a->available = xSemaphoreCreateBinary();
     a->wake_available = xSemaphoreCreateBinary();
-    ESP_RETURN_ON_FALSE(a->lock && a->available && a->wake_available, ESP_ERR_NO_MEM, TAG, "audio semaphores");
+    a->wake_detected = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(a->lock && a->available && a->wake_available && a->wake_detected,
+                        ESP_ERR_NO_MEM, TAG, "audio semaphores");
     ESP_RETURN_ON_ERROR(qr_wake_open(&a->wake, &a->wake_chunk), TAG, "offline wake");
     ESP_RETURN_ON_FALSE(allocate_ring(&a->standby.ring, WAKE_CAPACITY),
                         ESP_ERR_NO_MEM, TAG, "wake buffers");
@@ -1245,6 +1263,9 @@ void qr_audio_stop(qr_audio_handle_t a)
     heap_caps_free(a->scratch);
     if (a->wake_available) {
         vSemaphoreDelete(a->wake_available);
+    }
+    if (a->wake_detected) {
+        vSemaphoreDelete(a->wake_detected);
     }
     if (a->aec) {
         afe_aec_destroy(a->aec);

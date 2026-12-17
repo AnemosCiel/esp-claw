@@ -94,7 +94,7 @@ static inline void qr_wake_probe_restart(qr_wake_probe_t *probe)
 
 void qr_wake_probe_frame(qr_wake_probe_t *probe, const int16_t *pcm, size_t n);
 
-enum { QR_WAKE_QUIET_FRAMES = 13, QR_WAKE_FRAMES = 128 }; // 416 ms / 4096 ms at 32 ms per frame.
+enum { QR_WAKE_QUIET_FRAMES = 8, QR_WAKE_FRAMES = 128 }; // 32 ms per frame.
 
 // The epoch invalidates inference already in progress at an audio discontinuity.
 typedef struct {
@@ -145,6 +145,7 @@ typedef struct {
     int64_t hold_us;
     size_t first_samples;
     uint8_t stalls;
+    bool greeting; // Wake-only first startup, consumed at first playback.
     bool draining;
     bool playing;
     bool finished;
