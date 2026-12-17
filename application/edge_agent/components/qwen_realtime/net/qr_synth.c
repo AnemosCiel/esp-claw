@@ -228,14 +228,16 @@ void qr_synth_start(const qr_config_t *cfg, qr_audio_handle_t audio)
     next_attempt = now + 60000000LL;
     atomic_store(&job.cancelled, false);
     atomic_store(&job.done, false);
+    // RX is the sole scheduler and collector. Publish a complete job even
+    // when the worker can finish before xTaskCreate returns on the other core.
+    job.busy = true;
     // Leave room for a cold foreground handshake and its RX pool even if a
     // wake races this worker in DNS or TLS. Never wait for these resources.
     if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) < sizeof(render_t) + 1024 * 1024 ||
         heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < TASK_STACK + 32768 ||
         xTaskCreate(render_once, "qwen_synth", TASK_STACK, NULL, 2, NULL) != pdPASS) {
+        job.busy = false;
         backoff();
-        return;
     }
-    job.busy = true;
 }
 #endif
