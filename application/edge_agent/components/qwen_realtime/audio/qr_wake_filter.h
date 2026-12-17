@@ -51,10 +51,10 @@ static inline qr_wake_decision_t qr_wake_decide(const qr_wake_filter_t *f, float
     }
     if (bins) background /= bins;
     if (f->count) recent /= f->count - bins;
-    // Provisional S31 cutoffs above MN7 CN's 0.90. Require >=768 ms of
-    // prior history. A clear rise or an isolated call keeps the lower gate.
-    bool sustained = bins >= 12 && active * 3 >= bins * 2 && recent < 2 * background;
-    unsigned threshold = sustained ? 96 : 92;
+    // MN7's reported candidate scores differ from its internal threshold.
+    // Trust the winning command except for weak scores in sustained noise.
+    bool sustained = bins >= 12 && active * 3 >= bins * 2 && recent * 2 < 3 * background;
+    unsigned threshold = sustained ? 12 : 0;
     return (qr_wake_decision_t){background, recent, threshold,
                                 score >= threshold / 100.0f && score <= 1.0f};
 }

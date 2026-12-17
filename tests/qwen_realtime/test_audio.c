@@ -411,19 +411,34 @@ static void check_wake_words(void)
 static void check_wake_filter(void)
 {
     qr_wake_filter_t f = {0};
-    CHECK(!qr_wake_decide(&f, 0.91f).accepted && qr_wake_decide(&f, 0.92f).accepted);
+    CHECK(qr_wake_decide(&f, 0.0f).accepted && !qr_wake_decide(&f, -0.01f).accepted);
     CHECK(!qr_wake_decide(&f, NAN).accepted && !qr_wake_decide(&f, INFINITY).accepted);
+    CHECK(!qr_wake_decide(&f, 1.01f).accepted);
+    // Reconstruct the five S31 live calls from their logged mean levels.
+    const struct { uint16_t bg, recent; float score; } calls[] = {
+        {25, 120, 0.2417f}, {51, 176, 0.1619f}, {125, 274, 0.2237f}, {73, 490, 0.1851f},
+        {74, 263, 0.1380f}, {160, 240, 0.08f}, // Last case is exactly 1.5x the background.
+    };
+    for (size_t i = 0; i < COUNT(calls); ++i) {
+        qr_wake_filter_t history = {.count = QR_WAKE_HISTORY};
+        for (int k = 0; k < QR_WAKE_HISTORY; ++k) {
+            history.mean[k] = k < QR_WAKE_HISTORY - QR_WAKE_RECENT ? calls[i].bg : calls[i].recent;
+        }
+        qr_wake_decision_t call = qr_wake_decide(&history, calls[i].score);
+        CHECK(call.accepted && call.threshold_pct == 0);
+    }
     int16_t pcm[QR_WAKE_BIN];
     for (size_t i = 0; i < COUNT(pcm); ++i) pcm[i] = -160;
     for (int i = 0; i < QR_WAKE_HISTORY + 3; ++i) {
         qr_wake_filter_feed(&f, pcm, 320);
         qr_wake_filter_feed(&f, pcm + 320, COUNT(pcm) - 320);
     }
-    qr_wake_decision_t d = qr_wake_decide(&f, 0.95f);
-    CHECK(d.background == 160 && d.recent == 160 && !d.accepted && qr_wake_decide(&f, 0.96f).accepted);
+    qr_wake_decision_t d = qr_wake_decide(&f, 0.119f);
+    CHECK(d.background == 160 && d.recent == 160 && d.threshold_pct == 12 && !d.accepted);
+    CHECK(qr_wake_decide(&f, 0.12f).accepted && qr_wake_decide(&f, 0.1619f).accepted);
     for (size_t i = 0; i < COUNT(pcm); ++i) pcm[i] = INT16_MIN;
     for (int i = 0; i < QR_WAKE_RECENT; ++i) qr_wake_filter_feed(&f, pcm, COUNT(pcm));
-    d = qr_wake_decide(&f, 0.92f);
+    d = qr_wake_decide(&f, 0.08f);
     CHECK(d.background == 160 && d.recent == 32768 && d.accepted);
 }
 
