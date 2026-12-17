@@ -151,3 +151,9 @@ COM4 115200 的脱敏启动摘要见 `.ci/field-608866f0/boot-summary.json`。�
 - [ ] 固定播放音量，无唤醒词视频记录时长与每小时误唤醒次数；视频背景下真人远、近距离各喊同一唤醒词，分别记录尝试数和成功数及漏检。
 - [ ] 单喊听短应、核对昵称与自称；直接接说检查首字、首声及回答，记录独立声学时间。
 - [ ] 多轮与打断检查断音、接说；记录 candidate 的 `score`（分数）、`bg`（背景）、`recent`（近期音量）、`threshold_pct`（阈值百分比）、`accepted`（是否接受）及 `wake_ms` 分段，区分 `server_stop`、`wake_retract`；记录脱敏计数和条件，不将累计值直接归因。
+
+## 2026-12-17 21:15 候选上板
+
+用户授权 COM3 S31 16 MiB 升级：原活动 `ota_1` 为 `a68065ae` seq6，置换非活动 `ota_0`（0x20000）后将单扇区 0x10000 改为 seq7，seq6 保留；两者 ROM 校验成功。未操作 NVS，按用户要求不备份旧版。QA 独立只读 PASS。
+
+新应用加载一次，17.1 秒观察无故障；前两次 ROM banner 均在加载前。初次 HTTPS 超时及一次连接中止后，21:16:24 连续三次固定证书请求通过，同一开机下 Wi-Fi、3.8、Tina、server_vad、sleeping，计数为零。声学表现待真人测。证据：`.ci/field-66f2a7ee/boot-summary.json`、`status-summary.json`。
