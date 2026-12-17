@@ -82,10 +82,7 @@ void qr_pcm_clear(qr_pcm_ring_t *ring)
 
 void qr_mic_switch(qr_mic_gate_t *gate, qr_mic_mode_t mode, qr_pcm_ring_t *uplink)
 {
-    ++gate->epoch;
-    gate->mode = mode;
-    gate->listen_since = 0;
-    gate->tool_pending = false;
+    *gate = (qr_mic_gate_t){.epoch = gate->epoch + 1, .mode = mode};
     qr_pcm_clear(uplink);
 }
 
@@ -123,6 +120,9 @@ void qr_mic_abort_preroll(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink)
     if (gate->mode == QR_MIC_WAKING || gate->mode == QR_MIC_PREROLL) {
         // Invalidate AEC work and the capture worker's partial frame as well.
         qr_mic_switch(gate, QR_MIC_EXPIRED, uplink);
+    } else if (qr_mic_interrupting(gate) && gate->stop_us) {
+        // Preserve the cancellation request even on a discontinuity.
+        qr_mic_switch(gate, gate->mode, uplink);
     }
 }
 
@@ -574,4 +574,84 @@ bool qr_above_threshold(const int16_t *pcm, size_t n, unsigned threshold)
         sum += value < 0 ? -value : value;
     }
     return n && sum >= threshold * n;
+}
+
+static bool possible_speech(const int16_t *pcm, size_t n)
+{
+    // S31 quiet standby measured 21-44 mean absolute PCM. Hysteresis keeps
+    // tiny sign flips near zero from turning low-frequency hum into speech.
+    enum { MIN_LEVEL = 96, DEAD_BAND = 48 };
+    if (!qr_above_threshold(pcm, n, MIN_LEVEL)) return false;
+    int side = 0;
+    unsigned crossings = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int next = pcm[i] > DEAD_BAND ? 1 : pcm[i] < -DEAD_BAND ? -1 : 0;
+        if (!next) continue;
+        if (side && side != next) ++crossings;
+        side = next;
+    }
+    // Wide 32 ms voiced band. Reject mains hum, DC and high-frequency hiss.
+    return crossings >= 5 && crossings <= 160;
+}
+
+bool qr_mic_interrupting(const qr_mic_gate_t *gate)
+{
+    return gate->mode == QR_MIC_STOPPED || gate->mode == QR_MIC_CANCELLING || gate->mode == QR_MIC_HANDOFF;
+}
+
+void qr_mic_take_turn(qr_mic_gate_t *gate, int64_t now, int64_t echo_until)
+{
+    // Keep MultiNet alive briefly so a late keyword can supersede the
+    // general speech detector before any of the candidate reaches TX.
+    int64_t grace = now + 300000;
+    *gate = (qr_mic_gate_t){.mode = QR_MIC_STOPPED, .epoch = gate->epoch + 1,
+                            .stop_us = now, .continuing = true, .natural = true,
+                            .release_us = echo_until > grace ? echo_until : grace};
+}
+
+static bool interrupt_valid(const qr_mic_gate_t *gate, int64_t now)
+{
+    return gate->stop_us > 0 && now >= gate->stop_us && now - gate->stop_us < QR_UPLINK_FRAMES * 32000;
+}
+
+bool qr_mic_stage_interrupt(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, const int16_t *pcm,
+                            size_t n, int64_t now, int64_t echo_until)
+{
+    if (!qr_mic_interrupting(gate) || gate->cue_sent) return false;
+    if (!interrupt_valid(gate, now) || n != QR_NATIVE_RATE * 32 / 1000 || !qr_pcm_write(uplink, pcm, n)) {
+        qr_mic_abort_preroll(gate, uplink);
+        return false;
+    }
+    // After the RX drain a short word can finish inside the echo guard.
+    // Latch two consecutive AEC frames locally, never shorten the TX guard.
+    if (gate->release_us < echo_until) gate->release_us = echo_until;
+    if (!gate->continuing && now - gate->stop_us <= 480000) {
+        bool voiced = possible_speech(pcm, n);
+        gate->continuing = voiced && gate->voiced_us && now >= gate->voiced_us &&
+                           now - gate->voiced_us <= 96000;
+        gate->voiced_us = voiced ? now : 0;
+    }
+    return true;
+}
+
+qr_handoff_t qr_mic_handoff(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, int64_t now)
+{
+    if (!qr_mic_interrupting(gate) || gate->cue_sent) return QR_HANDOFF_WAIT;
+    bool valid = interrupt_valid(gate, now);
+    if (valid && gate->continuing) {
+        if (gate->mode != QR_MIC_HANDOFF || now < gate->release_us) return QR_HANDOFF_WAIT;
+        // Same epoch keeps the staged onset and the capture worker's partial frame.
+        gate->mode = QR_MIC_LISTEN;
+        gate->natural = false;
+        gate->listen_since = now;
+        return QR_HANDOFF_SPEECH;
+    }
+    // Give a possible onset at the edge of the window one more frame.
+    if (valid && now - gate->stop_us < (gate->voiced_us ? 480000 : 448000)) {
+        return QR_HANDOFF_WAIT;
+    }
+    // A slow response.cancel must neither delay the cue nor open the mic.
+    qr_mic_switch(gate, gate->mode == QR_MIC_HANDOFF ? QR_MIC_HOLD : gate->mode, uplink);
+    gate->cue_sent = true;
+    return valid ? QR_HANDOFF_CUE : QR_HANDOFF_ABORT;
 }

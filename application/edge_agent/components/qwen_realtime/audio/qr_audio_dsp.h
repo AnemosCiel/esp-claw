@@ -38,7 +38,8 @@ void qr_pcm_clear(qr_pcm_ring_t *ring);
 typedef enum {
     QR_MIC_OFFLINE, QR_MIC_LISTEN, QR_MIC_ANSWER, QR_MIC_DRAIN, QR_MIC_STOPPED, QR_MIC_CANCELLING, QR_MIC_HOLD,
     // First connection only. None of these states permits TX or cloud VAD.
-    QR_MIC_WAKING, QR_MIC_PREROLL, QR_MIC_EXPIRED
+    QR_MIC_WAKING, QR_MIC_PREROLL, QR_MIC_EXPIRED,
+    QR_MIC_HANDOFF // Cancellation complete, deciding whether to play the local cue.
 } qr_mic_mode_t;
 
 typedef struct {
@@ -46,6 +47,12 @@ typedef struct {
     uint32_t epoch;
     int64_t listen_since;
     bool tool_pending; // No mic capture between playback drain and tool dispatch.
+    int64_t stop_us;
+    int64_t release_us;
+    int64_t voiced_us;
+    bool continuing;
+    bool natural;
+    bool cue_sent;
 } qr_mic_gate_t;
 
 void qr_mic_switch(qr_mic_gate_t *gate, qr_mic_mode_t mode, qr_pcm_ring_t *uplink);
@@ -59,6 +66,14 @@ void qr_mic_abort_preroll(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink);
 bool qr_mic_preroll(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, size_t incoming, int64_t now);
 // Only on session.updated. False requires a fresh HOLD and RX drain.
 bool qr_mic_promote(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, int64_t now);
+// One post-hit capture epoch spans STOPPED, CANCELLING and HANDOFF.
+typedef enum { QR_HANDOFF_WAIT, QR_HANDOFF_SPEECH, QR_HANDOFF_CUE, QR_HANDOFF_ABORT } qr_handoff_t;
+bool qr_mic_interrupting(const qr_mic_gate_t *gate);
+// Preserve only the confirmed candidate and invalidate every old TX batch.
+void qr_mic_take_turn(qr_mic_gate_t *gate, int64_t now, int64_t echo_until);
+bool qr_mic_stage_interrupt(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, const int16_t *pcm,
+                            size_t n, int64_t now, int64_t echo_until);
+qr_handoff_t qr_mic_handoff(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, int64_t now);
 // Zero cue time retains the full guard for answers, aborted output and unknown timing.
 int64_t qr_mic_echo_until(int64_t pa_off_us, int64_t last_cue_us, unsigned reference_ms);
 

@@ -156,7 +156,7 @@ bool qr_session_update_context(char *dst, size_t cap, const char *model, const c
     cap -= used;
     static const char tools[] =
         "[{\"type\":\"function\",\"function\":{\"name\":\"end_conversation\","
-        "\"description\":\"结束当前对话并回到本地待唤醒状态，不关灯。\","
+        "\"description\":\"当你判断用户正向你道别或想结束聊天时，可在自然回应后调用。回到待机，不关灯。\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
         "{\"type\":\"function\",\"function\":{\"name\":\"set_light\","
         "\"description\":\"设置板载彩灯颜色，红绿蓝分量均为0至255的整数，全零关灯。\","

@@ -1333,14 +1333,20 @@ static void tool_flow(void)
     send_failure = false;
     CHECK(!dispatch(&s));
     new_turn(&s, "i");
+    receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"i\",\"delta\":\"AQA=\"}", QR_AUDIO, "AQA=");
+    receive(&s, "{\"type\":\"response.audio.done\",\"response_id\":\"i\"}", QR_FINISH, NULL);
     call_event(&s, "i", "seven", "set_light", color, QR_IGNORE);
     call_event(&s, "i", "stop", "end_conversation", " { } ", QR_IGNORE);
     finish_turn(&s, "completed", QR_SLEEP);
     CHECK(!dispatch(&s) && light_calls == 4);
+    CHECK(s.has_audio && !s.awaiting_reply && resume_calls == 3);
     new_turn(&s, "j");
+    receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"j\",\"delta\":\"AQA=\"}", QR_AUDIO, "AQA=");
     receive(&s, "{\"type\":\"response.done\",\"response\":{\"id\":\"j\",\"status\":\"completed\","
             "\"output\":[{\"type\":\"function_call\",\"name\":\"end_conversation\","
             "\"call_id\":\"stop2\",\"arguments\":\"{}\"}]}}", QR_SLEEP, NULL);
+    receive(&s, "{\"type\":\"response.audio.done\",\"response_id\":\"j\"}", QR_IGNORE, NULL);
+    CHECK(s.has_audio && !dispatch(&s) && !s.awaiting_reply && resume_calls == 3);
 }
 
 static void tool_errors(void)

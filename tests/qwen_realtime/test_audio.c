@@ -5,6 +5,7 @@
 #include <string.h>
 #include "qr_audio_dsp.h"
 #include "qr_pcm_layout.h"
+#include "qr_turn.h"
 #include "qr_wake_words.h"
 #include "qr_wake_stats.h"
 #include "qr_wake_probe.h"
@@ -535,6 +536,106 @@ static void check_wake_preroll(void)
     qr_mic_switch(&gate, QR_MIC_ANSWER, &up);
     CHECK(!qr_mic_preroll(&gate, &up, FRAME, release) && !qr_mic_promote(&gate, &up, release));
     CHECK(gate.mode == QR_MIC_ANSWER && !up.count && !dropped);
+}
+
+static void check_natural_turn(void)
+{
+    qr_turn_t t = {0};
+    qr_turn_result_t result = QR_TURN_DROP;
+    int64_t now = 0;
+    for (int i = 0; i < 24; ++i) {
+        result = qr_turn_decide(&t, true, 1500, 0, false, now += 32000);
+        CHECK(result == QR_TURN_DROP); // No quiet onset.
+    }
+    for (int pass = 0; pass < 3; ++pass) {
+        t = (qr_turn_t){0};
+        for (int i = 0; i < 4; ++i) qr_turn_decide(&t, false, 36, 0, false, now += 32000);
+        for (int i = 0; i < (pass ? 18 : 11); ++i) {
+            result = qr_turn_decide(&t, true, pass == 2 ? 360 : pass ? 1500 : 500,
+                                    pass ? 2000 : 0, pass != 0, now += 32000);
+        }
+        CHECK(result == (pass == 2 ? QR_TURN_DROP : QR_TURN_TAKE));
+    }
+    int16_t pcm[3] = {1, 2, 3}, storage[3];
+    qr_pcm_ring_t up = {.pcm = storage, .capacity = COUNT(storage)};
+    qr_mic_gate_t gate = {.mode = QR_MIC_ANSWER};
+    CHECK(qr_pcm_write(&up, pcm, 2));
+    qr_mic_take_turn(&gate, now, now + 240000);
+    CHECK(gate.natural && gate.mode == QR_MIC_STOPPED && !qr_mic_can_send(&gate, gate.epoch));
+    CHECK(qr_pcm_write(&up, pcm + 2, 1) && !memcmp(pcm, storage, sizeof(pcm)));
+    gate.mode = QR_MIC_HANDOFF;
+    CHECK(qr_mic_handoff(&gate, &up, now + 299999) == QR_HANDOFF_WAIT);
+    CHECK(qr_mic_handoff(&gate, &up, now + 300000) == QR_HANDOFF_SPEECH && up.count == 3);
+    qr_mic_take_turn(&gate, now, now + 320000);
+    gate.mode = QR_MIC_CANCELLING;
+    qr_mic_switch(&gate, gate.mode, &up); // Late keyword revokes the natural candidate.
+    CHECK(!up.count && !gate.natural && gate.mode == QR_MIC_CANCELLING);
+}
+
+static void check_interrupt_handoff(void)
+{
+    enum { FRAME = 512, HIT = 100000, GUARD = HIT + 240000 };
+    int16_t storage[4 * FRAME], out[FRAME], speech[FRAME], quiet[FRAME] = {0};
+    for (size_t i = 0; i < FRAME; ++i) speech[i] = (i / 40) % 2 ? 250 : -250;
+    qr_pcm_ring_t up = {.pcm = storage, .capacity = COUNT(storage)};
+    qr_mic_gate_t gate = {0};
+    qr_mic_switch(&gate, QR_MIC_STOPPED, &up);
+    gate.stop_us = HIT;
+    uint32_t epoch = gate.epoch;
+    // Preserve a quiet onset, but never release on residual sound alone.
+    CHECK(qr_mic_stage_interrupt(&gate, &up, quiet, FRAME, GUARD - 32000, GUARD));
+    gate.mode = QR_MIC_CANCELLING;
+    CHECK(qr_mic_stage_interrupt(&gate, &up, speech, FRAME, GUARD + 32000, GUARD));
+    CHECK(qr_mic_stage_interrupt(&gate, &up, speech, FRAME, GUARD + 64000, GUARD));
+    CHECK(qr_mic_handoff(&gate, &up, GUARD + 64000) == QR_HANDOFF_WAIT);
+    CHECK(!qr_mic_can_send(&gate, epoch) && !qr_mic_accept_vad(&gate, GUARD + 64000));
+    gate.mode = QR_MIC_HANDOFF;
+    CHECK(qr_mic_handoff(&gate, &up, GUARD + 65000) == QR_HANDOFF_SPEECH);
+    CHECK(qr_mic_can_send(&gate, epoch) && !qr_mic_accept_vad(&gate, GUARD + 64000));
+    CHECK(qr_pcm_read(&up, out, FRAME) == FRAME && !memcmp(out, quiet, sizeof(out)));
+    CHECK(qr_pcm_read(&up, out, FRAME) == FRAME && !memcmp(out, speech, sizeof(out)));
+    // A level 200 Hz short answer ends before the echo guard. Release only
+    // at the deadline, or drop everything on disconnect during cancellation.
+    for (int disconnect = 0; disconnect < 2; ++disconnect) {
+        qr_mic_switch(&gate, QR_MIC_HANDOFF, &up);
+        gate.stop_us = HIT;
+        CHECK(qr_mic_stage_interrupt(&gate, &up, speech, FRAME, GUARD - 64000, GUARD));
+        CHECK(qr_mic_stage_interrupt(&gate, &up, speech, FRAME, GUARD - 32000, GUARD));
+        CHECK(qr_mic_stage_interrupt(&gate, &up, quiet, FRAME, GUARD - 1, GUARD));
+        CHECK(qr_mic_handoff(&gate, &up, GUARD - 1) == QR_HANDOFF_WAIT && !qr_mic_can_send(&gate, gate.epoch));
+        if (disconnect) {
+            epoch = gate.epoch;
+            qr_mic_switch(&gate, QR_MIC_OFFLINE, &up);
+            CHECK(qr_mic_handoff(&gate, &up, GUARD) == QR_HANDOFF_WAIT && !up.count && gate.epoch != epoch);
+        } else {
+            CHECK(qr_mic_handoff(&gate, &up, GUARD) == QR_HANDOFF_SPEECH && up.count == 3 * FRAME);
+        }
+    }
+    for (int pulse = 0; pulse < 2; ++pulse) {
+        qr_mic_switch(&gate, QR_MIC_HANDOFF, &up);
+        gate.stop_us = HIT;
+        CHECK(qr_mic_stage_interrupt(&gate, &up, quiet, FRAME, GUARD - 1, GUARD));
+        CHECK(qr_mic_stage_interrupt(&gate, &up, pulse ? speech : quiet, FRAME, GUARD + 32000, GUARD));
+        CHECK(qr_mic_stage_interrupt(&gate, &up, quiet, FRAME, GUARD + 64000, GUARD));
+        CHECK(qr_mic_handoff(&gate, &up, HIT + 350000) == QR_HANDOFF_WAIT);
+        CHECK(qr_mic_handoff(&gate, &up, HIT + 500000) == QR_HANDOFF_CUE);
+        CHECK(!up.count && gate.mode == QR_MIC_HOLD);
+        CHECK(qr_mic_handoff(&gate, &up, HIT + 550000) == QR_HANDOFF_WAIT);
+    }
+    qr_mic_switch(&gate, QR_MIC_HANDOFF, &up);
+    gate.stop_us = HIT;
+    CHECK(qr_mic_stage_interrupt(&gate, &up, speech, FRAME, GUARD + 32000, GUARD));
+    CHECK(qr_mic_stage_interrupt(&gate, &up, speech, FRAME, GUARD + 64000, GUARD));
+    CHECK(qr_mic_handoff(&gate, &up, HIT + 1280000) == QR_HANDOFF_ABORT && !up.count);
+    // Steady noise and a slow WS cancellation still give one cue, with TX blocked.
+    qr_mic_switch(&gate, QR_MIC_CANCELLING, &up);
+    gate.stop_us = HIT;
+    for (size_t i = 0; i < FRAME; ++i) speech[i] = (i / 160) % 2 ? 250 : -250;
+    CHECK(qr_mic_stage_interrupt(&gate, &up, speech, FRAME, GUARD + 32000, GUARD));
+    CHECK(qr_mic_stage_interrupt(&gate, &up, speech, FRAME, GUARD + 64000, GUARD));
+    CHECK(qr_mic_handoff(&gate, &up, HIT + 500000) == QR_HANDOFF_CUE && !up.count);
+    CHECK(gate.cue_sent && gate.mode == QR_MIC_CANCELLING && !qr_mic_can_send(&gate, gate.epoch));
+    CHECK(qr_mic_handoff(&gate, &up, HIT + 550000) == QR_HANDOFF_WAIT);
 }
 
 static void check_mic_gate(void)
@@ -1260,6 +1361,8 @@ int main(void)
     check_wake_queue();
     check_cue_guard();
     check_wake_preroll();
+    check_interrupt_handoff();
+    check_natural_turn();
     check_mic_gate();
     check_ready_cue();
     check_audio_health();

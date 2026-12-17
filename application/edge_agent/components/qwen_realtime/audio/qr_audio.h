@@ -42,7 +42,8 @@ bool qr_audio_begin(qr_audio_handle_t audio);
 /** RX consumes the local stop exactly once. Also reject queued VAD from before release. */
 bool qr_audio_poll(qr_audio_handle_t audio, int64_t arrival_us, bool *blocked, bool *tool_ready);
 
-/** RX signals that cancellation is complete and the local ready cue may play. */
+/** RX signals cancellation complete. Staged speech can now be released.
+ * A local acknowledgement may already be playing if the user paused. */
 void qr_audio_resume(qr_audio_handle_t audio);
 
 /** Validate a batch again after encoding and before WS submission. */
