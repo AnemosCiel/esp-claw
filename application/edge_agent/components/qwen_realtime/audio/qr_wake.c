@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_wake.h"
+#include "qr_wake_filter.h"
 #include "qr_wake_words.h"
 #ifdef QR_WAKE_PROBE
 #include "qr_wake_probe.h"
@@ -25,6 +26,8 @@ struct qr_wake {
     srmodel_list_t *models;
     const esp_mn_iface_t *iface;
     model_iface_data_t *data;
+    size_t chunk;
+    qr_wake_filter_t filter;
 };
 
 static esp_err_t load_model(qr_wake_handle_t w, size_t *chunk)
@@ -70,6 +73,7 @@ static esp_err_t load_model(qr_wake_handle_t w, size_t *chunk)
     // Unlike the raw model method, the registry API returns NULL on success.
     ESP_RETURN_ON_FALSE(!esp_mn_commands_update(), ESP_ERR_INVALID_STATE, TAG, "wake grammar");
     *chunk = samples;
+    w->chunk = samples;
     ESP_LOGI(TAG, "offline MultiNet7 wake: %s; stop: %s / %s / %s, 16kHz frame=%d",
              qr_wake_words[0].syllables, qr_wake_words[1].syllables,
              qr_wake_words[2].syllables, qr_wake_words[3].syllables, samples);
@@ -99,7 +103,10 @@ qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, boo
 {
     if (reset) {
         w->iface->clean(w->data);
+        w->filter = (qr_wake_filter_t){0};
     }
+    // Keep acoustic history across periodic MN timeouts, never across epochs.
+    if (!interrupt) qr_wake_filter_feed(&w->filter, mono, w->chunk);
     esp_mn_state_t state = w->iface->detect(w->data, mono);
     if (state == ESP_MN_STATE_DETECTING) {
         return QR_MN_LISTENING;
@@ -108,6 +115,13 @@ qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, boo
     qr_mn_result_t outcome = state == ESP_MN_STATE_TIMEOUT ? QR_MN_TIMEOUT : QR_MN_EMPTY;
     if (result && result->num > 0) {
         outcome = qr_wake_matches(result->num, result->command_id, interrupt) ? QR_MN_MATCH : QR_MN_OTHER;
+        if (!interrupt && outcome == QR_MN_MATCH) {
+            float score = result->prob[0];
+            qr_wake_decision_t d = qr_wake_decide(&w->filter, score);
+            if (!d.accepted) outcome = QR_MN_OTHER;
+            ESP_LOGI(TAG, "candidate score=%.4f bg=%u recent=%u threshold_pct=%u accepted=%u",
+                     (double)score, d.background, d.recent, d.threshold_pct, (unsigned)d.accepted);
+        }
     }
     w->iface->clean(w->data);
     return outcome;

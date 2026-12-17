@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,7 @@
 #include "qr_pcm_layout.h"
 #include "qr_turn.h"
 #include "qr_wake_words.h"
+#include "qr_wake_filter.h"
 #include "qr_wake_stats.h"
 #include "qr_wake_probe.h"
 
@@ -404,6 +406,25 @@ static void check_wake_words(void)
     CHECK(!qr_wake_matches(2, (int[]){5, 2}, true));
     CHECK(qr_wake_matches(2, (int[]){1, 2}, false));
     CHECK(qr_wake_matches(2, (int[]){2, 1}, true));
+}
+
+static void check_wake_filter(void)
+{
+    qr_wake_filter_t f = {0};
+    CHECK(!qr_wake_decide(&f, 0.91f).accepted && qr_wake_decide(&f, 0.92f).accepted);
+    CHECK(!qr_wake_decide(&f, NAN).accepted && !qr_wake_decide(&f, INFINITY).accepted);
+    int16_t pcm[QR_WAKE_BIN];
+    for (size_t i = 0; i < COUNT(pcm); ++i) pcm[i] = -160;
+    for (int i = 0; i < QR_WAKE_HISTORY + 3; ++i) {
+        qr_wake_filter_feed(&f, pcm, 320);
+        qr_wake_filter_feed(&f, pcm + 320, COUNT(pcm) - 320);
+    }
+    qr_wake_decision_t d = qr_wake_decide(&f, 0.95f);
+    CHECK(d.background == 160 && d.recent == 160 && !d.accepted && qr_wake_decide(&f, 0.96f).accepted);
+    for (size_t i = 0; i < COUNT(pcm); ++i) pcm[i] = INT16_MIN;
+    for (int i = 0; i < QR_WAKE_RECENT; ++i) qr_wake_filter_feed(&f, pcm, COUNT(pcm));
+    d = qr_wake_decide(&f, 0.92f);
+    CHECK(d.background == 160 && d.recent == 32768 && d.accepted);
 }
 
 static void check_wake_queue(void)
@@ -1430,6 +1451,7 @@ int main(void)
     check_voice_filter();
     check_voice_profiles();
     check_wake_words();
+    check_wake_filter();
     check_wake_probe();
     check_wake_stats();
     check_wake_queue();

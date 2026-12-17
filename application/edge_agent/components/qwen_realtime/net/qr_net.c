@@ -119,6 +119,7 @@ typedef struct {
     int64_t speech_end_us;
     bool keep_error;
     bool wake_pending; // First attempt only, through the first greeting audio.
+    bool greeting_turn; // Diagnostic only. Retained through response.done.
     int64_t wake_deadline_us;
     struct {
         int64_t taken, connect, enabled, upload, committed, confirmed;
@@ -497,9 +498,12 @@ static void handle_packet(net_t *n, const packet_t *packet)
         fail(n, NET_FRAME);
         return;
     }
+    bool had_audio = session->has_audio; // QR_MUTE clears this in the parser.
     qr_action_t action = qr_session_receive(session, packet->data, packet->length, &event);
+    bool was_playing = false;
     if (event.server_stop != QR_STOP_NONE) {
         qr_diag_server_stop(event.server_stop == QR_STOP_INCOMPLETE);
+        was_playing = qr_audio_playing(n->audio);
     }
     switch (action) {
     case QR_UPDATE:
@@ -534,6 +538,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
         break;
     }
     case QR_BEGIN:
+        n->greeting_turn = n->wake_pending;
         // Keep capturing a possible continuation until greeting audio arrives.
         if (!n->wake_pending && !qr_audio_begin(n->audio)) {
             // A stop for the previous reply raced the parser. Never issue an
@@ -558,6 +563,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
             if (!qr_audio_wake_quiet(n->audio, true)) {
                 n->wake_pending = false;
                 cancel_turn(n);
+                ESP_LOGI(TAG, "wake_retract=first_delta_gate");
                 break;
             }
             if (!qr_audio_begin_greeting(n->audio)) {
@@ -648,6 +654,12 @@ static void handle_packet(net_t *n, const packet_t *packet)
     case QR_IGNORE:
         break;
     }
+    // Log only after servicing any urgent mute.
+    if (event.server_stop != QR_STOP_NONE) {
+        ESP_LOGI(TAG, "server_stop=%s reason=%s greeting=%d audio=%d audio_done=%d playing=%d",
+                 event.server_stop == QR_STOP_INCOMPLETE ? "incomplete" : "cancelled",
+                 event.stop_reason, n->greeting_turn, had_audio, session->audio_finished, was_playing);
+    }
     // Retract on server cancel, supersession or a new utterance. A successful
     // response still has to survive the locally interruptible playback tail.
     qr_persona_settle(&n->buf->persona, session, false);
@@ -675,6 +687,7 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         cancel_turn(n);
         n->wake_pending = false;
         qr_audio_wake_quiet(n->audio, true);
+        ESP_LOGI(TAG, "wake_retract=continuation");
     }
     bool listening = qr_audio_listening(n->audio);
     qr_persona_settle(&n->buf->persona, s, listening || tool_ready);

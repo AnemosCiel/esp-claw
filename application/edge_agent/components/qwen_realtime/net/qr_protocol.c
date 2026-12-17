@@ -523,6 +523,15 @@ bool qr_session_interrupt(qr_session_t *s)
     return cancel;
 }
 
+static const char *stop_label(const char *reason)
+{
+    if (equals(reason, "max_output_tokens")) return "limit";
+    if (equals(reason, "content_filter")) return "filter";
+    if (equals(reason, "turn_detected")) return "turn";
+    if (equals(reason, "client_cancelled") || equals(reason, "client_canceled")) return "client";
+    return "unknown";
+}
+
 static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char *type, qr_event_t *event)
 {
     const cJSON *response = cJSON_GetObjectItemCaseSensitive(root, "response");
@@ -597,8 +606,9 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
             // Drain only a known length limit. Ambiguous, filtered and
             // cancelled responses must stop immediately, even after audio.done.
             const cJSON *details = cJSON_GetObjectItemCaseSensitive(response, "status_details");
-            if (incomplete && s->has_audio && unique_fields(details) &&
-                equals(field(details, "reason"), "max_output_tokens")) {
+            const char *reason = unique_fields(details) ? field(details, "reason") : NULL;
+            event->stop_reason = stop_label(reason);
+            if (incomplete && s->has_audio && equals(reason, "max_output_tokens")) {
                 return s->audio_finished ? QR_IGNORE : QR_FINISH;
             }
             s->has_audio = false;

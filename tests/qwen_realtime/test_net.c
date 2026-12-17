@@ -686,23 +686,27 @@ static void wake_greeting(void)
 
 static void server_stops(void)
 {
-    const char *reasons[] = {"max_output_tokens", "max_output_tokens", "content_filter", "unknown",
-                             "max_output_tokens", "max_output_tokens", "max_output_tokens"};
-    for (unsigned i = 0; i < 7; ++i) {
+    const char *reasons[] = {"max_output_tokens", "max_output_tokens", "content_filter", "private_detail",
+                             "max_output_tokens", "max_output_tokens", "max_output_tokens",
+                             "turn_detected", "client_cancelled"};
+    const char *labels[] = {"limit", "limit", "filter", "unknown", "limit", "limit", "limit", "turn", "client"};
+    for (unsigned i = 0; i < sizeof(reasons) / sizeof(reasons[0]); ++i) {
         qr_session_t s = {.phase = QR_READY, .active = true, .tools_allowed = true, .call_count = 1,
-                          .has_audio = i != 4, .audio_finished = i == 1, .asr = QR_ASR_ACCEPTED};
+                          .has_audio = i != 4, .audio_finished = i == 1 || i == 7, .asr = QR_ASR_ACCEPTED};
         strcpy(s.response_id, "r");
         snprintf(message, sizeof(message), "{\"type\":\"response.done\",\"response\":{\"id\":\"r\","
                  "\"status\":\"%s\",\"status_details\":{\"reason\":\"%s\"}}}",
-                 i == 5 ? "canceled" : i == 6 ? "cancelled" : "incomplete", reasons[i]);
+                 i == 5 ? "canceled" : i >= 6 ? "cancelled" : "incomplete", reasons[i]);
         qr_event_t e;
         qr_action_t action = qr_session_receive(&s, message, strlen(message), &e);
         CHECK(action == (i == 0 ? QR_FINISH : i == 1 ? QR_IGNORE : QR_MUTE));
         CHECK(e.server_stop == (i < 5 ? QR_STOP_INCOMPLETE : QR_STOP_CANCELLED));
+        CHECK(e.stop_reason && !strcmp(e.stop_reason, labels[i]));
+        CHECK(s.audio_finished == (i == 1 || i == 7));
         CHECK(!s.tools_allowed && !s.turn_completed && !s.call_count && s.asr == QR_ASR_NONE);
         qr_event_free(&e);
         CHECK(qr_session_receive(&s, message, strlen(message), &e) == QR_IGNORE);
-        CHECK(e.server_stop == QR_STOP_NONE);
+        CHECK(e.server_stop == QR_STOP_NONE && !e.stop_reason);
         qr_event_free(&e);
         qr_dialog_t d;
         qr_dialog_wake(&d, 100);

@@ -92,6 +92,7 @@ typedef enum {
 
 typedef struct {
     enum { QR_STOP_NONE, QR_STOP_CANCELLED, QR_STOP_INCOMPLETE } server_stop;
+    const char *stop_reason; // Fixed local label, never a server string.
     void *root;
     const char *value;
 } qr_event_t;
