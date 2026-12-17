@@ -11,6 +11,8 @@
 - 历史延长监测 85.3 秒，boot_id 稳定，应用仅启动一次，无应用后 ROM 重启或故障标记，`app_boot_verified=true`；20:45:38 sleeping、未触发云端会话、七计数为 0。证据 `.ci/field-a68065ae/boot-confirmation.json`、`after-observe.json`。
 - 21:15 授权升级 COM3：原 `ota_1` seq6 保留，新应用写 `ota_0` 后选 seq7，ROM 校验通过；未写 NVS，按要求未备份旧版。启动 17.1 秒无故障，HTTPS 固定证书复核通过，sleeping；QA 只读 PASS。证据 `.ci/field-66f2a7ee/boot-summary.json`、`status-summary.json`。
 - 21:19 修复版写入 `ota_1`（0x520000），选择扇区 0x11000 更新 seq8，保留 seq7；ROM 双校验通过、未写 NVS。启动一次、17 秒无故障；三次固定证书 HTTPS 通过，sleeping，计数零。证据 `.ci/field-34312d5e/boot-summary.json`、`status-summary.json`。
+- 现板唤醒至首写 I2S 两次 3928 / 1960 ms，非声学时延。第二次恢复待机，卡顿/丢帧/打断为零。听感、漏唤和视频误唤待验。证据 `.ci/field-34312d5e/wake-speed-{before,events,after}.json`。
+- 候选 `4ef968d3` 未上板。净树 fast 37/37 PASS、157.891 秒、Host 132801，reviewer 无阻断：`.ci/qa-4ef968d3-fast.json`。合成词裁静音、发送及短时 TLS 票据优化，收益待实测。
 - 新机模型地址默认空，须填写北京工作空间专属地址及 Key；更换主机重填 Key。NVS 未加密，管理仅限可信隔离网络。模型可按语境调用 `end_conversation`，播完待机。
 - 云端交互、首唤及打断听感、回声保护待现场验证；不以 Host 结果代替实板验收。
 - 日常仅做针对检查或单版本 fast；烧录、擦除、合主干及推送须明确授权。升级核对活动槽，首装包与升级清单不可混用；不切换开发电脑网络，勿记录凭据。

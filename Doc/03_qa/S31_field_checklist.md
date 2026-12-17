@@ -163,3 +163,13 @@ COM4 115200 的脱敏启动摘要见 `.ci/field-608866f0/boot-summary.json`。�
 现场确认 `66f2a7ee` 连喊未唤醒，五次离线命中均被 0.92 拒绝，无云端连接；见 `.ci/field-66f2a7ee/wake-field-events.json`。修复 `34312d5e` 净树 fast 35/35 PASS、24.157 秒，Host 132797（音频 127191），审查通过：`.ci/qa-34312d5e-fast.json`。五组现场数值重构均放行，未录音，不代替真人声学验收。
 
 21:19 修复版写入 COM3：原 `ota_0` seq7 活动，更新 `ota_1`（0x520000）和选择扇区 0x11000 至 seq8，保留 seq7；ROM 双校验通过，未写 NVS。加载一次，ELF 前缀 `fdfb05a7e`，3.28 秒应用就绪，17 秒无故障；21:19:55 同一开机三次固定证书 HTTPS 通过，Wi-Fi / 3.8 / Tina / server_vad / sleeping，计数零。证据 `.ci/field-34312d5e/boot-summary.json`、`status-summary.json`；真人声学待测。
+
+## 2026-12-17 唤醒速度与候选
+
+现板 `34312d5e` 的观测中，两次离线命中至首写 I2S 为 3928 / 1960 ms，非声学端到端。第二次候选 score 0.1506、bg 20、recent 90、accepted 1，分段为 prep 3、created 562、updated 142、quiet 0、send 274、ack 80、first 701 ms，播放缓冲 101 ms，恢复睡眠时卡顿/丢帧/打断为零。证据 `.ci/field-34312d5e/wake-speed-{before,events,after}.json`。听感、漏唤率与视频误唤待验。旧板数值不代表候选优化收益。
+
+候选 `4ef968d3` 未烧录。净树 fast 37/37 PASS、157.891 秒、Host 132801，reviewer 无阻断，见 `.ci/qa-4ef968d3-fast.json`。
+
+- [ ] 对比冷启动、短时再唤醒、票据到期后重连，记录耗时、丢帧、卡顿与堆低水位。`connect_ms.ticket_attempt` 不代表恢复成功。
+
+票据控制流桩模拟 6/6 场景、30 项断言通过，覆盖正常携票、重定向禁止、到期冷连、握手失败剩余预算回退、证书错误及预算耗尽不重试。不能证明服务端接受恢复。见 `.ci/ticket-smoke/result.log`。
