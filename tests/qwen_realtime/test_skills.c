@@ -177,9 +177,13 @@ int main(void)
     execute("lamp", true);
     CHECK(lights == 1 && cJSON_IsString(GET(output, "result")) && strstr(GET(output, "result")->valuestring, "50%"));
 
-    begin("read", false); // Same VAD ID, even though response and call IDs are new.
+    receive("{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"read\"}", QR_IGNORE);
+    receive("{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"read\"}", QR_IGNORE);
+    CHECK(session.awaiting_reply && !session.user_turn);
+    receive("{\"type\":\"response.created\",\"response\":{\"id\":\"repeat\"}}", QR_BEGIN);
     stage("repeat", "skill_light_scene", scene);
-    execute("repeat", false);
+    finish(QR_FINISH);
+    CHECK(!session.call_count && lights == 1);
     receive("{\"type\":\"input_audio_buffer.speech_started\"}", QR_MUTE);
     receive("{\"type\":\"input_audio_buffer.speech_stopped\"}", QR_SPEECH_END);
     receive("{\"type\":\"response.created\",\"response\":{\"id\":\"legacy\"}}", QR_BEGIN);

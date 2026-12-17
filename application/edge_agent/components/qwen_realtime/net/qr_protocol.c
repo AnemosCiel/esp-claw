@@ -796,11 +796,13 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     // authorize tool calls. Both edges belong to the protected interval.
     if (equals(type, "input_audio_buffer.speech_started")) {
         const char *id = field(root, "item_id");
+        // Reserve even blocked IDs. A replay must not interrupt playback or
+        // replace a real turn waiting for its ASR or tool acknowledgement.
         bool fresh = fresh_speech(s, id);
         if (s->input_blocked || s->followup.hold_uplink) {
             return QR_IGNORE;
         }
-        if (!id || !*id || strlen(id) >= sizeof(s->speech_id)) {
+        if (!fresh) {
             if (cJSON_GetObjectItemCaseSensitive(root, "item_id")) {
                 return QR_IGNORE; // Only an absent ID is a legacy event.
             }
@@ -841,8 +843,11 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
 #ifdef QR_SCRIPT_SKILLS
         s->skill_authorized = s->asr == QR_ASR_STOPPED;
 #endif
-        s->user_turn = true;
-        s->wait_for_speech = false;
+        // Legacy events lack an ID, but an explicit retraction still applies.
+        s->user_turn = !retracted && (!s->speech_id[0] || s->asr == QR_ASR_STOPPED);
+        if (s->user_turn) {
+            s->wait_for_speech = false;
+        }
         return QR_SPEECH_END;
     }
     if (equals(type, "input_audio_buffer.committed")) {

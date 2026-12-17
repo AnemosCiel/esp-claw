@@ -1111,6 +1111,12 @@ static void memory_speech(qr_session_t *s, const char *id)
     input_event(s, "committed", id, QR_IGNORE);
 }
 
+static void replay_speech(qr_session_t *s, const char *id)
+{
+    input_event(s, "speech_started", id, QR_IGNORE);
+    input_event(s, "speech_stopped", id, QR_IGNORE);
+}
+
 static void memory_final(qr_session_t *s, qr_persona_t *p, const char *id, const char *text, qr_action_t expected)
 {
     snprintf(message, sizeof(message), "{\"type\":\"conversation.item.input_audio_transcription.completed\","
@@ -1151,12 +1157,22 @@ static void speech_pairing(void)
         CHECK(s.wait_for_speech == waiting && !s.user_turn && !s.active && !s.tools_allowed && !s.call_count);
         input_event(&s, "speech_stopped", "A", QR_SPEECH_END);
         CHECK(!s.speaking && s.user_turn && !s.wait_for_speech && s.asr == QR_ASR_STOPPED);
-        input_event(&s, "speech_stopped", "A", QR_IGNORE);
+        replay_speech(&s, "A");
+        CHECK(s.user_turn && s.asr == QR_ASR_STOPPED);
         input_event(&s, "committed", "A", QR_IGNORE);
         receive(&s, "{\"type\":\"conversation.item.input_audio_transcription.completed\","
                 "\"item_id\":\"A\",\"transcript\":\"你好\"}", QR_USER_TEXT, "你好");
         receive(&s, begin, QR_BEGIN, NULL);
         CHECK(s.active && s.tools_allowed);
+        replay_speech(&s, "A");
+        CHECK(s.active && s.tools_allowed && s.asr == QR_ASR_ACCEPTED);
+        finish_turn(&s, "completed", QR_FINISH);
+        replay_speech(&s, "A");
+        receive(&s, late, QR_BEGIN, NULL);
+        call_event(&s, "late", "lamp", "set_light", "{\"red\":1,\"green\":2,\"blue\":3}", QR_IGNORE);
+        call_event(&s, "late", "sleep", "end_conversation", "{}", QR_IGNORE);
+        CHECK(!s.tools_allowed && !s.call_count);
+        finish_turn(&s, "completed", QR_FINISH);
     }
 
     qr_session_t s = {.phase = QR_READY};
@@ -1190,7 +1206,8 @@ static void memory_gate(void)
     input_event(&s, "speech_stopped", "tv", QR_IGNORE);
     input_event(&s, "committed", "tv", QR_IGNORE);
     s.input_blocked = false;
-    memory_speech(&s, "tv");
+    replay_speech(&s, "tv");
+    CHECK(!s.user_turn && !s.speaking);
     memory_final(&s, NULL, "tv", fact, QR_IGNORE);
     input_event(&s, "speech_started", "edge", QR_MUTE);
     input_event(&s, "speech_stopped", "wrong", QR_IGNORE);
@@ -1221,12 +1238,14 @@ static void memory_gate(void)
     receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}", QR_BEGIN, NULL);
     CHECK(qr_session_interrupt(&s));
     memory_final(&s, NULL, "cancel", fact, QR_IGNORE);
-    memory_speech(&s, "cancel");
+    replay_speech(&s, "cancel");
+    CHECK(s.wait_for_speech && !s.user_turn);
     memory_final(&s, NULL, "cancel", fact, QR_IGNORE);
     input_event(&s, "speech_started", "retracted", QR_MUTE);
     receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"retracted\",\"reason\":\"turn_invalid\"}",
             QR_SPEECH_END, NULL);
     input_event(&s, "committed", "retracted", QR_IGNORE);
+    CHECK(!s.user_turn && s.wait_for_speech);
     memory_final(&s, NULL, "retracted", fact, QR_IGNORE);
 }
 
@@ -1254,7 +1273,7 @@ static void memory_lifecycle(void)
     s.input_blocked = false;
     qr_persona_settle(&p, &s, true);
     CHECK(!p.staged && p.dirty && !saves);
-    memory_speech(&s, "u1"); // Even replaying both VAD edges does not grant a second edit.
+    replay_speech(&s, "u1"); // Even replaying both VAD edges does not grant a second edit.
     memory_final(&s, &p, "u1", "请把第二条记忆改成我喜欢画画", QR_IGNORE);
     memory_speech(&s, "u2");
     receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"r2\"}}", QR_BEGIN, NULL);
@@ -1768,22 +1787,25 @@ static void soak(void)
         receive(&s, "{\"type\":\"session.updated\"}", QR_ENABLE, NULL);
         CHECK(s.output_hz == 24000u);
         for (soak_turn = 1; soak_turn <= 100; ++soak_turn) {
-            const char *start = "{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"u\"}";
+            char user[24];
+            snprintf(user, sizeof(user), "u%u", soak_turn);
             t += 3000000;
             CHECK(qr_dialog_poll(&d, t, false, false));
             if (soak_turn % 5 == 4) {
                 int64_t last = d.last_activity_us;
                 s.input_blocked = true;
-                receive(&s, start, QR_IGNORE, NULL);
-                receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"u\"}", QR_IGNORE, NULL);
+                char blocked[24];
+                snprintf(blocked, sizeof(blocked), "blocked%u", soak_turn);
+                input_event(&s, "speech_started", blocked, QR_IGNORE);
+                input_event(&s, "speech_stopped", blocked, QR_IGNORE);
                 receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"blocked\"}}", QR_IGNORE, NULL);
                 CHECK(!s.active && !s.user_turn && d.last_activity_us == last);
                 s.input_blocked = false;
             }
-            receive(&s, start, QR_MUTE, NULL);
+            input_event(&s, "speech_started", user, QR_MUTE);
             CHECK(qr_dialog_poll(&d, t, s.speaking, false));
             t += 1000000;
-            receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"u\"}", QR_SPEECH_END, NULL);
+            input_event(&s, "speech_stopped", user, QR_SPEECH_END);
             d.last_activity_us = t;
             char id[24];
             snprintf(id, sizeof(id), "r%u", soak_turn);
