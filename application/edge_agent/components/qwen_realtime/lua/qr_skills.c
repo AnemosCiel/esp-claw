@@ -4,6 +4,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "esp_log.h"
+#endif
 
 typedef struct {
     const char *name;
@@ -184,17 +187,20 @@ bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t
             .text = param->choices ? param->choices[value] : NULL
         };
     }
-    qr_lua_result_t result;
+    qr_lua_result_t result = {0};
     const char *error = qr_lua_run(skill->source, strlen(skill->source), args, count,
                                    skill->allow_light, &result);
-    if (error) return failure(out, cap, error);
+    if (error) goto finish;
 
     // VM already checked UTF-8 and excluded control characters.
     static const char prefix[] = "{\"ok\":true,\"result\":\"";
     static const char suffix[] = "\"}";
     size_t needed = sizeof(prefix) - 1 + sizeof(suffix);
     for (const char *p = result.text; *p; ++p) needed += (*p == '"' || *p == '\\') ? 2 : 1;
-    if (needed > cap) return failure(out, cap, "output_too_small");
+    if (needed > cap) {
+        error = "output_too_small";
+        goto finish;
+    }
     memcpy(out, prefix, sizeof(prefix) - 1);
     char *dst = out + sizeof(prefix) - 1;
     for (const char *p = result.text; *p; ++p) {
@@ -204,7 +210,12 @@ bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t
     memcpy(dst, suffix, sizeof(suffix));
     if (result.set_light && (!skill->allow_light || !light ||
                              !light(result.red, result.green, result.blue))) {
-        return failure(out, cap, "light_failed");
+        error = "light_failed";
     }
-    return true;
+
+finish:
+#ifdef ESP_PLATFORM
+    ESP_LOGI("qwen_skill", "name=%s ok=%d peak_bytes=%zu", skill->name, !error, result.peak_bytes);
+#endif
+    return error ? failure(out, cap, error) : true;
 }

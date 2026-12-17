@@ -1194,6 +1194,50 @@ static void speech_pairing(void)
             QR_AUDIO, "AQI=");
 }
 
+static void speech_history(void)
+{
+    qr_session_t s = {.phase = QR_READY};
+    memory_speech(&s, "old");
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"first\"}}", QR_BEGIN, NULL);
+    finish_turn(&s, "completed", QR_FINISH);
+    memory_speech(&s, "current");
+    // Evict both IDs from the exact history without changing the open turn.
+    s.input_blocked = true;
+    for (size_t i = 0; i < sizeof(s.recent_speech) / sizeof(s.recent_speech[0]); ++i) {
+        char id[32];
+        snprintf(id, sizeof(id), "blocked%zu", i);
+        input_event(&s, "speech_started", id, QR_IGNORE);
+    }
+    s.input_blocked = false;
+    replay_speech(&s, "current");
+    replay_speech(&s, "blocked0");
+    CHECK(s.user_turn && s.asr == QR_ASR_COMMITTED && !strcmp(s.speech_id, "current"));
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"second\"}}", QR_BEGIN, NULL);
+    CHECK(s.tools_allowed);
+    finish_turn(&s, "completed", QR_FINISH);
+    memory_speech(&s, "old"); // Evicted ID can converse but cannot regain authority.
+    memory_final(&s, NULL, "old", "请记住我喜欢喝茶", QR_IGNORE);
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"third\"}}", QR_BEGIN, NULL);
+    CHECK(!s.tools_allowed && s.asr == QR_ASR_NONE);
+    finish_turn(&s, "completed", QR_FINISH);
+
+    qr_session_interrupt(&s);
+    memset(s.speech_history, 0xff, sizeof(s.speech_history)); // Force a false positive.
+    memory_speech(&s, "unseen");
+    CHECK(s.user_turn && !s.wait_for_speech && s.asr == QR_ASR_NONE);
+    memory_final(&s, NULL, "unseen", "请记住我喜欢喝茶", QR_IGNORE);
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"voice\"}}", QR_BEGIN, NULL);
+    receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"voice\",\"delta\":\"AQI=\"}",
+            QR_AUDIO, "AQI=");
+    replay_speech(&s, "unseen");
+    replay_speech(&s, "ambiguous");
+    call_event(&s, "voice", "lamp", "set_light", "{\"red\":1,\"green\":2,\"blue\":3}", QR_IGNORE);
+    call_event(&s, "voice", "sleep", "end_conversation", "{}", QR_IGNORE);
+    CHECK(s.active && s.has_audio && !s.tools_allowed && !s.call_count);
+    finish_turn(&s, "completed", QR_FINISH);
+    CHECK(s.turn_completed && s.followup.terminal);
+}
+
 static void memory_gate(void)
 {
     qr_session_t s = {.phase = QR_READY};
@@ -1927,6 +1971,7 @@ int main(void)
     profile_update();
     profile_limits();
     speech_pairing();
+    speech_history();
     memory_gate();
     memory_lifecycle();
     wake_greeting();

@@ -76,8 +76,12 @@ typedef struct {
     char speech_id[QR_ID_CAP];
     enum { QR_ASR_NONE, QR_ASR_STARTED, QR_ASR_STOPPED, QR_ASR_COMMITTED, QR_ASR_ACCEPTED } asr;
     bool turn_completed;
-    // Per-WSS replay filter. A collision can only suppress a proposed edit.
+    // Exact matches suppress recent replays. Bloom-only matches can still
+    // converse when idle but may never authorize tools or profile writes.
+    char recent_speech[16][QR_ID_CAP];
+    unsigned next_speech;
     uint32_t speech_history[256];
+    bool speech_only;
     bool active;
     bool audio_finished;
     bool has_audio;

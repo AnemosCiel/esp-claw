@@ -238,6 +238,12 @@ int main(void)
     finish(QR_TOOLS);
     CHECK(!qr_dispatch_tools(&session, light, capture, "offline"));
     CHECK(!qr_dispatch_tools(&session, light, capture, "offline") && lights == 3 && replies == resumes + 1);
+    memset(session.speech_history, 0xff, sizeof(session.speech_history));
+    begin("unseen", false);
+    CHECK(!session.tools_allowed && !session.skill_authorized);
+    stage("ambiguous", "skill_light_scene", scene);
+    finish(QR_FINISH);
+    CHECK(!session.call_count && lights == 3);
     cJSON_Delete(output);
     printf("skills: %u/%u checks PASS\n", checks, checks);
     return 0;

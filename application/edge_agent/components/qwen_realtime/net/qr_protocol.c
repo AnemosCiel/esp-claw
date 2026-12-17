@@ -583,6 +583,7 @@ bool qr_session_interrupt(qr_session_t *s)
     s->has_audio = false;
     s->active = false;
     s->speaking = false;
+    s->speech_only = false;
     s->awaiting_reply = false;
     s->tools_allowed = false;
     s->user_turn = false;
@@ -640,7 +641,8 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
             .light_ok = s->awaiting_reply && s->followup.light_ok,
         };
         s->call_count = 0;
-        s->tools_allowed = s->user_turn;
+        s->speech_only &= s->user_turn;
+        s->tools_allowed = s->user_turn && !s->speech_only;
         if (!s->user_turn) {
             s->asr = QR_ASR_NONE; // An unsolicited reply cannot adopt a previous user's ASR.
         }
@@ -665,7 +667,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
             return QR_INVALID;
         }
         const char *status = field(response, "status");
-        s->turn_completed = allowed && equals(status, "completed");
+        s->turn_completed = (allowed || s->speech_only) && equals(status, "completed");
         if (!s->turn_completed) {
             s->asr = QR_ASR_NONE;
         }
@@ -726,13 +728,24 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
     return QR_IGNORE;
 }
 
-// A bounded, non-evicting Bloom filter over item IDs. Never use a hash to
-// authorize an event: both VAD edges, commit and final must match verbatim.
-static bool fresh_speech(qr_session_t *s, const char *id)
+// Reserve even blocked IDs. Keep the current ID protected independently
+// of the ring so a burst of blocked starts cannot evict an open turn.
+static bool reserve_speech(qr_session_t *s, const char *id, bool *speech_only)
 {
-    if (!id || !*id || strlen(id) >= sizeof(s->speech_id)) {
+    if (!id || !*id || strlen(id) >= sizeof(s->speech_id) || equals(id, s->speech_id)) {
         return false;
     }
+    const unsigned count = sizeof(s->recent_speech) / sizeof(s->recent_speech[0]);
+    for (unsigned i = 0; i < count; ++i) {
+        if (equals(id, s->recent_speech[i])) {
+            return false;
+        }
+    }
+    strcpy(s->recent_speech[s->next_speech], id);
+    s->next_speech = (s->next_speech + 1) % count;
+
+    // A Bloom hit is ambiguous after eviction. Retain the non-evicting
+    // authorization guard without dropping an otherwise valid conversation.
     uint64_t hash = UINT64_C(14695981039346656037);
     for (const unsigned char *p = (const unsigned char *)id; *p; ++p) {
         hash = (hash ^ *p) * UINT64_C(1099511628211);
@@ -744,7 +757,8 @@ static bool fresh_speech(qr_session_t *s, const char *id)
         fresh |= !(*word & bit);
         *word |= bit;
     }
-    return fresh;
+    *speech_only = !fresh;
+    return true;
 }
 
 qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event)
@@ -795,23 +809,24 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     // Delayed server VAD events must not kill buffered local playback or
     // authorize tool calls. Both edges belong to the protected interval.
     if (equals(type, "input_audio_buffer.speech_started")) {
-        const char *id = field(root, "item_id");
-        // Reserve even blocked IDs. A replay must not interrupt playback or
-        // replace a real turn waiting for its ASR or tool acknowledgement.
-        bool fresh = fresh_speech(s, id);
+        const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "item_id");
+        const char *id = item ? cJSON_GetStringValue(item) : ""; // Absent ID is legacy.
+        bool speech_only = false;
+        if (item && !reserve_speech(s, id, &speech_only)) {
+            return QR_IGNORE;
+        }
         if (s->input_blocked || s->followup.hold_uplink) {
             return QR_IGNORE;
         }
-        if (!fresh) {
-            if (cJSON_GetObjectItemCaseSensitive(root, "item_id")) {
-                return QR_IGNORE; // Only an absent ID is a legacy event.
-            }
-            id = ""; // Legacy events still drive playback, never profile edits.
+        if (speech_only && (s->speaking || s->user_turn || s->active || s->tools_allowed ||
+                            s->awaiting_reply || s->wake_response)) {
+            return QR_IGNORE; // An ambiguous start cannot displace an existing turn.
         }
         strcpy(s->speech_id, id);
+        s->speech_only = speech_only;
         s->followup = (qr_followup_t){0};
         s->has_audio = false;
-        s->asr = fresh ? QR_ASR_STARTED : QR_ASR_NONE;
+        s->asr = item ? QR_ASR_STARTED : QR_ASR_NONE;
 #ifdef QR_SCRIPT_SKILLS
         s->skill_authorized = false;
 #endif
@@ -839,12 +854,13 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         }
         s->speaking = false;
         bool retracted = cJSON_GetObjectItemCaseSensitive(root, "reason") != NULL;
-        s->asr = !retracted && s->asr == QR_ASR_STARTED ? QR_ASR_STOPPED : QR_ASR_NONE;
+        bool paired = !retracted && s->asr == QR_ASR_STARTED;
+        s->asr = paired && !s->speech_only ? QR_ASR_STOPPED : QR_ASR_NONE;
 #ifdef QR_SCRIPT_SKILLS
         s->skill_authorized = s->asr == QR_ASR_STOPPED;
 #endif
         // Legacy events lack an ID, but an explicit retraction still applies.
-        s->user_turn = !retracted && (!s->speech_id[0] || s->asr == QR_ASR_STOPPED);
+        s->user_turn = paired || (!retracted && !s->speech_id[0]);
         if (s->user_turn) {
             s->wait_for_speech = false;
         }
