@@ -46,3 +46,7 @@
 ## 2026-12-16：旧构建缓存恢复
 
 本轮 bmgr 曾移除旧 `build/config/sdkconfig.json` 构建缓存。已根据原生成文件重建并交叉核对 2707 项，缺少原文件哈希，不能证明字节完全一致。CI 已保护 sdkconfig、CMakeCache.txt 和此缓存，未写板。证据 `.ci/recover-cache-154740/evidence.txt`。
+
+## 2026-12-17：唤醒分数门槛误拒
+
+`66f2a7ee` 现场连喊未唤醒，五次离线命中均被 0.92 阈值拒绝且无云端连接；证据 `.ci/field-66f2a7ee/wake-field-events.json`。`34312d5e` 修复已通过净树 fast 和审查，真人声学待验。

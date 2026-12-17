@@ -157,3 +157,9 @@ COM4 115200 的脱敏启动摘要见 `.ci/field-608866f0/boot-summary.json`。�
 用户授权 COM3 S31 16 MiB 升级：原活动 `ota_1` 为 `a68065ae` seq6，置换非活动 `ota_0`（0x20000）后将单扇区 0x10000 改为 seq7，seq6 保留；两者 ROM 校验成功。未操作 NVS，按用户要求不备份旧版。QA 独立只读 PASS。
 
 新应用加载一次，17.1 秒观察无故障；前两次 ROM banner 均在加载前。初次 HTTPS 超时及一次连接中止后，21:16:24 连续三次固定证书请求通过，同一开机下 Wi-Fi、3.8、Tina、server_vad、sleeping，计数为零。声学表现待真人测。证据：`.ci/field-66f2a7ee/boot-summary.json`、`status-summary.json`。
+
+## 2026-12-17 唤醒门槛修复
+
+现场确认 `66f2a7ee` 连喊未唤醒，五次离线命中均被 0.92 拒绝，无云端连接；见 `.ci/field-66f2a7ee/wake-field-events.json`。修复 `34312d5e` 净树 fast 35/35 PASS、24.157 秒，Host 132797（音频 127191），审查通过：`.ci/qa-34312d5e-fast.json`。五组现场数值重构均放行，未录音，不代替真人声学验收。
+
+21:19 修复版写入 COM3：原 `ota_0` seq7 活动，更新 `ota_1`（0x520000）和选择扇区 0x11000 至 seq8，保留 seq7；ROM 双校验通过，未写 NVS。加载一次，ELF 前缀 `fdfb05a7e`，3.28 秒应用就绪，17 秒无故障；21:19:55 同一开机三次固定证书 HTTPS 通过，Wi-Fi / 3.8 / Tina / server_vad / sleeping，计数零。证据 `.ci/field-34312d5e/boot-summary.json`、`status-summary.json`；真人声学待测。
