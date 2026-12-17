@@ -22,9 +22,22 @@ bool qr_audio_faulted(qr_audio_handle_t audio);
 bool qr_audio_take_wake(qr_audio_handle_t audio);
 void qr_audio_arm_wake(qr_audio_handle_t audio);
 
-/** RX calls just before starting the client. Only the first attempt after a
- * wake can play a local acknowledgement and stage post-echo PCM in RAM. */
+/** RX claims the locally staged wake once, before the first connection attempt. */
 void qr_audio_connecting(qr_audio_handle_t audio);
+
+/** After first set_ready(true), before TX. Wait up to ~400 ms for speech.
+ * True requests a synthetic name prompt. False preserves direct user audio. */
+bool qr_audio_wake_greeting(qr_audio_handle_t audio);
+
+/** Non-consuming RX poll while waiting for the greeting audio. */
+bool qr_audio_wake_continuing(qr_audio_handle_t audio);
+
+/** Recheck a pending synthetic greeting before response.create and before playback.
+ * TX remains blocked until speech wins (false) or final_check is true. */
+bool qr_audio_wake_quiet(qr_audio_handle_t audio, bool final_check);
+
+/** Once per wake, after set_ready(false). Queue a non-speech connection fault cue. */
+void qr_audio_wake_failed(qr_audio_handle_t audio);
 
 /** Active DAC output, queued ready cue, PA drain or residual echo hold. */
 bool qr_audio_playing(qr_audio_handle_t audio);

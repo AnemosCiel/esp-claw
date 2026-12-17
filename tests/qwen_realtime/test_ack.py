@@ -15,8 +15,7 @@ HERE = Path(__file__).resolve().parent
 AUDIO = HERE.parents[1] / "application/edge_agent/components/qwen_realtime/audio"
 packer = runpy.run_path(str(AUDIO / "pack_ack.py"))
 build = packer["build"]
-NAMES = ("Momo-wake.wav", "Momo-interrupt.wav", "Cici-wake.wav", "Cici-interrupt.wav",
-         "Tina-wake.wav", "Tina-interrupt.wav")
+NAMES = ("Momo-interrupt.wav", "Cici-interrupt.wav", "Tina-interrupt.wav")
 checks = 0
 
 
@@ -60,8 +59,8 @@ def verify_render(root, directory, originals):
     lengths = [len(pcm) for pcm in originals]
     payload = build(directory)
     check(payload == build(directory), "non-reproducible packet")
-    check(payload[:16] == struct.pack("<4s6H", b"QRA1", *lengths), "wrong event order or sample count")
-    check(len(payload) == 16 + sum((n + 255) // 256 * 132 for n in lengths) <= 61440, "flash budget")
+    check(payload[:10] == struct.pack("<4s3H", b"QRA2", *lengths), "wrong event order or sample count")
+    check(len(payload) == 10 + sum((n + 255) // 256 * 132 for n in lengths) <= 61440, "flash budget")
     packet, decoded = root / "test.bin", root / "decoded.pcm"
     packet.write_bytes(payload)
     result = subprocess.run([str(root / "test_ack.exe"), str(packet), str(decoded)],
@@ -91,11 +90,15 @@ def run_checks(root, cc):
                     "-I", str(AUDIO), str(HERE / "test_ack.c"), str(AUDIO / "qr_ack.c"),
                     "-o", str(root / "test_ack.exe")], check=True)
     official = AUDIO / "ack"
-    check(official.is_dir() and {p.name for p in official.iterdir()} == set(NAMES),
-          "official firmware requires all six acknowledgment WAVs")
+    check(official.is_dir() and {p.name for p in official.glob("*-interrupt.wav")} == set(NAMES),
+          "official firmware requires all three interruption WAVs")
     verify_render(root, official, [packer["read_pcm"](official / name) for name in NAMES])
-    round_trip(root, [1280, 1281, 1791, 2903, 5119, 19200])
-    round_trip(root, [19200] * 6)
+    round_trip(root, [1280, 1281, 1791])
+    round_trip(root, [2903, 5119, 19200])
+    round_trip(root, [19200] * 3)
+    before = build(directory)
+    (directory / "Tina-wake.wav").write_bytes(b"unused")
+    check(build(directory) == before, "archived wake prompt affected firmware")
     original = first.read_bytes()
     extra = directory / "Serena-wake.wav"
     extra.write_bytes(original)

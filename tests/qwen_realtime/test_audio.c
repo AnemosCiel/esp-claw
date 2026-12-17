@@ -462,14 +462,31 @@ static void check_cue_guard(void)
 
 static void check_wake_preroll(void)
 {
-    enum { FRAME = 512, WINDOW = 1280000 };
-    static int16_t memory[QR_UPLINK_FRAMES * FRAME];
+    enum { FRAME = 512, WINDOW = QR_WAKE_FRAMES * 32000 };
+    static int16_t memory[QR_WAKE_FRAMES * FRAME];
     int16_t frame[FRAME] = {123, -456}, out[FRAME];
     uint32_t dropped = 0;
     qr_pcm_ring_t up = {.pcm = memory, .capacity = COUNT(memory)};
     qr_mic_gate_t gate = {0};
     const int64_t release = 1000000;
-    // The network may be ready before the last cue block. The protected
+    qr_wake_probe_t probe = {.active = true};
+    CHECK(WINDOW > 2000000);
+    for (unsigned i = 0; i < QR_WAKE_QUIET_FRAMES; ++i) {
+        qr_wake_probe_frame(&probe, frame, FRAME);
+        CHECK(!probe.continuing && probe.quiet_frames == i + 1);
+    }
+    int16_t speech[FRAME];
+    for (int i = 0; i < FRAME; ++i) speech[i] = (i / 32) % 2 ? 200 : -200;
+    qr_wake_probe_frame(&probe, speech, FRAME);
+    CHECK(probe.voiced && !probe.continuing && !probe.quiet_frames);
+    qr_wake_probe_frame(&probe, frame, FRAME);
+    CHECK(!probe.voiced && !probe.continuing);
+    qr_wake_probe_frame(&probe, speech, FRAME);
+    qr_wake_probe_frame(&probe, speech, FRAME);
+    qr_wake_probe_frame(&probe, frame, FRAME);
+    CHECK(probe.continuing); // Speech survives a pause or a slow handshake.
+
+    // The network may be ready before RX DMA finishes draining. The protected
     // capture epoch cannot follow it through the DMA / echo gate.
     qr_mic_switch(&gate, QR_MIC_WAKING, &up);
     uint32_t protected = gate.epoch;
@@ -477,10 +494,11 @@ static void check_wake_preroll(void)
     CHECK(qr_mic_promote(&gate, &up, release - 1000) && gate.mode == QR_MIC_HOLD);
     CHECK(!qr_mic_release(&gate, true, false, false, release, release));
     CHECK(!qr_mic_can_send(&gate, protected));
+    CHECK(!qr_mic_preroll(&gate, &up, FRAME, release) && !qr_mic_interrupting(&gate) && !up.count);
     CHECK(qr_mic_release(&gate, false, false, false, release, release));
     CHECK(!qr_mic_can_send(&gate, protected) && qr_mic_can_send(&gate, gate.epoch));
 
-    // The slow connection may retain only clean, post-cue speech. No TX
+    // The slow connection may retain only clean, post-hit speech. No TX
     // permission or VAD before session.updated, even with a complete frame.
     qr_mic_switch(&gate, QR_MIC_WAKING, &up);
     protected = gate.epoch;
@@ -510,12 +528,18 @@ static void check_wake_preroll(void)
         CHECK(qr_frame_push(&up, frame, FRAME, &dropped));
         if (failure == 0) {
             CHECK(!qr_mic_promote(&gate, &up, release + WINDOW)); // RX while mic is blocked
+            CHECK(probe.continuing && !up.count);
+            qr_wake_probe_restart(&probe);
+            CHECK(probe.active && !probe.continuing && !probe.voiced && !probe.quiet_frames);
+            probe.active = false;
+            qr_wake_probe_restart(&probe);
+            CHECK(!probe.active);
         } else if (failure == 1) {
             CHECK(!qr_mic_preroll(&gate, &up, FRAME, release + WINDOW));
         } else if (failure == 2) {
             CHECK(!qr_mic_preroll(&gate, &up, FRAME, release - 1));
         } else if (failure == 3) {
-            for (int k = 1; k < QR_UPLINK_FRAMES - 1; ++k) {
+            for (int k = 1; k < QR_WAKE_FRAMES - 1; ++k) {
                 CHECK(qr_frame_push(&up, frame, FRAME, &dropped));
             }
             CHECK(qr_mic_preroll(&gate, &up, FRAME, authenticated));
@@ -555,6 +579,20 @@ static void check_natural_turn(void)
                                     pass ? 2000 : 0, pass != 0, now += 32000);
         }
         CHECK(result == (pass == 2 ? QR_TURN_DROP : QR_TURN_TAKE));
+    }
+    // A changing loudspeaker envelope leaked through AEC, aligned or one frame late.
+    for (int lag = 0; lag <= 2; ++lag) {
+        t = (qr_turn_t){0};
+        for (int i = 0; i < 4; ++i) qr_turn_decide(&t, false, 36, 0, false, now += 32000);
+        unsigned previous = 2400;
+        for (int i = 0; i < 18; ++i) {
+            unsigned ref = 1800 + (i * 7 % 11) * 150;
+            unsigned level = lag == 2 ? 1700u + (i * 5 % 7) * 130 : (lag ? previous : ref) * 4 / 5;
+            result = qr_turn_decide(&t, true, level, ref, true, now += 32000);
+            previous = ref;
+        }
+        CHECK(result == (lag == 2 ? QR_TURN_TAKE : QR_TURN_DROP));
+        if (lag != 2) CHECK(qr_turn_decide(&t, true, 2000, 2500, true, now += 32000) == QR_TURN_DROP);
     }
     int16_t pcm[3] = {1, 2, 3}, storage[3];
     qr_pcm_ring_t up = {.pcm = storage, .capacity = COUNT(storage)};

@@ -406,25 +406,34 @@ def verify_embedded_eq(app_path):
 
 def verify_embedded_ack(app_path):
     audio = QR / "audio"
-    recordings = [(voice, event) for voice in ("Momo", "Cici", "Tina") for event in ("wake", "interrupt")]
+    recordings = [(voice, "interrupt") for voice in ("Momo", "Cici", "Tina")]
     bundle = (BUILD / "esp-idf/qwen_realtime/qr_ack.bin").read_bytes()
     expected = runpy.run_path(str(audio / "pack_ack.py"))["build"](audio / "ack")
     require(bundle == expected and len(bundle) <= 61440, "Missing, stale or oversized local acknowledgments")
-    require(bundle.startswith(b"QRA1") and len(bundle) >= 16, "Firmware requires six official acknowledgments")
+    require(bundle.startswith(b"QRA2") and len(bundle) >= 10, "Firmware requires three interruption prompts")
     clips = []
-    pos = 16
-    for (voice, event), samples in zip(recordings, struct.unpack_from("<6H", bundle, 4)):
+    pos = 10
+    for (voice, event), samples in zip(recordings, struct.unpack_from("<3H", bundle, 4)):
         digest = hashlib.sha256((audio / "ack" / f"{voice}-{event}.wav").read_bytes()).hexdigest()
         require(1280 <= samples <= 19200, "Invalid acknowledgment duration")
         size = ((samples + 255) // 256) * 132
         clips.append(dict(voice=voice, event=event, samples=samples, size_bytes=size,
                           wav_sha256=digest, sha256=hashlib.sha256(bundle[pos:pos + size]).hexdigest()))
         pos += size
-    require(len(clips) == 6 and pos == len(bundle), "Incomplete or trailing acknowledgment data")
-    offset = app_path.read_bytes().find(bundle)
+    require(len(clips) == 3 and pos == len(bundle), "Incomplete or trailing acknowledgment data")
+    app = app_path.read_bytes()
+    offset = app.find(bundle)
     require(offset >= 0, "Missing embedded acknowledgment pack")
+    wake = (audio / "qr_wake_input.pcm").read_bytes()
+    wake_hash = hashlib.sha256(wake).hexdigest()
+    require(wake_hash == "bc80afbd20e4509f84e044a14839678dfa1ff4ade87192d8a2273e24f105561c",
+            "Unexpected synthetic wake input")
+    wake_offset = app.find(wake)
+    require(wake_offset >= 0 and wake_offset % 4 == 0, "Missing or unaligned synthetic wake input")
     REPORT["embedded_ack"] = dict(offset_bytes=offset, size_bytes=len(bundle),
                                   sha256=hashlib.sha256(bundle).hexdigest(), clip_count=len(clips),
+                                  wake_input=dict(offset_bytes=wake_offset, size_bytes=len(wake),
+                                                  sha256=wake_hash, samples=len(wake) // 2),
                                   clips=clips, fallback_tone_ms=80)
 
 
@@ -582,13 +591,16 @@ def realtime_allocation_sizes():
     require(sizes.keys() == set.union(*wanted.values()), f"Incomplete target allocation types: {sizes}")
     # Keep the voice path subtotals comparable when provisioning is unavailable.
     # N and W are obtained from DSP libraries at runtime, not from the linker.
-    n, w = 256, 512
-    scratch = sum((2 * count + 15) & ~15 for count in (w, 2 * n, n, 512, 384, 256, 512))
+    n, w = 512, 512
+    # allocate_scratch() ends with the pre-AEC reference snapshot (turn_ref).
+    scratch = sum((2 * count + 15) & ~15 for count in (w, 2 * n, n, 512, 384, 256, 512, n))
+    # The 40-frame conversation window reuses the larger wake ring.
+    wake_frames = 128
     delay_ms = REPORT["verified_sdkconfig"]["QR_AEC_DELAY_MS"]
     internal = {"net_t": sizes["net_t"], "struct qr_audio": sizes["qr_audio"], "rx_stack": 8192}
     resident = {
         "buffers_t": sizes["buffers_t"], "mn7": REPORT["embedded_wake"]["uncompressed_bytes"],
-        "playback_pcm": 2 * 24000 * 16, "uplink_pcm": 2 * 512 * 40, "standby_pcm": 2 * 8000,
+        "playback_pcm": 2 * 24000 * 16, "uplink_pcm": 2 * 512 * wake_frames, "standby_pcm": 2 * 8000,
         "reference_pcm": 2 * (16000 * delay_ms // 1000 + n + 256), "scratch_pcm": scratch,
         "play_stack": 4096, "mic_stack": 6144, "wake_stack": 12288, "tx_stack": 5120,
     }
@@ -596,7 +608,7 @@ def realtime_allocation_sizes():
     REPORT["realtime_allocations"] = dict(
         source="Selected dynamic requests only. Target types from ELF DWARF, MN7 from bundle, "
                "rings and task stack requests from qr_audio.c and qr_net.c. Not runtime heap usage.",
-        assumptions=dict(aec_feed_N_samples=n, wake_W_samples=w, playback_seconds=16,
+        assumptions=dict(aec_feed_N_samples=n, wake_W_samples=w, uplink_allocated_frames=wake_frames, playback_seconds=16,
                          playback_fallback_seconds=12, delay_ms=delay_ms),
         excludes="Voice subtotals exclude static sections, portal stacks, DMA, allocator overhead, "
                  "task control blocks, queues, network and DSP internals",
@@ -761,11 +773,11 @@ def package(names):
         "“自定义”下手动选档，保存后下次唤醒生效。档案保存在设备上，当前档案会随会话背景发给百炼。\n"
         "访客不发送私人档案。管理页无需登录，仅在可信隔离网络使用，勿在档案中填写敏感信息。\n"
         "保存并启用语音后设备自动重启。待机时只做本地唤醒识别，不上传麦克风音频。\n"
-        "所有音色统一说“大小姐”唤醒，听完“在哦”或短提示音再开口。仅聆听时上传麦克风音频。\n"
+        "所有音色统一说“大小姐”唤醒，可以直接接着说。若停顿，千问会用所选音色自然回应。仅聆听时上传麦克风音频。\n"
         "回答时可直接插话，也可说“等一下”“暂停”或“停一下”后接着说。\n"
         "打断词后停顿时她会用当前音色回“你说”，提示响起后请听完再说。背景声音仍可能误打断。\n"
         f"固件预制反馈语音 {REPORT['embedded_ack']['clip_count']} 条。没有匹配音色时使用 80 毫秒短提示音。\n"
-        "试说“把灯改成蓝色”。“在哦”表示本地唤醒，不保证云端已连接。\n"
+        "试说“大小姐，把灯改成蓝色”。网络不稳定时可能听到短提示音。\n"
         "普通回答后约 8 秒无交谈回待机，灯控整批成功且续答后约 3 秒。\n"
         "部分失败按 8 秒，初始唤醒、打断和问句回答后约 30 秒，问句优先。\n"
         "说“晚安”或“我先去忙了”，她会根据语境回应并决定是否待机。设备不断电，灯色不变。普通超时安静待机。\n"
@@ -779,16 +791,16 @@ def package(names):
         "Choose a profile under Customize. Saved profiles take effect on the next wake. The device stores them\n"
         "locally and sends the active profile to Bailian during chat. Guest omits personal details. There is no\n"
         "admin login. Use only on a trusted, isolated network and keep sensitive information out of profiles.\n"
-        "For every voice, say 大小姐 (da xiao jie). Wait for the local reply (在哦) or short tone.\n"
+        "Say 大小姐 (da xiao jie) and keep speaking. If you pause, Qwen responds naturally in the selected voice.\n"
         "Speak during a reply, or say deng yi xia, zan ting or ting yi xia and continue speaking.\n"
         "If you pause after a stop phrase, she replies 你说. Wait until it finishes. Background sounds may interrupt.\n"
-        "The local wake reply does not guarantee the cloud is connected. Wait until the cue finishes.\n"
+        "You may hear a short tone if the connection is unstable.\n"
         "Idle timeout is about 8 seconds after an ordinary answer, 3 after an all-success light batch and reply,\n"
         "8 after partial failure, and 30 after wake, interruption or a question. Questions take priority.\n"
         "Say 晚安 or 我先去忙了 and she can respond and decide whether to enter standby.\n"
         "The device stays powered on and the light stays unchanged.\n"
         "Ordinary timeout enters standby quietly.\n"
-        "Voices without matching recordings use a short tone for both cues.\n"
+        "If the selected voice has no matching interruption prompt, a short tone replaces 你说.\n"
         "The saved model field in older standard configurations is ignored. Back up before upgrading.\n"
         "Earlier firmware may not read newly saved settings. Enter a dedicated Beijing domain or full WSS URL.\n"
         "The device fills in the fixed model automatically. Replace any public address with a dedicated address.\n"

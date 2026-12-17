@@ -62,10 +62,11 @@ qr_profile_result_t qr_profile_save_when_idle(qr_profile_t *next)
     return QR_PROFILE_OK;
 }
 
-void qr_diag_get(qr_diag_t *out)
+void qr_diag_snapshot(qr_diag_t *out, qr_interrupt_totals_t *totals)
 {
     ++diag_reads;
     *out = snapshot;
+    *totals = (qr_interrupt_totals_t){.server_cancelled = UINT32_MAX, .link_errors = 7};
 }
 
 static esp_err_t load_config(app_config_t *out)
@@ -357,6 +358,7 @@ static void request(int method, const char *body, const char *type, int expected
     assert(!strstr(req.reply, "private-signature") && !strstr(req.reply, "bucket.example.org"));
     bool reports = method == HTTP_GET && expected == 200;
     assert(diag_reads == reads + reports);
+    assert((strstr(req.reply, "\"interrupt_totals\"") != NULL) == reports);
     assert((strstr(req.reply, "\"diagnostics\"") != NULL) == reports);
     ++checks;
 }
@@ -400,6 +402,10 @@ static void test_diagnostics(void)
         cJSON *root = cJSON_Parse(req.reply);
         cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "diagnostics");
         assert(cJSON_IsObject(obj) && cJSON_GetArraySize(obj) == (int)count);
+        cJSON *totals = cJSON_GetObjectItemCaseSensitive(root, "interrupt_totals");
+        assert(cJSON_IsObject(totals) && cJSON_GetArraySize(totals) == 7);
+        assert(cJSON_GetObjectItemCaseSensitive(totals, "server_cancelled")->valuedouble == UINT32_MAX);
+        assert(cJSON_GetObjectItemCaseSensitive(totals, "link_errors")->valueint == 7);
         assert(!cJSON_GetObjectItemCaseSensitive(obj, "video_mode"));
         for (size_t i = 0; i < count; ++i) {
             cJSON *value = cJSON_GetObjectItemCaseSensitive(obj, names[i]);

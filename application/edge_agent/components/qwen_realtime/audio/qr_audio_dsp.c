@@ -133,7 +133,7 @@ bool qr_mic_preroll(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, size_t incoming,
     }
     // Wall time is independent of how many frames arrived (e.g. a blocked AEC).
     if (gate->tool_pending || gate->listen_since <= 0 || now < gate->listen_since ||
-        now - gate->listen_since >= QR_UPLINK_FRAMES * 32000 ||
+        now - gate->listen_since >= QR_WAKE_FRAMES * 32000 ||
         incoming > uplink->capacity - uplink->count) {
         qr_mic_abort_preroll(gate, uplink);
         return false;
@@ -144,7 +144,7 @@ bool qr_mic_preroll(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, size_t incoming,
 bool qr_mic_promote(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, int64_t now)
 {
     if (gate->mode == QR_MIC_WAKING) {
-        gate->mode = QR_MIC_HOLD; // Keep the cue and every protection in progress.
+        gate->mode = QR_MIC_HOLD; // Keep the DMA drain and echo guard in progress.
         return true;
     }
     if (!qr_mic_preroll(gate, uplink, 0, now)) {
@@ -592,6 +592,19 @@ static bool possible_speech(const int16_t *pcm, size_t n)
     }
     // Wide 32 ms voiced band. Reject mains hum, DC and high-frequency hiss.
     return crossings >= 5 && crossings <= 160;
+}
+
+void qr_wake_probe_frame(qr_wake_probe_t *probe, const int16_t *pcm, size_t n)
+{
+    if (!probe->active || probe->continuing) return;
+    bool voiced = possible_speech(pcm, n);
+    probe->continuing = voiced && probe->voiced;
+    probe->voiced = voiced;
+    if (voiced) {
+        probe->quiet_frames = 0;
+    } else if (probe->quiet_frames < QR_WAKE_QUIET_FRAMES) {
+        ++probe->quiet_frames;
+    }
 }
 
 bool qr_mic_interrupting(const qr_mic_gate_t *gate)

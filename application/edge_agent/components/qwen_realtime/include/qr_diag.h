@@ -24,7 +24,7 @@ typedef enum {
 /* Elapsed software intervals. The maxima can belong to different turns.
  * None of these timestamps measures acoustic onset at the speaker. */
 typedef enum {
-    QR_TIMING_CUE,    // Local wake hit to first cue I2S block, possibly before WSS is ready.
+    QR_TIMING_CUE,    // Local wake hit to first cloud PCM block submitted to I2S.
     QR_TIMING_REPLY,  // Server speech end to first response audio event.
     QR_TIMING_BUFFER, // PCM enqueue to first response block submitted to I2S.
     QR_TIMING_STOP,   // Local interrupt hit to PA mute request.
@@ -51,8 +51,21 @@ typedef struct {
     uint32_t max_stop_ms;
 } qr_diag_t;
 
+/* Boot-lifetime saturating counters. No persistent storage or content. */
+typedef struct {
+    uint32_t local_interrupts;
+    uint32_t vad_interrupts;
+    uint32_t stalls;
+    uint32_t overflows;
+    uint32_t server_cancelled;
+    uint32_t server_incomplete;
+    uint32_t link_errors; // Network or reply failure while QR_WAKE_READY.
+} qr_interrupt_totals_t;
+
 /* Snapshot of completed reporting intervals, retained through local sleep. */
 void qr_diag_get(qr_diag_t *out);
+void qr_diag_snapshot(qr_diag_t *out, qr_interrupt_totals_t *totals);
+void qr_diag_server_stop(bool incomplete);
 
 /* RX owns the wake/connection lifecycle. Report each interval once, after
  * releasing audio locks and before the next wake. Times are milliseconds. */
@@ -61,7 +74,7 @@ void qr_diag_issue(qr_issue_t issue);
 void qr_diag_end(bool by_tool);
 void qr_diag_connected(uint32_t output_hz);
 void qr_diag_turn(uint32_t max_gap_ms, bool vad_interrupted);
-/* One report per observed interval. CUE may precede the first connection.
+/* One report per observed interval. CUE records the first cloud playback per wake.
  * Every other interval requires a ready session. Each STOP increments local_interrupts.
  * Times round up to milliseconds, 0 on the wire means no observation. */
 void qr_diag_timing(qr_timing_t kind, uint32_t elapsed_ms);

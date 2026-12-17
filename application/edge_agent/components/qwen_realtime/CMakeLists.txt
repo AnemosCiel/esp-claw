@@ -25,6 +25,7 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
         DEPENDS "${pack_script}" "${sr_dir}/model/pack_model.py" "${sr_dir}/LICENSE" ${wake_files}
         VERBATIM)
     target_add_binary_data(${COMPONENT_LIB} "${wake_bin}" BINARY)
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/audio/qr_wake_input.pcm" BINARY ALIGN 4)
 
     if(QR_WAKE_PROBE)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE QR_WAKE_PROBE=1)

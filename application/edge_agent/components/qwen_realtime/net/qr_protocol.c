@@ -129,16 +129,37 @@ void qr_session_reset(qr_session_t *s)
 bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                        const qr_profile_t *profile)
 {
-    return qr_session_update_context(dst, cap, model, voice, vad, profile, NULL, NULL);
+    return qr_session_update_context(dst, cap, model, voice, vad, profile, NULL, NULL, false);
+}
+
+static const char *turn_detection(const char *vad)
+{
+    if (vad && !strcmp(vad, "semantic_vad")) {
+        return "{\"type\":\"semantic_vad\",\"silence_duration_ms\":800}";
+    }
+    if (vad && !strcmp(vad, "server_vad")) {
+        return "{\"type\":\"server_vad\",\"silence_duration_ms\":650}";
+    }
+    return NULL;
+}
+
+bool qr_restore_vad(char *dst, size_t cap, const char *vad)
+{
+    const char *detection = turn_detection(vad);
+    if (!dst || !cap || !detection) {
+        return false;
+    }
+    int n = snprintf(dst, cap, "{\"type\":\"session.update\",\"session\":{\"turn_detection\":%s}}", detection);
+    return n > 0 && (size_t)n < cap;
 }
 
 bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                                const qr_profile_t *profile,
-                               const char *prior_user, const char *prior_reply)
+                               const char *prior_user, const char *prior_reply, bool manual)
 {
     if (!dst || !cap || !model || strcmp(model, QR_DEFAULT_MODEL) || !voice ||
         (strcmp(voice, "Momo") && strcmp(voice, "Tina") && strcmp(voice, "Cici")) ||
-        !vad || (strcmp(vad, "server_vad") && strcmp(vad, "semantic_vad"))) {
+        !turn_detection(vad)) {
         return false;
     }
     static const char prefix[] = "{\"type\":\"session.update\",\"session\":{\"instructions\":";
@@ -165,9 +186,6 @@ bool qr_session_update_context(char *dst, size_t cap, const char *model, const c
         "\"green\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
         "\"blue\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}},"
         "\"required\":[\"red\",\"green\",\"blue\"]}}}]";
-    // Keep legacy acoustic VAD timing. Give semantic turns on 3.8 the
-    // documented 800 ms silence interval for hesitations in conversation.
-    int silence_ms = !strcmp(vad, "semantic_vad") ? 800 : 650;
     int n = snprintf(dst, cap,
                      ",\"tools\":%s,"
                      "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
@@ -175,8 +193,8 @@ bool qr_session_update_context(char *dst, size_t cap, const char *model, const c
                      "\"sample_format\":\"s16le\",\"channels\":1,\"packing\":\"interleaved\",\"channel_layout\":\"mono\"}},"
                      "\"output\":{\"voice\":\"%s\",\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
                      "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},"
-                     "\"turn_detection\":{\"type\":\"%s\",\"silence_duration_ms\":%d}}}",
-                     tools, voice, voice, QR_OUTPUT_HZ, vad, silence_ms);
+                     "\"turn_detection\":%s}}",
+                     tools, voice, voice, QR_OUTPUT_HZ, manual ? "null" : turn_detection(vad));
     return n > 0 && (size_t)n < cap;
 }
 
@@ -489,6 +507,7 @@ static qr_action_t server_error(const cJSON *root)
 bool qr_session_interrupt(qr_session_t *s)
 {
     bool cancel = s->active;
+    s->wake_response = false;
     s->followup = (qr_followup_t){0};
     s->has_audio = false;
     s->active = false;
@@ -516,7 +535,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         // A stale response must not consume the new speaker's turn.
         if ((s->speaking && s->speech_id[0]) || s->wait_for_speech ||
             ((s->input_blocked || s->followup.hold_uplink) &&
-             !s->user_turn && !s->awaiting_reply)) {
+             !s->user_turn && !s->awaiting_reply && !s->wake_response)) {
             return QR_IGNORE;
         }
         const unsigned history = sizeof(s->recent_responses) / sizeof(s->recent_responses[0]);
@@ -528,6 +547,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         strcpy(s->recent_responses[s->next_response], id);
         s->next_response = (s->next_response + 1) % history;
         strcpy(s->response_id, id);
+        s->wake_response = false;
         s->active = true;
         s->speaking = false;
         s->audio_finished = false;
@@ -569,8 +589,18 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         if (equals(status, "failed")) {
             return QR_SERVER_ERROR;
         }
-        if (equals(status, "canceled") || equals(status, "cancelled") || equals(status, "incomplete")) {
+        bool incomplete = equals(status, "incomplete");
+        if (equals(status, "canceled") || equals(status, "cancelled") || incomplete) {
+            event->server_stop = incomplete ? QR_STOP_INCOMPLETE : QR_STOP_CANCELLED;
             s->followup = (qr_followup_t){.terminal = true};
+            s->call_count = 0;
+            // Drain only a known length limit. Ambiguous, filtered and
+            // cancelled responses must stop immediately, even after audio.done.
+            const cJSON *details = cJSON_GetObjectItemCaseSensitive(response, "status_details");
+            if (incomplete && s->has_audio && unique_fields(details) &&
+                equals(field(details, "reason"), "max_output_tokens")) {
+                return s->audio_finished ? QR_IGNORE : QR_FINISH;
+            }
             s->has_audio = false;
             return QR_MUTE;
         }
@@ -668,6 +698,12 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         s->updated = true;
         s->phase = QR_READY;
         return QR_ENABLE;
+    }
+    if (s->phase == QR_WAIT_WAKE_COMMIT && equals(type, "input_audio_buffer.committed")) {
+        // Manual input has no trusted VAD edges. Do not grant a user turn,
+        // accept its transcript, or shorten the original listening window.
+        s->phase = QR_READY;
+        return QR_WAKE_COMMITTED;
     }
     if (s->phase != QR_READY) {
         return QR_IGNORE;

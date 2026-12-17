@@ -96,6 +96,11 @@ void qr_persona_settle(qr_persona_t *p, const qr_session_t *s, bool drained)
 
 bool qr_persona_update(qr_persona_t *p, const qr_config_t *cfg, char *dst, size_t cap)
 {
+    return qr_persona_prepare(p, cfg, dst, cap, false);
+}
+
+bool qr_persona_prepare(qr_persona_t *p, const qr_config_t *cfg, char *dst, size_t cap, bool manual)
+{
     // Reconnect with the same snapshot and confirmed edits. Never carry an
     // unfinished turn across sockets or reload a different active person.
     qr_persona_settle(p, NULL, false);
@@ -104,11 +109,11 @@ bool qr_persona_update(qr_persona_t *p, const qr_config_t *cfg, char *dst, size_
             // Never sacrifice the profile or its edit permissions for optional history.
             if (p->prior.user[0] && p->prior.reply[0] &&
                 qr_session_update_context(dst, cap, cfg->model, cfg->voice, cfg->vad_mode,
-                                          &p->profile, p->prior.user, p->prior.reply)) {
+                                          &p->profile, p->prior.user, p->prior.reply, manual)) {
                 return true;
             }
-            if (qr_session_update(dst, cap, cfg->model, cfg->voice, cfg->vad_mode,
-                                  &p->profile)) {
+            if (qr_session_update_context(dst, cap, cfg->model, cfg->voice, cfg->vad_mode,
+                                          &p->profile, NULL, NULL, manual)) {
                 return true;
             }
         }
@@ -116,7 +121,7 @@ bool qr_persona_update(qr_persona_t *p, const qr_config_t *cfg, char *dst, size_
         // personal context or write access, including on subsequent retries.
         memset(p, 0, sizeof(*p));
     }
-    return qr_session_update(dst, cap, cfg->model, cfg->voice, cfg->vad_mode, NULL);
+    return qr_session_update_context(dst, cap, cfg->model, cfg->voice, cfg->vad_mode, NULL, NULL, NULL, manual);
 }
 
 qr_profile_result_t qr_persona_close(qr_persona_t *p)
@@ -205,6 +210,7 @@ size_t qr_persona_instructions_context(char *dst, size_t cap, const char *voice,
         "表达服从底色、关系、当下情绪和边界。此刻的语气是";
     static const char rules[] =
         "像当面聊天，用自然中文，通常一两句，不必总反问。不复读、不念动作、旁白或工具名。"
+        "对方只喊大小姐时，按此刻的性格和语气自然应一声，简短有变化，不复述名字、不套模板、不用工具。连着说了事情就直接回应正事。"
         "对方犹豫、嗯、哦时留点空，不抢话、不硬找话题。倾诉时先听，不急着给建议。"
         "被打断就接对方的新话，不重复确认，等对方说继续再接着讲。"
         "只按当下意图用工具。结合整句话和上下文判断是否在向你道别，比如我先去忙了、先聊到这、晚安、拜拜，"

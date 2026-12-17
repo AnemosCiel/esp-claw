@@ -629,6 +629,87 @@ static void receive(qr_session_t *s, const char *json, qr_action_t action, const
     qr_event_free(&e);
 }
 
+static void wake_greeting(void)
+{
+    CHECK(qr_session_update_context(message, QR_UPDATE_CAP, QR_DEFAULT_MODEL, "Tina", "server_vad",
+                                    NULL, NULL, NULL, true));
+    cJSON *root = cJSON_Parse(message);
+    CHECK(cJSON_IsNull(ITEM(ITEM(root, "session"), "turn_detection")));
+    ASSERT_STR(ITEM(root, "session"), "voice", "Tina");
+    CHECK(strstr(message, "只喊大小姐") && strstr(message, "直接回应正事"));
+    cJSON_Delete(root);
+    CHECK(qr_restore_vad(message, QR_UPDATE_CAP, "server_vad") && strstr(message, "650"));
+    CHECK(qr_restore_vad(message, QR_UPDATE_CAP, "semantic_vad") && strstr(message, "800"));
+    CHECK(!qr_restore_vad(message, QR_UPDATE_CAP, "manual"));
+
+    qr_session_t s = {.phase = QR_WAIT_WAKE_COMMIT, .input_blocked = true, .updated = true};
+    qr_dialog_t d;
+    qr_dialog_wake(&d, 100);
+    const char *committed = "{\"type\":\"input_audio_buffer.committed\",\"item_id\":\"wake\"}";
+    const char *created = "{\"type\":\"response.created\",\"response\":{\"id\":\"g\"}}";
+    receive(&s, created, QR_IGNORE, NULL);
+    receive(&s, "{\"type\":\"input_audio_buffer.speech_started\"}", QR_IGNORE, NULL);
+    receive(&s, committed, QR_WAKE_COMMITTED, NULL);
+    receive(&s, committed, QR_IGNORE, NULL);
+    s.wake_response = true;
+    receive(&s, created, QR_BEGIN, NULL);
+    receive(&s, "{\"type\":\"session.updated\"}", QR_IGNORE, NULL);
+    CHECK(!s.wake_response && !s.tools_allowed && !s.user_turn);
+    receive(&s, "{\"type\":\"conversation.item.input_audio_transcription.completed\","
+                "\"item_id\":\"wake\",\"transcript\":\"请记住\"}", QR_IGNORE, NULL);
+    receive(&s, "{\"type\":\"response.function_call_arguments.done\",\"response_id\":\"g\","
+                "\"call_id\":\"ignored\",\"name\":\"end_conversation\",\"arguments\":\"{}\"}", QR_IGNORE, NULL);
+    receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"g\",\"delta\":\"AQA=\"}", QR_AUDIO, "AQA=");
+    receive(&s, "{\"type\":\"response.done\",\"response\":{\"id\":\"g\",\"status\":\"completed\"}}", QR_FINISH, NULL);
+    qr_dialog_settle(&d, &s, true, 200);
+    CHECK(!s.call_count && s.asr == QR_ASR_NONE && !d.followup_deadline_us);
+    s.input_blocked = false;
+    receive(&s, "{\"type\":\"input_audio_buffer.speech_started\"}", QR_MUTE, NULL);
+    receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\"}", QR_SPEECH_END, NULL);
+    receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"u\"}}", QR_BEGIN, NULL);
+    CHECK(s.tools_allowed);
+
+    qr_session_reset(&s);
+    s.phase = QR_READY;
+    s.wake_response = true;
+    s.input_blocked = true;
+    receive(&s, created, QR_BEGIN, NULL);
+    CHECK(qr_session_interrupt(&s) && !s.wake_response);
+    receive(&s, created, QR_IGNORE, NULL);
+    s.input_blocked = false;
+    receive(&s, "{\"type\":\"input_audio_buffer.speech_started\"}", QR_MUTE, NULL);
+    receive(&s, "{\"type\":\"input_audio_buffer.speech_stopped\"}", QR_SPEECH_END, NULL);
+    receive(&s, created, QR_IGNORE, NULL);
+    CHECK(s.user_turn);
+}
+
+static void server_stops(void)
+{
+    const char *reasons[] = {"max_output_tokens", "max_output_tokens", "content_filter", "unknown",
+                             "max_output_tokens", "max_output_tokens", "max_output_tokens"};
+    for (unsigned i = 0; i < 7; ++i) {
+        qr_session_t s = {.phase = QR_READY, .active = true, .tools_allowed = true, .call_count = 1,
+                          .has_audio = i != 4, .audio_finished = i == 1, .asr = QR_ASR_ACCEPTED};
+        strcpy(s.response_id, "r");
+        snprintf(message, sizeof(message), "{\"type\":\"response.done\",\"response\":{\"id\":\"r\","
+                 "\"status\":\"%s\",\"status_details\":{\"reason\":\"%s\"}}}",
+                 i == 5 ? "canceled" : i == 6 ? "cancelled" : "incomplete", reasons[i]);
+        qr_event_t e;
+        qr_action_t action = qr_session_receive(&s, message, strlen(message), &e);
+        CHECK(action == (i == 0 ? QR_FINISH : i == 1 ? QR_IGNORE : QR_MUTE));
+        CHECK(e.server_stop == (i < 5 ? QR_STOP_INCOMPLETE : QR_STOP_CANCELLED));
+        CHECK(!s.tools_allowed && !s.turn_completed && !s.call_count && s.asr == QR_ASR_NONE);
+        qr_event_free(&e);
+        CHECK(qr_session_receive(&s, message, strlen(message), &e) == QR_IGNORE);
+        CHECK(e.server_stop == QR_STOP_NONE);
+        qr_event_free(&e);
+        qr_dialog_t d;
+        qr_dialog_wake(&d, 100);
+        qr_dialog_settle(&d, &s, true, 200);
+        CHECK(!d.followup_deadline_us);
+    }
+}
+
 static void output_rates(void)
 {
     const char *echo16 = "{\"type\":\"session.updated\",\"session\":{\"output_audio_format\":\"pcm\","
@@ -1816,6 +1897,8 @@ int main(void)
     speech_pairing();
     memory_gate();
     memory_lifecycle();
+    wake_greeting();
+    server_stops();
     output_rates();
     protocol();
     inactivity();

@@ -25,6 +25,7 @@ static struct {
     qr_config_t *config;
     qr_audio_handle_t audio;
     qr_diag_t diag;
+    qr_interrupt_totals_t totals;
 } s_service = {
     .lock = portMUX_INITIALIZER_UNLOCKED,
     .state = "standby",
@@ -38,11 +39,25 @@ static uint32_t sat_add(uint32_t total, uint32_t delta)
 
 void qr_diag_get(qr_diag_t *out)
 {
-    if (out) {
-        portENTER_CRITICAL(&s_service.lock);
-        *out = s_service.diag;
-        portEXIT_CRITICAL(&s_service.lock);
+    qr_diag_snapshot(out, NULL);
+}
+
+void qr_diag_snapshot(qr_diag_t *out, qr_interrupt_totals_t *totals)
+{
+    portENTER_CRITICAL(&s_service.lock);
+    if (out) *out = s_service.diag;
+    if (totals) *totals = s_service.totals;
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_diag_server_stop(bool incomplete)
+{
+    portENTER_CRITICAL(&s_service.lock);
+    if (s_service.diag.wake_state == QR_WAKE_READY) {
+        uint32_t *count = incomplete ? &s_service.totals.server_incomplete : &s_service.totals.server_cancelled;
+        *count = sat_add(*count, 1);
     }
+    portEXIT_CRITICAL(&s_service.lock);
 }
 
 void qr_diag_wake(void)
@@ -62,6 +77,11 @@ void qr_diag_issue(qr_issue_t issue)
     qr_diag_t *d = &s_service.diag;
     portENTER_CRITICAL(&s_service.lock);
     if (wake_active(d) && issue > QR_ISSUE_NONE && issue != QR_ISSUE_RESERVED && issue <= QR_ISSUE_ENDPOINT) {
+        if (d->wake_state == QR_WAKE_READY &&
+            (issue == QR_ISSUE_WIFI || issue == QR_ISSUE_DNS || issue == QR_ISSUE_LINK ||
+             issue == QR_ISSUE_REPLY || issue == QR_ISSUE_TX || issue == QR_ISSUE_RX)) {
+            s_service.totals.link_errors = sat_add(s_service.totals.link_errors, 1);
+        }
         d->wake_state = QR_WAKE_PENDING;
         d->last_issue = issue;
     }
@@ -103,7 +123,7 @@ void qr_diag_timing(qr_timing_t kind, uint32_t elapsed_ms)
     uint32_t ms = elapsed_ms ? elapsed_ms : 1; // Zero means unobserved on the wire.
     portENTER_CRITICAL(&s_service.lock);
     if (kind == QR_TIMING_CUE && wake_active(d) && !d->wake_cue_ms) {
-        // Local acknowledgement can overlap the first handshake.
+        // Preserve the first cloud playback latency across reconnects.
         d->wake_cue_ms = ms;
     } else if (d->wake_state == QR_WAKE_READY) {
         uint32_t *peak = NULL;
@@ -116,6 +136,7 @@ void qr_diag_timing(qr_timing_t kind, uint32_t elapsed_ms)
             break;
         case QR_TIMING_STOP:
             d->local_interrupts = sat_add(d->local_interrupts, 1);
+            s_service.totals.local_interrupts = sat_add(s_service.totals.local_interrupts, 1);
             peak = &d->max_stop_ms;
             break;
         default:
@@ -137,6 +158,7 @@ void qr_diag_turn(uint32_t max_gap_ms, bool vad_interrupted)
             d->max_gap_ms = max_gap_ms;
         }
         d->vad_interrupts = sat_add(d->vad_interrupts, vad_interrupted);
+        s_service.totals.vad_interrupts = sat_add(s_service.totals.vad_interrupts, vad_interrupted);
     }
     portEXIT_CRITICAL(&s_service.lock);
 }
@@ -154,6 +176,8 @@ void qr_diag_audio(uint32_t dropped_frames, uint32_t stalls, uint32_t stall_ms,
             d->worst_stall_ms = worst_stall_ms;
         }
         d->overflows = sat_add(d->overflows, overflows);
+        s_service.totals.stalls = sat_add(s_service.totals.stalls, stalls);
+        s_service.totals.overflows = sat_add(s_service.totals.overflows, overflows);
     }
     portEXIT_CRITICAL(&s_service.lock);
 }

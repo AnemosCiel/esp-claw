@@ -34,7 +34,18 @@ static void wipe(void *data, size_t size)
 static bool add_diagnostics(cJSON *root)
 {
     qr_diag_t d = {0};
-    qr_diag_get(&d);
+    qr_interrupt_totals_t totals;
+    qr_diag_snapshot(&d, &totals);
+    cJSON *counts = cJSON_AddObjectToObject(root, "interrupt_totals");
+    if (!counts || !cJSON_AddNumberToObject(counts, "local_interrupts", totals.local_interrupts) ||
+        !cJSON_AddNumberToObject(counts, "vad_interrupts", totals.vad_interrupts) ||
+        !cJSON_AddNumberToObject(counts, "stalls", totals.stalls) ||
+        !cJSON_AddNumberToObject(counts, "overflows", totals.overflows) ||
+        !cJSON_AddNumberToObject(counts, "server_cancelled", totals.server_cancelled) ||
+        !cJSON_AddNumberToObject(counts, "server_incomplete", totals.server_incomplete) ||
+        !cJSON_AddNumberToObject(counts, "link_errors", totals.link_errors)) {
+        return false;
+    }
     cJSON *obj = cJSON_AddObjectToObject(root, "diagnostics");
     return obj && cJSON_AddNumberToObject(obj, "output_hz", d.output_hz) &&
            cJSON_AddNumberToObject(obj, "connections", d.connections) &&

@@ -77,6 +77,25 @@ qr_handoff_t qr_mic_handoff(qr_mic_gate_t *gate, qr_pcm_ring_t *uplink, int64_t 
 // Zero cue time retains the full guard for answers, aborted output and unknown timing.
 int64_t qr_mic_echo_until(int64_t pa_off_us, int64_t last_cue_us, unsigned reference_ms);
 
+// One post-hit decision, independent of PCM expiration during a slow handshake.
+typedef struct {
+    bool active;
+    bool voiced;
+    bool continuing;
+    unsigned quiet_frames;
+} qr_wake_probe_t;
+
+// A fresh HOLD after failed promotion has no PCM backing the old decision.
+// Never arm an inactive probe on a retry.
+static inline void qr_wake_probe_restart(qr_wake_probe_t *probe)
+{
+    if (probe->active) *probe = (qr_wake_probe_t){.active = true};
+}
+
+void qr_wake_probe_frame(qr_wake_probe_t *probe, const int16_t *pcm, size_t n);
+
+enum { QR_WAKE_QUIET_FRAMES = 13, QR_WAKE_FRAMES = 128 }; // 416 ms / 4096 ms at 32 ms per frame.
+
 // The epoch invalidates inference already in progress at an audio discontinuity.
 typedef struct {
     qr_pcm_ring_t ring;

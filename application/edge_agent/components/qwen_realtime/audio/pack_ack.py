@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pack optional official wake/interrupt WAVs as independently seekable IMA blocks."""
+"""Pack optional interruption prompts as independently seekable IMA blocks."""
 
 from bisect import bisect_left
 from pathlib import Path
@@ -8,8 +8,9 @@ import sys
 import wave
 
 
-NAMES = tuple(f"{voice}-{event}.wav" for voice in ("Momo", "Cici", "Tina")
-              for event in ("wake", "interrupt"))
+VOICES = ("Momo", "Cici", "Tina")
+NAMES = tuple(f"{voice}-interrupt.wav" for voice in VOICES)
+ARCHIVED = {f"{voice}-wake.wav" for voice in VOICES}
 FRAME = 256
 MAX_BYTES = 60 * 1024
 STEPS = (
@@ -69,14 +70,15 @@ def encode_block(samples: tuple) -> bytes:
 
 def build(source: Path) -> bytes:
     names = {p.name for p in source.iterdir()} if source.exists() else set()
+    names -= ARCHIVED
     if not names:
         return b"QRA0"
     if names != set(NAMES):
-        raise ValueError("Expected exactly the six official acknowledgement WAV names: " + ", ".join(NAMES))
+        raise ValueError("Expected three official interruption WAVs: " + ", ".join(NAMES))
     clips = [read_pcm(source / name) for name in NAMES]
     if len(set(clips)) != len(clips):
-        raise ValueError("Identical PCM reused across voices or events")
-    package = bytearray(struct.pack("<4s6H", b"QRA1", *(len(clip) for clip in clips)))
+        raise ValueError("Identical PCM reused across voices")
+    package = bytearray(struct.pack("<4s3H", b"QRA2", *(len(clip) for clip in clips)))
     for clip in clips:
         for i in range(0, len(clip), FRAME):
             package.extend(encode_block(clip[i:i + FRAME]))
@@ -90,4 +92,4 @@ if __name__ == "__main__":
     payload = build(directory)
     Path(output).write_bytes(payload)
     print("Acknowledgements: tone fallback" if payload == b"QRA0" else
-          f"Acknowledgements: six clips, {len(payload)} bytes in flash")
+          f"Acknowledgements: three interruption clips, {len(payload)} bytes in flash")

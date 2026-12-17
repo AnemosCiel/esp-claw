@@ -654,7 +654,8 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         check(conversation.textContent === current, 'Ignore the obsolete mode field from older firmware');
       }
       check([text('云端语音打断', 'Cloud voice interruptions'), text('本地打断词触发', 'Local stop phrases'),
-        text('唤醒命中', 'Wake detection'), text('首个音频包', 'first audio packet'),
+        text('唤醒到首段语音提交播放', 'Wake detection → first speech submitted for playback'),
+        text('首个音频包', 'first audio packet'),
         text('音频入队', 'Audio queued'), text('请求关闭功放', 'amplifier mute request'),
         text('请勿相加', 'Do not add')].every((s) => conversation.textContent.includes(s)),
         'Software intervals are labelled separately from acoustic measurements');
@@ -666,7 +667,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       await readSnapshot(empty, { ...latest, wake_state: 1 });
       assert.deepEqual(values(), ['51 ms']);
       check(conversation.textContent.includes(text('正在连接', 'Connecting')),
-        'A local acknowledgement can precede the first connection');
+        'Show the timing reported by older firmware during connection');
       await readSnapshot(diagnostics, { ...latest, local_interrupts: -1,
         wake_cue_ms: 'internal-error', max_reply_ms: 1.5, max_buffer_ms: 4294967296, max_stop_ms: 4294967295 });
       assert.deepEqual(values(), [...expected, '4294967295 ms']);
@@ -869,11 +870,12 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       const choose = (id) => chooseField(voice(), id);
       check(['大小姐', 'Momo', '关机', '就聊到这吧', '等一下', '停一下', '暂停',
         text('8 秒', '8 seconds'), text('3 秒', '3 seconds'),
-        text('30 秒', '30 seconds'), text('云端可能仍在连接', 'cloud may still be connecting'),
+        text('30 秒', '30 seconds'), text('可以直接提问', 'ask your question right away'),
         text('待机和播放时不上传', 'uploads pause in standby and during playback'), '1.28',
-        '在哦', '你说', text('短提示音', 'short tone'), text('蓝色', 'light blue')]
+        text('当前音色自然回应', 'responds naturally in the selected voice'),
+        '你说', text('短提示音', 'short tone'), text('蓝色', 'light blue')]
         .every((s) => main.textContent.includes(s)), 'Wake, cue, interruptions, light and sleep guidance ' + lang);
-      check(!['我在看视频', '恢复连续对话', '一问一答', 'one reply per wake']
+      check(!['在哦', '我在看视频', '恢复连续对话', '一问一答', 'one reply per wake']
         .some((s) => main.textContent.includes(s)), 'No retired mode instructions ' + lang);
       check(!start().disabled && voice().value === 'Tina' && vad().value === 'server_vad',
         'Existing key, voice and VAD preserved');

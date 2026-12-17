@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <string.h>
 
-enum { CLIPS = 6, HEADER = 4 + 2 * CLIPS, FRAME = 256, BLOCK = 132 };
+enum { CLIPS = 3, HEADER = 4 + 2 * CLIPS, FRAME = 256, BLOCK = 132 };
 _Static_assert(HEADER + CLIPS * (19200 / FRAME) * BLOCK <= 60 * 1024, "acknowledgement flash budget");
 
 #ifdef ESP_PLATFORM
@@ -33,17 +33,16 @@ static unsigned read_u16(const uint8_t *p)
 
 static bool find_clip(const char *voice, qr_ack_kind_t kind, clip_t *out, bool validate_blocks)
 {
-    if (!voice || (kind != QR_ACK_WAKE && kind != QR_ACK_INTERRUPT)) return false;
+    if (!voice || kind != QR_ACK_INTERRUPT) return false;
     unsigned slot;
     if (!strcmp(voice, "Momo")) slot = 0;
-    else if (!strcmp(voice, "Cici")) slot = 2;
-    else if (!strcmp(voice, "Tina")) slot = 4;
+    else if (!strcmp(voice, "Cici")) slot = 1;
+    else if (!strcmp(voice, "Tina")) slot = 2;
     else return false;
-    slot += kind;
 
     size_t bytes;
     const uint8_t *blob = ack_blob(&bytes);
-    if (!blob || bytes < HEADER || memcmp(blob, "QRA1", 4)) return false;
+    if (!blob || bytes < HEADER || memcmp(blob, "QRA2", 4)) return false;
     size_t pos = HEADER;
     for (unsigned i = 0; i < CLIPS; ++i) {
         size_t samples = read_u16(blob + 4 + i * 2);

@@ -211,6 +211,8 @@ static void test_diagnostics(void)
     CHECK(snap.wake_state == 2 && snap.last_issue == 2);
     qr_diag_audio(5, 2, 96, 64, 1);
     qr_diag_turn(710, true);
+    qr_diag_server_stop(false);
+    qr_diag_server_stop(true);
     qr_diag_get(&snap);
     CHECK(snap.output_hz == 16000 && snap.connections == 1 && snap.vad_interrupts == 1);
     CHECK(snap.max_gap_ms == 710 && snap.stalls == 2 && snap.stall_ms == 96);
@@ -238,6 +240,11 @@ static void test_diagnostics(void)
     qr_diag_wake();
     qr_diag_get(&snap);
     CHECK(!held && !memcmp(&snap, &pending, sizeof(snap)));
+    qr_interrupt_totals_t totals;
+    qr_diag_server_stop(false); // No ready connection yet.
+    qr_diag_snapshot(&snap, &totals);
+    CHECK(totals.server_cancelled == 1 && totals.server_incomplete == 1 && totals.link_errors == 1);
+    CHECK(totals.vad_interrupts == 2 && totals.stalls == 3 && totals.overflows == 1 && !snap.stalls);
     qr_diag_issue(QR_ISSUE_AUTH);
     qr_diag_connected(16000);
     qr_diag_end(true);
@@ -258,6 +265,8 @@ static void test_diagnostics(void)
     CHECK(snap.dropped_frames == UINT32_MAX && snap.stalls == UINT32_MAX && snap.stall_ms == UINT32_MAX);
     CHECK(snap.overflows == UINT32_MAX && snap.worst_stall_ms == 500 && snap.max_gap_ms == UINT32_MAX);
     CHECK(snap.connections == 1 && !snap.vad_interrupts && !held);
+    qr_diag_snapshot(NULL, &totals);
+    CHECK(totals.stalls == UINT32_MAX && totals.overflows == UINT32_MAX && totals.link_errors == 2);
 }
 
 static void test_timing(void)
