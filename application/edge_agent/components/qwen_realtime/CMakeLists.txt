@@ -12,15 +12,30 @@ else()
 endif()
 
 if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    idf_build_get_property(python PYTHON)
     if(CONFIG_QWEN_REALTIME_ONLY)
         # Share the path registry without linking the full agent runtime.
         set(core_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../../components/claw_modules/claw_core")
         target_sources(${COMPONENT_LIB} PRIVATE "${core_dir}/src/claw_paths.c")
         target_include_directories(${COMPONENT_LIB} PRIVATE "${core_dir}/include")
+        # The component manifest supplies espressif/lua and its public ABI flags.
+        set(skill_dir "${CMAKE_CURRENT_SOURCE_DIR}/lua/skills")
+        set(skill_packer "${CMAKE_CURRENT_SOURCE_DIR}/lua/pack_skills.py")
+        set(skill_header "${CMAKE_CURRENT_BINARY_DIR}/qr_skill_bundle.h")
+        file(GLOB_RECURSE skill_files CONFIGURE_DEPENDS "${skill_dir}/*")
+        # Removing a file must invalidate the bundle even with no newer inputs.
+        set(skill_list "${CMAKE_CURRENT_BINARY_DIR}/qr_skill_inputs.txt")
+        file(GENERATE OUTPUT "${skill_list}" CONTENT "${skill_files}")
+        add_custom_command(OUTPUT "${skill_header}"
+            COMMAND "${python}" -B "${skill_packer}" "${skill_dir}" "${skill_header}"
+            DEPENDS "${skill_packer}" "${skill_list}" ${skill_files}
+            VERBATIM)
+        target_sources(${COMPONENT_LIB} PRIVATE "lua/qr_lua.c" "lua/qr_skills.c" "${skill_header}")
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE QR_SCRIPT_SKILLS=1)
+        target_include_directories(${COMPONENT_LIB} PRIVATE "lua" "${CMAKE_CURRENT_BINARY_DIR}")
     endif()
     # Keep the existing OTA layout. ESP-SR's default model partition is not used.
     idf_component_get_property(sr_dir espressif__esp-sr COMPONENT_DIR)
-    idf_build_get_property(python PYTHON)
     set(wake_bin "${CMAKE_CURRENT_BINARY_DIR}/qr_mn7.z")
     set(pack_script "${CMAKE_CURRENT_SOURCE_DIR}/audio/pack_wake.py")
     file(GLOB wake_files CONFIGURE_DEPENDS

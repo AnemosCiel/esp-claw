@@ -1,4 +1,8 @@
 dependencies:
+  espressif/lua:
+    version: "5.5.1"
+    rules:
+      - if: $CONFIG{QWEN_REALTIME_ONLY} == True
   espressif/esp_codec_dev:
     version: "1.6.2"
     rules:

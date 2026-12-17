@@ -14,7 +14,8 @@ config QWEN_REALTIME_ONLY
     bool "Build only realtime voice and its provisioning portal"
     default y
     help
-        Skip the general agent, Lua, IM, command shell and filesystem images.
+        Skip the general agent, its Lua modules, IM, command shell and
+        filesystem images. Embedded voice skills use an isolated Lua VM.
         Disable this option for the original full Edge Agent application.
 
 config QR_AEC_DELAY_MS

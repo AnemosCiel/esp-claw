@@ -777,6 +777,9 @@ static void run_session(net_t *n)
 #endif
     atomic_store(&n->fault, NET_OK);
     qr_session_reset(&n->buf->session);
+#ifdef QR_SCRIPT_SKILLS
+    n->buf->session.tool_scratch = n->buf->update;
+#endif
 #if CONFIG_QWEN_REALTIME_ONLY
     n->completed_turn = false;
 #endif

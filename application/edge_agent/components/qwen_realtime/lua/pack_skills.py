@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Generate an immutable Qwen function catalog and its matching Lua dispatch table."""
+
+import argparse
+import json
+import re
+import stat
+from pathlib import Path
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def check_path(path, *, directory=False):
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    require(kind(info.st_mode) and not reparse and (directory or info.st_nlink == 1),
+            f"unexpected file type or link: {path}")
+
+
+def read_text(path, limit):
+    check_path(path)
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    require(0 < len(data) <= limit and b"\0" not in data, f"invalid size or NUL: {path}")
+    return data.decode("utf-8").replace("\r\n", "\n")
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "duplicate JSON key")
+    return obj
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def literal(text):
+    # Emit ASCII C source regardless of host compiler code page. Three octal
+    # digits avoid consuming subsequent characters from arbitrary Lua text.
+    return '"' + "".join(chr(c) if 32 <= c <= 126 and c not in b'"\\?'
+                         else f"\\{c:03o}" for c in text.encode()) + '"'
+
+
+def identifier(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,31}", value)
+
+
+def description(text):
+    require(isinstance(text, str) and text.strip() and text.isprintable()
+            and len(text.encode()) <= 240, "invalid description")
+
+
+def parameter(name, spec, required):
+    require(identifier(name) and isinstance(spec, dict), "invalid parameter")
+    fields = set(spec) - {"description"}
+    if "description" in spec:
+        description(spec["description"])
+    kind = spec.get("type")
+    choices = "NULL"
+    if kind == "integer":
+        require(fields == {"type", "minimum", "maximum"}, "need integer bounds")
+        low, high = spec["minimum"], spec["maximum"]
+        require(type(low) is int and type(high) is int and -(2**31) <= low <= high < 2**31,
+                "invalid integer bounds")
+        tag = "QR_LUA_INT"
+    elif kind == "string":
+        values = spec.get("enum")
+        require(fields == {"type", "enum"} and isinstance(values, list)
+                and 1 <= len(values) <= 16 and all(map(identifier, values))
+                and len(set(values)) == len(values), "invalid string enum")
+        low, high = 0, len(values) - 1
+        choices = "(const char *const[]){" + ", ".join(map(literal, values)) + "}"
+        tag = "QR_LUA_STRING"
+    else:
+        require(kind == "boolean" and fields == {"type"}, "invalid parameter type")
+        tag, low, high = "QR_LUA_BOOL", 0, 1
+    return f"{{{literal(name)}, {tag}, {compact(required)}, {low}, {high}, {choices}}}"
+
+
+def package(path):
+    check_path(path, directory=True)
+    require(identifier(path.name), "invalid package id")
+    require({p.name for p in path.iterdir()} == {"SKILL.md", "scripts"}, "invalid package layout")
+    scripts = path / "scripts"
+    check_path(scripts, directory=True)
+    require([p.name for p in scripts.iterdir()] == ["main.lua"], "expected only main.lua")
+    doc = read_text(path / "SKILL.md", 8192)
+    header, separator, body = doc.partition("\n---\n")
+    references = re.findall(r"\{CUR_SKILL_DIR\}[/\\A-Za-z0-9_.-]*", body)
+    require(header.startswith("---\n") and separator and
+            len(re.findall(r"^ {0,3}#[ \t]+\S.*$", body, re.M)) == 1
+            and set(references) == {"{CUR_SKILL_DIR}/scripts/main.lua"} and ".." not in body,
+            "expected JSON frontmatter, one title and local script reference")
+    meta = json.loads(header[4:], object_pairs_hook=unique_object)
+    require(isinstance(meta, dict) and set(meta) == {"name", "description", "realtime"}
+            and meta["name"] == path.name, "invalid skill metadata")
+    description(meta["description"])
+    rt = meta["realtime"]
+    require(isinstance(rt, dict) and set(rt) <= {"allow_light", "parameters"}
+            and type(rt.get("allow_light", False)) is bool, "invalid realtime options")
+    schema = rt.get("parameters")
+    require(isinstance(schema, dict) and set(schema) == {
+        "type", "properties", "required", "additionalProperties"
+    } and schema["type"] == "object" and schema["additionalProperties"] is False,
+            "expected closed object schema")
+    props, required = schema["properties"], schema["required"]
+    require(isinstance(props, dict) and len(props) <= 4 and isinstance(required, list)
+            and all(isinstance(key, str) and key in props for key in required)
+            and len(required) == len(set(required)), "invalid properties or required keys")
+    params = [parameter(k, v, k in required) for k, v in props.items()]
+    source = read_text(scripts / "main.lua", 4096)
+    require(source.strip() and not source.startswith(("\x1b", "\ufeff")), "expected Lua text")
+    item = {"name": "skill_" + path.name, "description": meta["description"]}
+    row = (f'    {{.name = {literal(item["name"])}, .source = {literal(source)}, '
+           f'.allow_light = {compact(rt.get("allow_light", False))}, .count = {len(props)}')
+    if params:
+        row += ", .params = {" + ", ".join(params) + "}"
+    return item, schema, row + "},"
+
+
+def generate(root):
+    check_path(root, directory=True)
+    paths = sorted(root.iterdir())
+    require(1 <= len(paths) <= 16, "expected 1..16 skills")
+    functions = [{
+        "name": "list_skills",
+        "description": "用户询问有哪些本地技能时列出名称和用途。",
+        "parameters": {"type": "object", "properties": {}, "required": [],
+                       "additionalProperties": False},
+    }]
+    catalog, rows = [], ['    {.name = "list_skills"},']
+    for path in paths:
+        try:
+            item, schema, row = package(path)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        functions.append(dict(item, parameters=schema))
+        catalog.append(item)
+        rows.append(row)
+    tools = "".join("," + compact({"type": "function", "function": f}) for f in functions)
+    listing = compact({"ok": True, "skills": catalog})
+    require(len(tools.encode()) <= 4096 and len(listing.encode()) < 1536,
+            "tools or catalog exceeds wire budget")
+    return "\n".join([
+        "// Generated by pack_skills.py. Do not edit.",
+        f"static const char skill_tools[] = {literal(tools)};",
+        f"static const char skill_listing[] = {literal(listing)};",
+        "static const skill_t skills[] = {", *rows, "};", "",
+    ])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input_dir", type=Path)
+    parser.add_argument("output_header", type=Path)
+    cli = parser.parse_args()
+    try:
+        bundle = generate(cli.input_dir)
+        output = cli.output_header
+        require(cli.input_dir.resolve() not in output.resolve().parents,
+                "output must be outside skills")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if output.exists() or output.is_symlink():
+            check_path(output)
+        output.write_bytes(bundle.encode("ascii"))
+    except (ValueError, OSError, RuntimeError) as error:
+        parser.error(str(error))

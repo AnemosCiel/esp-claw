@@ -5,10 +5,18 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "qr_profile.h"
+#ifdef QR_SCRIPT_SKILLS
+#include "qr_skills.h"
+#endif
 
 // Includes a JSON-encoded profile inside the instructions string (up to 4x
 // expansion for quotes/backslashes) and tools.
-enum { QR_MESSAGE_MAX = 64 * 1024, QR_UPDATE_CAP = 8192, QR_CALL_LIMIT = 4, QR_ID_CAP = 96 };
+enum { QR_MESSAGE_MAX = 64 * 1024, QR_CALL_LIMIT = 4, QR_ID_CAP = 96 };
+#ifdef QR_SCRIPT_SKILLS
+enum { QR_UPDATE_CAP = 8192 + 4096 + 512 }; // Tool schemas and persona guidance.
+#else
+enum { QR_UPDATE_CAP = 8192 };
+#endif
 
 // Owned by RX across WSS reconnects. Nothing except a local wake can reopen it.
 typedef struct {
@@ -41,8 +49,11 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
 
 typedef struct {
     char id[QR_ID_CAP];
-    enum { QR_REJECT, QR_LIGHT, QR_END } kind;
+    enum { QR_REJECT, QR_LIGHT, QR_END, QR_SKILL } kind;
     uint8_t red, green, blue;
+#ifdef QR_SCRIPT_SKILLS
+    qr_skill_call_t skill;
+#endif
 } qr_call_t;
 
 // RX-only. The listening policy never retains transcript text.
@@ -74,6 +85,10 @@ typedef struct {
     bool speaking;
     bool user_turn;
     bool tools_allowed;
+#ifdef QR_SCRIPT_SKILLS
+    bool skill_authorized; // Fresh, identified VAD pair, independent of ASR timing.
+    char *tool_scratch; // RX-owned QR_UPDATE_CAP bytes, reused after session setup.
+#endif
     char response_id[QR_ID_CAP];
     char recent_responses[8][QR_ID_CAP];
     unsigned next_response;

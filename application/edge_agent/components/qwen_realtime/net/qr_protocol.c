@@ -185,16 +185,23 @@ bool qr_session_update_context(char *dst, size_t cap, const char *model, const c
         "\"red\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
         "\"green\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
         "\"blue\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}},"
-        "\"required\":[\"red\",\"green\",\"blue\"]}}}]";
+        "\"required\":[\"red\",\"green\",\"blue\"]}}}";
+    const char *extra = "";
+#ifdef QR_SCRIPT_SKILLS
+    extra = qr_skills_tools();
+    if (!extra || extra[0] != ',' || strlen(extra) > 4096) {
+        return false;
+    }
+#endif
     int n = snprintf(dst, cap,
-                     ",\"tools\":%s,"
+                     ",\"tools\":%s%s],"
                      "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
                      "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000,"
                      "\"sample_format\":\"s16le\",\"channels\":1,\"packing\":\"interleaved\",\"channel_layout\":\"mono\"}},"
                      "\"output\":{\"voice\":\"%s\",\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
                      "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},"
                      "\"turn_detection\":%s}}",
-                     tools, voice, voice, QR_OUTPUT_HZ, manual ? "null" : turn_detection(vad));
+                     tools, extra, voice, voice, QR_OUTPUT_HZ, manual ? "null" : turn_detection(vad));
     return n > 0 && (size_t)n < cap;
 }
 
@@ -269,7 +276,7 @@ static bool ends_in_question(const char *text)
     return false;
 }
 
-// Only the two advertised flat schemas are executable. Parse decimal octets
+// Parse decimal octets for the built-in light tool
 // directly so rounding (including underflow to zero) cannot turn invalid JSON
 // numbers into valid colors. Unknown, duplicate and trailing fields all fail.
 static void parse_arguments(qr_call_t *call, const char *name, const char *args)
@@ -289,6 +296,11 @@ static void parse_arguments(qr_call_t *call, const char *name, const char *args)
         return;
     }
     if (!equals(name, "set_light")) {
+#ifdef QR_SCRIPT_SKILLS
+        if (name && qr_skill_parse(name, args, &call->skill)) {
+            call->kind = QR_SKILL;
+        }
+#endif
         return;
     }
     uint8_t *channels[] = {&call->red, &call->green, &call->blue};
@@ -402,8 +414,14 @@ static bool stage_call(qr_session_t *s, const cJSON *item)
         qr_call_t *old = &s->calls[i];
         if (equals(id, old->id)) {
             // The streamed event and final output may contain the same call.
-            if (old->kind != call.kind || old->red != call.red ||
-                old->green != call.green || old->blue != call.blue) {
+            bool same = old->kind == call.kind && old->red == call.red &&
+                        old->green == call.green && old->blue == call.blue;
+#ifdef QR_SCRIPT_SKILLS
+            if (same && call.kind == QR_SKILL) {
+                same = qr_skill_equal(&old->skill, &call.skill);
+            }
+#endif
+            if (!same) {
                 old->kind = QR_REJECT;
             }
             return true;
@@ -448,19 +466,69 @@ static qr_action_t completed_tools(qr_session_t *s, const cJSON *response)
     return s->call_count ? QR_TOOLS : QR_IGNORE;
 }
 
+#ifdef QR_SCRIPT_SKILLS
+static bool dispatch_skill(char *scratch, const qr_call_t *call, bool (*light)(uint8_t, uint8_t, uint8_t),
+                           bool (*send)(void *, const char *, size_t), void *ctx)
+{
+    // RX no longer needs session.update. Keep both JSON layers off the RX stack.
+    enum { REPLY_CAP = QR_UPDATE_CAP - QR_SKILL_OUTPUT_CAP };
+    _Static_assert(REPLY_CAP >= 6 * QR_SKILL_OUTPUT_CAP + QR_ID_CAP + 128, "skill output escaping");
+    if (!scratch) {
+        return false;
+    }
+    char *reply = scratch + QR_SKILL_OUTPUT_CAP;
+    int n = snprintf(reply, REPLY_CAP, "{\"type\":\"conversation.item.create\",\"item\":{"
+                     "\"type\":\"function_call_output\",\"call_id\":\"%s\",\"output\":", call->id);
+    if (n <= 0 || n >= REPLY_CAP - 2) {
+        return false;
+    }
+    // The bridge supplies JSON for both success and execution errors.
+    scratch[0] = '\0';
+    cJSON *output = cJSON_CreateStringReference(scratch);
+    if (!output) {
+        return false;
+    }
+    qr_skill_invoke(&call->skill, light, scratch, QR_SKILL_OUTPUT_CAP);
+    bool encoded = scratch[0] && cJSON_PrintPreallocated(output, reply + n, REPLY_CAP - n - 2, false);
+    cJSON_Delete(output);
+    if (!encoded) {
+        return false;
+    }
+    size_t used = strlen(reply);
+    memcpy(reply + used, "}}", 3);
+    return send(ctx, reply, used + 2);
+}
+#endif
+
 bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t),
                        bool (*send)(void *, const char *, size_t), void *ctx)
 {
-    if (!s->call_count || s->active || !s->tools_allowed) {
+    if (!s->call_count || s->active || !s->tools_allowed || !s->turn_completed) {
         return false;
     }
     s->tools_allowed = false;
     unsigned count = s->call_count;
     s->call_count = 0;
     bool all_ok = true;
+#ifdef QR_SCRIPT_SKILLS
+    bool authorized = s->skill_authorized;
+    s->skill_authorized = false;
+#endif
     for (unsigned i = 0; i < count; ++i) {
         const qr_call_t *call = &s->calls[i];
         const char *result = "{\\\"ok\\\":false,\\\"error\\\":\\\"invalid or repeated request\\\"}";
+#ifdef QR_SCRIPT_SKILLS
+        if (call->kind == QR_SKILL) {
+            all_ok = false; // Only successful built-in lights shorten the listening window.
+            if (authorized) {
+                if (!dispatch_skill(s->tool_scratch, call, light, send, ctx)) {
+                    return false;
+                }
+                continue;
+            }
+            result = "{\\\"ok\\\":false,\\\"error\\\":\\\"fresh voice input required\\\"}";
+        }
+#endif
         if (call->kind == QR_LIGHT) {
             bool ok = light(call->red, call->green, call->blue);
             all_ok &= ok;
@@ -507,6 +575,9 @@ static qr_action_t server_error(const cJSON *root)
 bool qr_session_interrupt(qr_session_t *s)
 {
     bool cancel = s->active;
+#ifdef QR_SCRIPT_SKILLS
+    s->skill_authorized = false;
+#endif
     s->wake_response = false;
     s->followup = (qr_followup_t){0};
     s->has_audio = false;
@@ -556,6 +627,9 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         strcpy(s->recent_responses[s->next_response], id);
         s->next_response = (s->next_response + 1) % history;
         strcpy(s->response_id, id);
+#ifdef QR_SCRIPT_SKILLS
+        s->skill_authorized &= s->user_turn && !s->wake_response && !s->awaiting_reply;
+#endif
         s->wake_response = false;
         s->active = true;
         s->speaking = false;
@@ -736,6 +810,9 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         s->followup = (qr_followup_t){0};
         s->has_audio = false;
         s->asr = fresh ? QR_ASR_STARTED : QR_ASR_NONE;
+#ifdef QR_SCRIPT_SKILLS
+        s->skill_authorized = false;
+#endif
         s->turn_completed = false;
         // VAD owns turn transitions. A late response.cancel has no target
         // response ID and could cancel the next turn or raise a server error.
@@ -761,6 +838,9 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         s->speaking = false;
         bool retracted = cJSON_GetObjectItemCaseSensitive(root, "reason") != NULL;
         s->asr = !retracted && s->asr == QR_ASR_STARTED ? QR_ASR_STOPPED : QR_ASR_NONE;
+#ifdef QR_SCRIPT_SKILLS
+        s->skill_authorized = s->asr == QR_ASR_STOPPED;
+#endif
         s->user_turn = true;
         s->wait_for_speech = false;
         return QR_SPEECH_END;
@@ -773,6 +853,9 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     }
     if (equals(type, "input_audio_buffer.cleared") ||
         (equals(type, "conversation.item.deleted") && equals(field(root, "item_id"), s->speech_id))) {
+#ifdef QR_SCRIPT_SKILLS
+        s->skill_authorized = false;
+#endif
         s->asr = QR_ASR_NONE;
         return QR_IGNORE;
     }

@@ -33,6 +33,10 @@ FULL_UI = FRONTEND / "dist/index.html.gz"
 QR = COMPONENTS / "qwen_realtime"
 TEST = ROOT / "tests/qwen_realtime"
 CJSON = APP / "managed_components/espressif__cjson/cJSON"
+LUA = APP / "managed_components/espressif__lua/lua"
+# VM and auxiliary API only. ldebug implements VM hooks, not the debug library.
+LUA_UNITS = ("lapi lauxlib lcode lctype ldebug ldo ldump lfunc lgc llex lmem lobject "
+             "lopcodes lparser lstate lstring ltable ltm lundump lvm lzio").split()
 ESP_SR = APP / "managed_components/espressif__esp-sr"
 BOARD = "esp32_s31_coreboard1"
 TARGET = "esp32s31"
@@ -207,6 +211,7 @@ def toolchain():
             or defaults.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
             or not (BUILD / "config/sdkconfig.json").exists()
             or not (CJSON / "cJSON.c").exists() or not (BUILD / "CMakeCache.txt").exists()
+            or not (LUA / "lua.h").is_file()
             or not (BUILD / "build.ninja").exists()
             or not active.is_file() or active.read_text(encoding="ascii") != signature):
         active.unlink(missing_ok=True)
@@ -230,6 +235,8 @@ def host_tally(name, result):
         "net": r"net: {} checks PASS",
         "synth": r"synth: {} checks PASS",
         "light": r"light: {} checks PASS",
+        "lua": r"lua: {} checks PASS",
+        "skills": r"skills: {} checks PASS",
     }
     pattern = re.compile(formats[name].format(r"([1-9][0-9]*)/([1-9][0-9]*)"))
     require(not re.search(r"\bFAIL(?:ED|URE)?\b", result, re.I), f"Failure in {name} log")
@@ -241,10 +248,25 @@ def host_tally(name, result):
     return int(match[1])
 
 
+def host_lua(cc, env):
+    # Keep upstream warning policy local to Lua, and mirror the device ABI.
+    output = CI / "lua-objects"
+    output.mkdir(exist_ok=True)
+    stack = read(BUILD / "config/sdkconfig.json")["LUA_MAXSTACK"]
+    flags = ["-DLUA_32BITS=1", "-I", LUA]
+    run("compile_lua_core", [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-function",
+                             *flags, f"-DLUAI_MAXSTACK={stack}", "-c",
+                             *(LUA / f"{unit}.c" for unit in LUA_UNITS)], cwd=output, env=env)
+    return ["-pedantic", *flags, "-I", QR / "lua", QR / "lua/qr_lua.c",
+            *(output / f"{unit}.o" for unit in LUA_UNITS), "-lm"]
+
+
 def host():
     cc = Path(os.getenv("HOST_CC") or "D:/msys64/ucrt64/bin/gcc.exe")
     env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ["PATH"])
     common = [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
+    run("pack_skills", [PY, "-B", QR / "lua/pack_skills.py", QR / "lua/skills", CI / "qr_skill_bundle.h"])
+    lua = host_lua(cc, env)
     config = QR / "config"
     dialogue = ["-pedantic", "-I", QR / "net", "-I", config, "-I", CJSON,
                 QR / "net/qr_protocol.c", QR / "net/qr_persona.c", config / "qr_config.c",
@@ -254,6 +276,8 @@ def host():
         "cache": ["-pedantic", "-I", QR / "audio", "-I", config,
                   QR / "audio/qr_cache.c", QR / "audio/qr_ack.c", config / "qr_profile.c"],
         "light": ["-pedantic", "-I", QR],
+        "lua": lua,
+        "skills": ["-DQR_SCRIPT_SKILLS=1", "-I", CI, *dialogue, QR / "lua/qr_skills.c", *lua],
         "config": ["-pedantic", "-I", config, config / "qr_config.c"],
         "profile": ["-I", TEST / "profile_mocks", *dialogue, config / "qr_profile_nvs.c"],
         "app_config": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME_ONLY=1", "-I", TEST / "app_config_mocks",
@@ -524,19 +548,28 @@ def verify_runtime():
     require({"main", "qwen_realtime", "http_server", "app_config"} <= set(linked),
             "Incomplete runtime link map")
     http_objects = sorted(obj for component, obj in objects if component == "http_server")
-    legacy = [name for name in linked if name.startswith(
+    legacy = [name for name in linked if (COMPAT or name != "espressif__lua") and name.startswith(
         ("app_claw", "cap_", "lua_", "espressif__lua", "claw_core", "claw_manager", "claw_skill",
          "claw_memory", "claw_endpoint", "claw_event_router", "claw_cap", "bt", "esp_ble"))]
     legacy.extend(obj for obj in http_objects if re.match(
         r"http_server_(capabilities|config_api|files|lua|wechat|webim)", obj))
     REPORT["runtime"] = dict(profile=PROFILE, linked_components=linked,
                              http_objects=http_objects, legacy_code=legacy)
+    skill_objects = {("qwen_realtime", name) for name in ("qr_lua.c.obj", "qr_skills.c.obj")}
     if COMPAT:
+        require(skill_objects.isdisjoint(objects), "Realtime Lua in generic runtime")
         require({"app_claw", "claw_core", "espressif__lua", "claw_skill", "cap_llm_config"} <= set(linked),
                 "Incomplete generic runtime")
         require("http_server_webim_api.c.obj" in http_objects, "Missing generic WebIM API")
     else:
         require(not legacy, f"Legacy code in realtime firmware: {legacy}")
+        lua_objects = {obj for component, obj in objects if component == "espressif__lua"}
+        REPORT["runtime"]["lua_objects"] = sorted(lua_objects)
+        require(skill_objects <= objects and
+                {"lapi.c.obj", "lstate.c.obj", "lparser.c.obj", "lvm.c.obj"} <= lua_objects,
+                "Missing realtime Lua interpreter")
+        extra = lua_objects - {f"{unit}.c.obj" for unit in LUA_UNITS}
+        require(not extra, f"Unexpected realtime Lua libraries: {sorted(extra)}")
         require(("main", "realtime_main.c.obj") in objects, "Missing realtime entry point")
     require("http_server_qwen_api.c.obj" in http_objects, "Missing realtime provisioning")
     for obj in ("qr_persona.c.obj", "qr_profile.c.obj", "qr_profile_nvs.c.obj"):
@@ -566,7 +599,9 @@ def realtime_allocation_sizes():
     # the linked RISC-V ELF, not from a host sizeof or source-code estimates.
     from elftools.elf.elffile import ELFFile
 
-    wanted = {"qr_net.c": {"net_t", "buffers_t", "qr_rx_pool_t"}, "qr_audio.c": {"qr_audio"}}
+    wanted = {"qr_net.c": {"net_t", "buffers_t", "qr_rx_pool_t"}, "qr_audio.c": {"qr_audio"},
+              "qr_cache.c": {"bank_t"}, "qr_synth.c": {"render_t"}, "qr_lua.c": {"job_t"}}
+    expected = set.union(*wanted.values())
     sizes = {}
     with (BUILD / "edge_agent.elf").open("rb") as stream:
         elf = ELFFile(stream)
@@ -593,9 +628,9 @@ def realtime_allocation_sizes():
                 size = definition.attributes.get("DW_AT_byte_size")
                 if size:
                     sizes[key] = size.value
-            if len(sizes) == 4:
+            if sizes.keys() == expected:
                 break
-    require(sizes.keys() == set.union(*wanted.values()), f"Incomplete target allocation types: {sizes}")
+    require(sizes.keys() == expected, f"Incomplete target allocation types: {sizes}")
     # Keep the voice path subtotals comparable when provisioning is unavailable.
     # N and W are obtained from DSP libraries at runtime, not from the linker.
     n, w = 512, 512
@@ -607,6 +642,7 @@ def realtime_allocation_sizes():
     internal = {"net_t": sizes["net_t"], "struct qr_audio": sizes["qr_audio"], "rx_stack": 8192}
     resident = {
         "buffers_t": sizes["buffers_t"], "mn7": REPORT["embedded_wake"]["uncompressed_bytes"],
+        "bank_t": sizes["bank_t"],
         "playback_pcm": 2 * 24000 * 16, "uplink_pcm": 2 * 512 * wake_frames, "standby_pcm": 2 * 8000,
         "reference_pcm": 2 * (16000 * delay_ms // 1000 + n + 256), "scratch_pcm": scratch,
         "play_stack": 4096, "mic_stack": 6144, "wake_stack": 12288, "tx_stack": 5120,
@@ -618,7 +654,19 @@ def realtime_allocation_sizes():
         assumptions=dict(aec_feed_N_samples=n, wake_W_samples=w, uplink_allocated_frames=wake_frames, playback_seconds=16,
                          playback_fallback_seconds=12, delay_ms=delay_ms),
         excludes="Voice subtotals exclude static sections, portal stacks, DMA, allocator overhead, "
-                 "task control blocks, queues, network and DSP internals",
+                 "task control blocks, queues, network and DSP internals, background synthesis, "
+                 "overflow clips and Lua skill requests",
+        synthesis_requests=dict(
+            source="qr_synth.c, one background render, separate from voice subtotals",
+            psram_render_bytes=sizes["render_t"], internal_stack_bytes=8192),
+        cache_overflow_requests=dict(
+            source="qr_cache.c, only for clips outside the current voice bank. 132 bytes per 256 samples.",
+            psram_per_clip_limit_bytes=132 * (19200 // 256)),
+        lua_skill_requests=dict(
+            source="qr_lua.c, per invocation, separate from voice subtotals. Excludes allocator overhead.",
+            job_copy="Additional PSRAM for job_t including copied arguments, plus actual script length.",
+            psram_job_bytes=sizes["job_t"], psram_script_copy_limit_bytes=4096,
+            psram_stack_bytes=32 * 1024, psram_heap_limit_bytes=128 * 1024),
         portal_stack_requests=dict(
             source="http_server_core.c and http_server_qwen_tls.c, separate from voice subtotals",
             http_bytes=5120, http_preferred="PSRAM", http_alternative="internal",
