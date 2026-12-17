@@ -316,6 +316,7 @@ def frontend():
 
 def verify_board_defaults(config):
     required = ("CODEC_ES8311_SUPPORT", "QWEN_REALTIME", "ESP_HTTPS_SERVER_ENABLE",
+                "ESP_TLS_CLIENT_SESSION_TICKETS",
                 "MBEDTLS_X509_CRT_WRITE_C", "ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG",
                 "SPIRAM_MODE_OCT", "ESP_WS_CLIENT_SEPARATE_TX_LOCK",
                 "SPIRAM_USE_MALLOC", "SPIRAM_TRY_ALLOCATE_WIFI_LWIP", "MBEDTLS_EXTERNAL_MEM_ALLOC",
@@ -323,7 +324,8 @@ def verify_board_defaults(config):
     generic = ("BT_ENABLED", "ESP_WIFI_NVS_ENABLED")
     realtime = ("QWEN_REALTIME_ONLY", "SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY")
     required += generic if COMPAT else realtime
-    disabled = ("SPIRAM_XIP_FROM_PSRAM",) + (realtime if COMPAT else generic)
+    disabled = ("SPIRAM_XIP_FROM_PSRAM", "ESP_TLS_SERVER_SESSION_TICKETS",
+                "ESP_TLS_INSECURE", "ESP_TLS_SKIP_SERVER_CERT_VERIFY") + (realtime if COMPAT else generic)
     missing = ["CONFIG_" + key for key in required if config.get(key) is not True]
     missing.extend("CONFIG_" + key + "=n" for key in disabled if config.get(key))
     settings = {
@@ -335,7 +337,7 @@ def verify_board_defaults(config):
         "ESP_WIFI_DYNAMIC_RX_BUFFER_NUM": 16,
         "ESP_WIFI_RX_BA_WIN": 12,
         "LWIP_TCP_WND_DEFAULT": 17280,
-        "LWIP_TCP_SND_BUF_DEFAULT": 11520,
+        "LWIP_TCP_SND_BUF_DEFAULT": 17280,
         "LWIP_TCP_RECVMBOX_SIZE": 14,
     }
     missing.extend(f"CONFIG_{key}={value} (got {config.get(key)})"

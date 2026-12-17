@@ -275,6 +275,10 @@ static int qr_wait_socket(int fd, int ms, bool write)
 
 static void transport(void)
 {
+    CHECK(qr_ticket_valid("wss://a/model", "wss://a/model", 300000000, 299999999));
+    CHECK(!qr_ticket_valid("wss://a/model", "wss://a/model", 300000000, 300000000));
+    CHECK(!qr_ticket_valid("wss://a/model", "wss://b/model", 300000000, 1));
+    CHECK(!qr_ticket_valid("wss://a/model", "wss://a/other", 300000000, 1));
     qr_link.io = &io;
     qr_link.tls = &tls;
     qr_link.gate = &gate;

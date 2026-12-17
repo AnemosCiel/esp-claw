@@ -88,6 +88,9 @@ typedef struct {
     qr_session_t session;
     char auth[sizeof(((qr_config_t *)0)->api_key) + 32];
     esp_websocket_client_config_t ws_cfg;
+#if QR_TLS_CACHE
+    char ticket_url[sizeof(((qr_config_t *)0)->ws_url)];
+#endif
 } buffers_t;
 
 typedef struct {
@@ -104,6 +107,10 @@ typedef struct {
     // notification until tx_idle. Destroy joins the callback before pool reuse.
     esp_transport_handle_t ws;
     esp_websocket_client_handle_t client;
+#if QR_TLS_CACHE
+    esp_transport_handle_t cached_tls; // RX only, closed socket, one use.
+    int64_t expires_us;
+#endif
     atomic_int fault;
     atomic_uint max_send_ms;
     atomic_uint pending_packets;
@@ -190,6 +197,10 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *event)
     switch (id) {
     case WEBSOCKET_EVENT_CONNECTED:
         qr_link.deadline_us = 0;
+        ESP_LOGI(TAG, "connect_ms tls=%u ws=%u ticket_attempt=%d cold_retry=%d",
+                 (unsigned)((qr_link.tls_us - qr_link.connect_us) / 1000),
+                 (unsigned)((esp_timer_get_time() - qr_link.tls_us) / 1000),
+                 qr_link.ticket_attempt, qr_link.cold_retry);
         break;
     case WEBSOCKET_EVENT_DATA:
         if (d && atomic_load(&n->fault) == NET_OK) {
@@ -218,6 +229,18 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *event)
     }
 }
 
+#if QR_TLS_CACHE
+static void expire_ticket(net_t *n, bool discard)
+{
+    if (n->cached_tls && (discard || !qr_ticket_valid(n->buf->ticket_url, n->cfg->ws_url,
+                                                     n->expires_us, esp_timer_get_time()))) {
+        esp_transport_destroy(n->cached_tls);
+        n->cached_tls = NULL;
+        n->expires_us = 0;
+    }
+}
+#endif
+
 static bool start_client(net_t *n)
 {
     // IDF 6.1.1 transport_ws includes the entire Upgrade request even in an
@@ -230,15 +253,26 @@ static bool start_client(net_t *n)
         fail(n, NET_LOG);
         return false;
     }
-    qr_link.tls = esp_transport_ssl_init();
+#if QR_TLS_CACHE
+    expire_ticket(n, false);
+    qr_link.tls = n->cached_tls;
+    int64_t ticket_expires = n->cached_tls ? n->expires_us : 0;
+    n->cached_tls = NULL;
+    n->expires_us = 0;
+#endif
+    if (!qr_link.tls) {
+        qr_link.tls = qr_new_tls();
+    }
     if (!qr_link.tls) {
         return false;
     }
-    esp_transport_ssl_crt_bundle_attach(qr_link.tls, esp_crt_bundle_attach);
     qr_link.gate = esp_transport_init();
     if (!qr_link.gate || !qr_tls_bind(&n->fault)) {
         return false;
     }
+#if QR_TLS_CACHE
+    qr_link.ticket_expires = ticket_expires;
+#endif
     n->ws = esp_transport_ws_init(qr_link.gate);
     if (!n->ws || esp_transport_set_default_port(n->ws, 443) != ESP_OK) {
         return false;
@@ -726,6 +760,9 @@ static void wake_failed(net_t *n)
 
 static void run_session(net_t *n)
 {
+#if QR_TLS_CACHE
+    bool first_attempt = n->wake_pending;
+#endif
     atomic_store(&n->fault, NET_OK);
     qr_session_reset(&n->buf->session);
     n->fragment = (qr_fragment_t){0};
@@ -841,6 +878,22 @@ static void run_session(net_t *n)
         esp_transport_destroy(qr_link.gate);
         qr_link.gate = NULL;
     }
+#if QR_TLS_CACHE
+    // WS and TX have exited. The custom gate left the TLS socket open.
+    // SAVE may succeed with NULL. USE checks it and arms cfg.client_session;
+    // never SAVE again on that object, as doing so would invalidate cfg.
+    expire_ticket(n, true);
+    if (first_attempt && qr_link.tls && fault == NET_SLEEP && n->ready_us && !qr_link.redirected &&
+        !qr_link.ticket_expires && !atomic_load(&qr_link.tx_timeout) && !atomic_load(&qr_link.rx_timeout) &&
+        esp_transport_ssl_session_ticket_operation(qr_link.tls, ESP_TRANSPORT_SESSION_TICKET_SAVE) == ESP_OK &&
+        esp_transport_ssl_session_ticket_operation(qr_link.tls, ESP_TRANSPORT_SESSION_TICKET_USE) == ESP_OK &&
+        esp_transport_close(qr_link.tls) == 0) {
+        strcpy(n->buf->ticket_url, n->cfg->ws_url);
+        n->expires_us = esp_timer_get_time() + 5 * 60 * 1000000LL;
+        n->cached_tls = qr_link.tls;
+        qr_link.tls = NULL;
+    }
+#endif
     if (qr_link.tls) {
         esp_transport_destroy(qr_link.tls);
         qr_link.tls = NULL;
@@ -869,7 +922,9 @@ static void rx_worker(void *arg)
             qr_status_set("sleeping", "Say 大小姐 to start");
         }
         while (!qr_audio_take_wake(n->audio, 1000)) {
-            // The audio worker signals a hit. A timeout only re-arms the wait.
+#if QR_TLS_CACHE
+            expire_ticket(n, false);
+#endif
         }
         n->wake_us.taken = esp_timer_get_time();
         qr_audio_connecting(n->audio);
@@ -890,6 +945,9 @@ static void rx_worker(void *arg)
             }
             bool connected = sta_up();
             if (!connected || time(NULL) < 1704067200) { // 2024-01-01 UTC
+#if QR_TLS_CACHE
+                expire_ticket(n, true);
+#endif
                 wake_failed(n);
                 qr_diag_issue(connected ? QR_ISSUE_CLOCK : QR_ISSUE_WIFI);
                 qr_status_set("standby", connected ? "Waiting for clock synchronization" : "Waiting for Wi-Fi");
@@ -924,6 +982,9 @@ static void rx_worker(void *arg)
             retry_at = esp_timer_get_time() + delay_sec * 1000000LL;
         }
         wake_failed(n);
+#if QR_TLS_CACHE
+        if (n->keep_error) expire_ticket(n, true);
+#endif
         // run_session has already joined TX and destroyed the WS client.
         // No callback can enqueue a slot or finish a fragment past this point.
         n->incoming = NULL;

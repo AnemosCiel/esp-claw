@@ -10,5 +10,11 @@ const int16_t *qr_wake_input(size_t *samples)
 {
     if (!samples) return NULL;
     *samples = wake_end - wake_start;
+    // Only this 16 kHz clip has verified quiet margins outside [48, 800) ms.
+    enum { CLIP_SAMPLES = 13312, FIRST = 48 * 16, END = 800 * 16 };
+    if (*samples == CLIP_SAMPLES) {
+        *samples = END - FIRST;
+        return wake_start + FIRST;
+    }
     return wake_start;
 }

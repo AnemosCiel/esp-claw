@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <string.h>
 #include "qr_retry.h"
 
 #ifdef ESP_PLATFORM
@@ -13,6 +14,8 @@
 #include "esp_timer.h"
 #include "esp_tls.h"
 #include "esp_transport.h"
+#include "esp_transport_ssl.h"
+#include "esp_crt_bundle.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -39,6 +42,18 @@ static int qr_wait_socket(int fd, int ms, bool write)
 }
 #endif
 
+#if defined(CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS) && defined(CONFIG_MBEDTLS_SSL_PROTO_TLS1_2) && \
+    !defined(CONFIG_MBEDTLS_SSL_PROTO_TLS1_3)
+#define QR_TLS_CACHE 1
+#else
+#define QR_TLS_CACHE 0
+#endif
+
+static inline bool qr_ticket_valid(const char *saved, const char *url, int64_t expires, int64_t now)
+{
+    return now < expires && !strcmp(saved, url);
+}
+
 // qr_net_start reserves one service until reboot. IDF 6.1.1 CLOSE directly
 // interprets the WS parent's context as a native TLS context. Keep application
 // state out of that slot and never own or cast the borrowed TLS context.
@@ -51,6 +66,10 @@ typedef struct {
     atomic_bool tx_pending;     // exclusive mbedTLS retry, even while select is unlocked
     int64_t tx_deadline_us;     // WS TX lock serializes poll -> header -> optional payload
     bool attempted;             // WebSocket task only
+    bool ticket_attempt;
+    bool cold_retry;
+    int64_t ticket_expires;
+    int64_t connect_us, tls_us;
     bool redirected;
     bool nodelay;
     atomic_bool tx_timeout;
@@ -60,6 +79,35 @@ typedef struct {
 } qr_transport_t;
 
 static qr_transport_t qr_link;
+
+#ifdef ESP_PLATFORM
+static esp_transport_handle_t qr_new_tls(void)
+{
+    esp_transport_handle_t tls = esp_transport_ssl_init();
+    if (tls) {
+        esp_transport_ssl_crt_bundle_attach(tls, esp_crt_bundle_attach);
+    }
+    return tls;
+}
+#endif
+
+#if QR_TLS_CACHE
+// Only inside the first connect callback, before Upgrade or any WS writes.
+// The gate borrows the native context, so replace it before freeing the old one.
+static bool qr_replace_tls(void)
+{
+    esp_transport_handle_t fresh = qr_new_tls();
+    if (!fresh) return false;
+    void *ctx = esp_transport_get_context_data(fresh);
+    if (!ctx || esp_transport_set_context_data(qr_link.gate, ctx) != ESP_OK) {
+        esp_transport_destroy(fresh);
+        return false;
+    }
+    esp_transport_destroy(qr_link.tls);
+    qr_link.tls = fresh;
+    return true;
+}
+#endif
 
 static int qr_connect_once(esp_transport_handle_t t, const char *host, int port, int timeout)
 {
@@ -72,7 +120,33 @@ static int qr_connect_once(esp_transport_handle_t t, const char *host, int port,
         return -1;
     }
     qr_link.attempted = true;
-    if (esp_transport_connect(qr_link.tls, host, port, timeout) < 0) {
+    qr_link.connect_us = esp_timer_get_time();
+#if QR_TLS_CACHE
+    if (qr_link.ticket_expires && qr_link.connect_us >= qr_link.ticket_expires) {
+        if (!qr_replace_tls()) return -1;
+    } else {
+        qr_link.ticket_attempt = qr_link.ticket_expires != 0;
+    }
+#endif
+    int result = esp_transport_connect(qr_link.tls, host, port, timeout);
+#if QR_TLS_CACHE
+    if (result < 0 && qr_link.ticket_attempt && timeout > 0) {
+        esp_tls_error_handle_t err = esp_transport_get_error_handle(qr_link.tls);
+        int64_t deadline = qr_link.connect_us + (int64_t)timeout * 1000;
+        // set_session can fail without setting an ESP error in IDF 6.1.1.
+        if (err && !err->esp_tls_flags && (err->last_error == ESP_OK ||
+            err->last_error == ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED) &&
+            !atomic_load(&qr_link.stopped) && esp_timer_get_time() < deadline && qr_replace_tls()) {
+            int left = (int)((deadline - esp_timer_get_time()) / 1000);
+            if (left > 0 && !atomic_load(&qr_link.stopped)) {
+                qr_link.cold_retry = true;
+                result = esp_transport_connect(qr_link.tls, host, port, left);
+            }
+        }
+    }
+#endif
+    qr_link.tls_us = esp_timer_get_time();
+    if (result < 0) {
         // IDF copies the connect error into the TLS foundation. The custom
         // gate has no foundation, so the later WS event loses this detail.
         esp_tls_error_handle_t error = esp_transport_get_error_handle(qr_link.tls);
@@ -249,6 +323,8 @@ static int qr_tls_close(esp_transport_handle_t t)
 
 static void qr_tls_reset_observations(void)
 {
+    qr_link.ticket_expires = 0;
+    qr_link.ticket_attempt = qr_link.cold_retry = false;
     qr_link.nodelay = false;
     atomic_store(&qr_link.rx_timeout, false);
     atomic_store(&qr_link.tx_timeout, false);
