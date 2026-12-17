@@ -6,6 +6,11 @@
 #include "qr_synth_protocol.h"
 
 static unsigned checks;
+// The shared protocol links the persona module. A background voice render
+// must not load or update the user's local profile, even on failure.
+qr_profile_result_t qr_profile_load(qr_profile_t *p) { (void)p; abort(); }
+qr_profile_result_t qr_profile_save(qr_profile_t *p) { (void)p; abort(); }
+
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); \
     exit(EXIT_FAILURE); } ++checks; } while (0)
 

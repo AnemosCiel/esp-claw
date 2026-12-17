@@ -95,10 +95,9 @@ static void finish(qr_action_t expected)
     receive(json, expected);
 }
 
-static void execute(const char *id, bool success)
+static void dispatch(const char *id, bool success)
 {
     unsigned before = replies;
-    finish(QR_TOOLS);
     CHECK(qr_dispatch_tools(&session, light, capture, (void *)id));
     CHECK(!qr_dispatch_tools(&session, light, capture, (void *)id));
     CHECK(replies == before + 1 && resumes == replies && !session.followup.light_ok);
@@ -106,29 +105,53 @@ static void execute(const char *id, bool success)
     if (!success) CHECK(cJSON_IsString(GET(output, "error")));
 }
 
-static void check_tools(void)
+static void execute(const char *id, bool success)
+{
+    finish(QR_TOOLS);
+    dispatch(id, success);
+}
+
+static const char *unique_description(const cJSON *items, const char *name, bool tools)
+{
+    const cJSON *item;
+    const char *description = NULL;
+    cJSON_ArrayForEach(item, items) {
+        const cJSON *entry = tools ? GET(item, "function") : item;
+        const char *key = cJSON_GetStringValue(GET(entry, "name"));
+        if (key && !strcmp(key, name)) {
+            CHECK(!description);
+            description = cJSON_GetStringValue(GET(entry, "description"));
+            CHECK(description && *description);
+        }
+    }
+    CHECK(description);
+    return description;
+}
+
+static void check_tools(const cJSON *catalog)
 {
     CHECK(qr_session_update(scratch, sizeof(scratch), QR_DEFAULT_MODEL, "Tina", "server_vad", NULL));
     cJSON *update = cJSON_ParseWithOpts(scratch, NULL, true);
     cJSON *tools = GET(GET(update, "session"), "tools");
     const char *names[] = {"set_light", "end_conversation", "list_skills", "skill_light_scene",
                            "skill_device_status", "skill_local_time"};
-    CHECK(cJSON_GetArraySize(tools) == 6);
-    for (unsigned i = 0; i < 6; ++i) {
-        const cJSON *tool;
-        unsigned matches = 0;
-        cJSON_ArrayForEach(tool, tools) {
-            cJSON *name = GET(GET(tool, "function"), "name");
-            if (cJSON_IsString(name) && !strcmp(name->valuestring, names[i])) ++matches;
-        }
-        CHECK(matches == 1);
+    CHECK(cJSON_IsArray(catalog) && cJSON_IsArray(tools));
+    // Only set_light, end_conversation and list_skills live outside the catalog.
+    CHECK(cJSON_GetArraySize(tools) == cJSON_GetArraySize(catalog) + 3);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        unique_description(tools, names[i], true);
+    }
+    const cJSON *skill;
+    cJSON_ArrayForEach(skill, catalog) {
+        const char *name = cJSON_GetStringValue(GET(skill, "name"));
+        CHECK(name && !strncmp(name, "skill_", 6) && name[6]);
+        CHECK(!strcmp(unique_description(tools, name, true), unique_description(catalog, name, false)));
     }
     cJSON_Delete(update);
 }
 
 int main(void)
 {
-    check_tools();
     qr_session_reset(&session);
     session.phase = QR_READY;
     session.tool_scratch = scratch;
@@ -141,7 +164,7 @@ int main(void)
     begin("ask", false);
     stage("list", "list_skills", "{}");
     execute("list", true);
-    CHECK(cJSON_GetArraySize(GET(output, "skills")) == 3);
+    check_tools(GET(output, "skills"));
     receive("{\"type\":\"response.created\",\"response\":{\"id\":\"follow\"}}", QR_BEGIN);
     stage("follow", "skill_light_scene", scene);
     finish(QR_FINISH);
@@ -188,8 +211,12 @@ int main(void)
     CHECK(!qr_dispatch_tools(&session, light, capture, NULL) && lights == 1);
 
     begin("status", false);
-    stage("status", "skill_device_status", "{}");
-    execute("status", true);
+    char done[384];
+    snprintf(done, sizeof(done), "{\"type\":\"response.done\",\"response\":{\"id\":\"%s\","
+             "\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"status\","
+             "\"name\":\"skill_device_status\",\"arguments\":\"{}\"}]}}", session.response_id);
+    receive(done, QR_TOOLS);
+    dispatch("status", true);
     CHECK(cJSON_IsString(GET(output, "result")) && strstr(GET(output, "result")->valuestring, "PSRAM"));
     begin("time", false);
     stage("time", "skill_local_time", "{}");

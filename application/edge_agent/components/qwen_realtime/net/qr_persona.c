@@ -221,7 +221,8 @@ size_t qr_persona_instructions_context(char *dst, size_t cap, const char *voice,
         "关灯只调用set_light，三个分量都为零。"
         "调色时把要求转换为RGB，调用set_light并根据结果简短回应。"
 #ifdef QR_SCRIPT_SKILLS
-        "问有哪些本地技能时调用list_skills。具体请求按语义直接选对应的skill_*，无需先查列表。"
+        "问你会什么、有哪些功能或技能时调用list_skills，按清单介绍本地技能，也可提及聊天、控灯等基本功能。"
+        "普通开关灯和调色用set_light，灯光场景用skill_light_scene。具体请求按语义直接选对应工具，无需先查列表。"
         "只按工具返回的结果简短回答，失败或无法确认时如实说明，不编造。"
 #endif
         "只在相关时自然参考背景，不主动复述档案，不透露他人隐私。不得捏造共同经历，"
