@@ -21,13 +21,19 @@ bool qr_audio_faulted(qr_audio_handle_t audio);
 /** Single RX waiter, up to 1000 ms. Only an offline hit wakes RX and
  * disarms recognition until the next explicit sleep. Zero polls once. */
 bool qr_audio_take_wake(qr_audio_handle_t audio, unsigned timeout_ms);
+/** Non-consuming RX poll while filling the cache in standby. */
+bool qr_audio_wake_pending(qr_audio_handle_t audio);
 void qr_audio_arm_wake(qr_audio_handle_t audio);
 
 /** RX claims the locally staged wake once, before the first connection attempt. */
 void qr_audio_connecting(qr_audio_handle_t audio);
 
-/** After first set_ready(true), before TX. Count quiet frames from the handshake.
- * True requests a synthetic name prompt. False preserves direct user audio. */
+/** RX calls once after connecting and cache preparation, even on a miss.
+ * Keep cache storage immutable until set_ready(false) ends the session. */
+void qr_audio_cache_ready(qr_audio_handle_t audio);
+
+/** After first set_ready(true), before TX. True requests a synthetic name
+ * prompt. False starts normal uplink, gated during any local reply and tail. */
 bool qr_audio_wake_greeting(qr_audio_handle_t audio);
 
 /** Non-consuming RX poll while waiting for the greeting audio. */

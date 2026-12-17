@@ -4,7 +4,7 @@ if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME)
         SRC_DIRS "." "audio" "net" "config"
         INCLUDE_DIRS "include" "config"
         PRIV_INCLUDE_DIRS "." "audio" "net" "../../boards/espressif/esp32_s31_coreboard1"
-        PRIV_REQUIRES nvs_flash esp_timer esp_event esp_netif esp_wifi mbedtls tcp_transport
+        PRIV_REQUIRES fatfs esp_partition wear_levelling nvs_flash esp_timer esp_event esp_netif esp_wifi mbedtls tcp_transport
                       esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_rmt esp_board_manager
     )
 else()
@@ -12,6 +12,12 @@ else()
 endif()
 
 if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    if(CONFIG_QWEN_REALTIME_ONLY)
+        # Share the path registry without linking the full agent runtime.
+        set(core_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../../components/claw_modules/claw_core")
+        target_sources(${COMPONENT_LIB} PRIVATE "${core_dir}/src/claw_paths.c")
+        target_include_directories(${COMPONENT_LIB} PRIVATE "${core_dir}/include")
+    endif()
     # Keep the existing OTA layout. ESP-SR's default model partition is not used.
     idf_component_get_property(sr_dir espressif__esp-sr COMPONENT_DIR)
     idf_build_get_property(python PYTHON)

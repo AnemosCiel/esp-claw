@@ -508,9 +508,14 @@ static void check_wake_preroll(void)
     qr_wake_probe_t probe = {.active = true};
     CHECK(WINDOW > 2000000);
     for (unsigned i = 0; i < QR_WAKE_QUIET_FRAMES; ++i) {
+        CHECK(!qr_wake_probe_claim_local(&probe));
         qr_wake_probe_frame(&probe, frame, FRAME);
         CHECK(!probe.continuing && probe.quiet_frames == i + 1);
     }
+    qr_wake_probe_t local = probe;
+    CHECK(qr_wake_probe_claim_local(&local) && !local.active);
+    qr_wake_probe_restart(&local);
+    CHECK(!qr_wake_probe_claim_local(&local) && !local.active);
     int16_t speech[FRAME];
     for (int i = 0; i < FRAME; ++i) speech[i] = (i / 32) % 2 ? 200 : -200;
     qr_wake_probe_frame(&probe, speech, FRAME);
@@ -521,6 +526,7 @@ static void check_wake_preroll(void)
     qr_wake_probe_frame(&probe, speech, FRAME);
     qr_wake_probe_frame(&probe, frame, FRAME);
     CHECK(probe.continuing); // Speech survives a pause or a slow handshake.
+    CHECK(!qr_wake_probe_claim_local(&probe) && probe.active);
 
     // The network may be ready before RX DMA finishes draining. The protected
     // capture epoch cannot follow it through the DMA / echo gate.

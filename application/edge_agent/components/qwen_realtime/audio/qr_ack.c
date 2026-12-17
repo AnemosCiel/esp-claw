@@ -69,7 +69,7 @@ size_t qr_ack_samples(const char *voice, qr_ack_kind_t kind)
     return (clip.samples + FRAME - 1) / FRAME * FRAME;
 }
 
-static void decode(const uint8_t *block, size_t skip, size_t count, int16_t *out)
+void qr_ack_decode(const uint8_t *block, size_t skip, size_t count, int16_t *out)
 {
     static const int16_t steps[] = {
         7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
@@ -116,7 +116,7 @@ void qr_ack_render(const char *voice, qr_ack_kind_t kind, int16_t *mono, size_t 
         size_t n = FRAME - skip;
         if (n > count) n = count;
         if (n > clip.samples - offset) n = clip.samples - offset;
-        decode(clip.data + offset / FRAME * BLOCK, skip, n, mono);
+        qr_ack_decode(clip.data + offset / FRAME * BLOCK, skip, n, mono);
         offset += n;
         count -= n;
         mono += n;

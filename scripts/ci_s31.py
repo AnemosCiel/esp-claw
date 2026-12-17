@@ -219,6 +219,7 @@ def host_tally(name, result):
     # A soak line reports balanced cJSON allocations, not test assertions.
     formats = {
         "audio": r"audio: {} PASS",
+        "cache": r"cache: {} checks PASS",
         "ack": r"ack: {} checks PASS",
         "render_ack": r"render_ack: {} checks PASS",
         "config": r"Qwen config: {} checks PASS",
@@ -227,6 +228,7 @@ def host_tally(name, result):
         "config_api": r"Qwen HTTP/NVS: {} checks PASS, [0-9]+ commits",
         "service": r"service: {} checks PASS",
         "net": r"net: {} checks PASS",
+        "synth": r"synth: {} checks PASS",
         "light": r"light: {} checks PASS",
     }
     pattern = re.compile(formats[name].format(r"([1-9][0-9]*)/([1-9][0-9]*)"))
@@ -249,6 +251,8 @@ def host():
                 config / "qr_profile.c", CJSON / "cJSON.c"]
     suites = {
         "audio": ["-pedantic", "-I", QR / "audio", QR / "audio/qr_audio_dsp.c"],
+        "cache": ["-pedantic", "-I", QR / "audio", "-I", config,
+                  QR / "audio/qr_cache.c", QR / "audio/qr_ack.c", config / "qr_profile.c"],
         "light": ["-pedantic", "-I", QR],
         "config": ["-pedantic", "-I", config, config / "qr_config.c"],
         "profile": ["-I", TEST / "profile_mocks", *dialogue, config / "qr_profile_nvs.c"],
@@ -259,6 +263,7 @@ def host():
                     "-I", QR / "audio", "-I", QR / "net", "-I", config,
                     QR / "qwen_realtime.c", config / "qr_config.c"],
         "net": dialogue,
+        "synth": ["-I", QR / "audio", *dialogue, QR / "net/qr_synth_protocol.c"],
         "config_api": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME=1", "-DCONFIG_QWEN_REALTIME_ONLY=1",
                        "-I", TEST / "config_mocks", "-I", COMPONENTS / "app_config/include",
                        "-I", QR / "include", "-I", config, "-I", CJSON,

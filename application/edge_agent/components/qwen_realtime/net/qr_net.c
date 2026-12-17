@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_net.h"
+#include "qr_cache.h"
+#include "qr_synth.h"
 #include "qr_wake_input.h"
 
 #include <inttypes.h>
@@ -142,6 +144,9 @@ typedef struct {
     unsigned barges;
     unsigned overflows;
     bool ended_by_tool;
+#if CONFIG_QWEN_REALTIME_ONLY
+    bool completed_turn;
+#endif
     qr_action_t pending_tool;
     bool vad_interrupted;
     const char *turn_end;
@@ -724,6 +729,13 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         ESP_LOGI(TAG, "wake_retract=continuation");
     }
     bool listening = qr_audio_listening(n->audio);
+#if CONFIG_QWEN_REALTIME_ONLY
+    // turn_completed requires a user VAD turn and a matching completed
+    // response.done. Let the interruptible playback tail drain first.
+    if (s->turn_completed && ((listening && s->has_audio) || tool_ready)) {
+        n->completed_turn = true;
+    }
+#endif
     qr_persona_settle(&n->buf->persona, s, listening || tool_ready);
     if (tool_ready && n->pending_tool != QR_IGNORE) {
         qr_action_t action = n->pending_tool;
@@ -765,6 +777,9 @@ static void run_session(net_t *n)
 #endif
     atomic_store(&n->fault, NET_OK);
     qr_session_reset(&n->buf->session);
+#if CONFIG_QWEN_REALTIME_ONLY
+    n->completed_turn = false;
+#endif
     n->fragment = (qr_fragment_t){0};
     n->incoming = NULL;
     n->ready_us = 0;
@@ -915,18 +930,33 @@ static void dispose_rx(void *pool)
 static void rx_worker(void *arg)
 {
     net_t *n = arg;
+    qr_cache_init(n->cfg->voice);
+#if CONFIG_QWEN_REALTIME_ONLY
+    bool replenish = false;
+#endif
     for (;;) {
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
         if (!n->keep_error) {
             qr_status_set("sleeping", "Say 大小姐 to start");
         }
+#if CONFIG_QWEN_REALTIME_ONLY
+        // Spend this opportunity once, only after rearming local wake.
+        if (replenish && sta_up()) qr_synth_start(n->cfg, n->audio);
+        replenish = false;
+#endif
         while (!qr_audio_take_wake(n->audio, 1000)) {
+#if CONFIG_QWEN_REALTIME_ONLY
+            qr_synth_collect(n->audio);
+#endif
 #if QR_TLS_CACHE
             expire_ticket(n, false);
 #endif
         }
         n->wake_us.taken = esp_timer_get_time();
+#if CONFIG_QWEN_REALTIME_ONLY
+        qr_synth_cancel();
+#endif
         qr_audio_connecting(n->audio);
         n->wake_pending = true;
         n->wake_deadline_us = 0;
@@ -936,6 +966,8 @@ static void rx_worker(void *arg)
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
         qr_profile_session_active(true);
         qr_persona_open(&n->buf->persona, n->cfg);
+        qr_cache_prepare(n->buf->persona.loaded ? &n->buf->persona.profile : NULL);
+        qr_audio_cache_ready(n->audio);
         qr_retry_t retry = {0};
         int64_t retry_at = 0;
         while (qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
@@ -972,6 +1004,9 @@ static void rx_worker(void *arg)
                 break;
             }
             run_session(n);
+#if CONFIG_QWEN_REALTIME_ONLY
+            replenish = n->completed_turn && n->ready_us && atomic_load(&n->fault) == NET_SLEEP;
+#endif
             if (!qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
                 break;
             }

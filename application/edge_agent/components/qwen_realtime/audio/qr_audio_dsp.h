@@ -96,6 +96,16 @@ void qr_wake_probe_frame(qr_wake_probe_t *probe, const int16_t *pcm, size_t n);
 
 enum { QR_WAKE_QUIET_FRAMES = 8, QR_WAKE_FRAMES = 128 }; // 32 ms per frame.
 
+// Exactly one owner may consume the probe. A local reply suppresses the
+// synthetic cloud prompt even if the connection opens during playback.
+static inline bool qr_wake_probe_claim_local(qr_wake_probe_t *probe)
+{
+    if (!probe->active || probe->continuing || probe->voiced ||
+        probe->quiet_frames < QR_WAKE_QUIET_FRAMES) return false;
+    probe->active = false;
+    return true;
+}
+
 // The epoch invalidates inference already in progress at an audio discontinuity.
 typedef struct {
     qr_pcm_ring_t ring;

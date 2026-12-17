@@ -14,6 +14,7 @@
 #include "qr_ack.h"
 #include "qr_audio_board.h"
 #include "qr_audio_dsp.h"
+#include "qr_cache.h"
 #include "qr_diag.h"
 #include "qr_wake.h"
 #include "qr_pcm_layout.h"
@@ -64,6 +65,8 @@ typedef struct {
     int64_t pcm_us;
     int64_t stop_us;
     int64_t wake_us;
+    bool wake_cached;
+    bool interrupt_cached;
     bool stopped;
     bool natural;
     qr_handoff_t handoff;
@@ -100,6 +103,9 @@ struct qr_audio {
     bool wake_pending;
     bool failure_armed;
     qr_wake_probe_t probe;
+    bool cache_ready;
+    qr_cache_clip_t clip;
+    size_t clip_samples; // Padded length, including a selected but not yet started wake.
     size_t cue_remaining;
     qr_ack_kind_t cue_kind;
     const char *voice; // Borrowed from the immutable boot configuration.
@@ -153,6 +159,12 @@ static void reset_reference(qr_audio_handle_t a)
     a->far_until = 0;
 }
 
+static void clear_clip_locked(qr_audio_handle_t a)
+{
+    a->clip = (qr_cache_clip_t){0};
+    a->clip_samples = 0;
+}
+
 // Muting the physical output is immediate. A silenced DMA revolution also prevents
 // a late write, already in flight at interruption, from leaking into the next turn.
 static void interrupt_locked(qr_audio_handle_t a, int64_t hit_us)
@@ -162,6 +174,7 @@ static void interrupt_locked(qr_audio_handle_t a, int64_t hit_us)
     a->mute_blocks = DRAIN_BLOCKS;
     a->pa_tail = 0;
     a->cue_remaining = 0;
+    clear_clip_locked(a);
     a->output_in_flight = false;
     a->last_cue_us = 0;
     a->cue_hit_us = 0;
@@ -188,16 +201,25 @@ static void switch_mic_locked(qr_audio_handle_t a, qr_mic_mode_t mode)
     qr_wake_reset(&a->standby, mode == QR_MIC_ANSWER);
 }
 
-static size_t cue_samples(qr_audio_handle_t a, qr_ack_kind_t kind)
+static void select_clip_locked(qr_audio_handle_t a, qr_ack_kind_t kind)
 {
-    return kind == QR_ACK_INTERRUPT ? a->interrupt_samples : 0;
+    a->clip_samples = a->cache_ready ? qr_cache_pick(kind, &a->clip) : 0;
+    if (!a->clip_samples || a->clip_samples % QR_DMA_FRAMES) clear_clip_locked(a);
 }
 
-static void start_cue_locked(qr_audio_handle_t a, qr_ack_kind_t kind)
+static bool local_wake_locked(qr_audio_handle_t a)
 {
-    a->cue_kind = kind;
-    size_t samples = cue_samples(a, kind);
-    a->cue_remaining = samples ? samples : QR_CUE_SAMPLES;
+    if (!a->clip_samples || qr_audio_faulted(a) || atomic_load(&a->stopping) ||
+        (a->gate.mode != QR_MIC_PREROLL && a->gate.mode != QR_MIC_LISTEN) ||
+        !qr_wake_probe_claim_local(&a->probe)) return false;
+    // Throw away only the observed silence. A new epoch protects the cue and
+    // echo tail. Promotion during playback preserves this drain; promotion after
+    // it preserves the new preroll containing the user's next words.
+    switch_mic_locked(a, a->ready ? QR_MIC_HOLD : QR_MIC_WAKING);
+    a->cue_kind = QR_ACK_WAKE;
+    a->cue_remaining = a->clip_samples;
+    xSemaphoreGive(a->available);
+    return true;
 }
 
 static void handoff_locked(qr_audio_handle_t a)
@@ -214,7 +236,10 @@ static void handoff_locked(qr_audio_handle_t a)
         a->cue_hit_us = 0;
         xSemaphoreGive(a->available);
     } else {
-        start_cue_locked(a, QR_ACK_INTERRUPT);
+        select_clip_locked(a, QR_ACK_INTERRUPT);
+        a->cue_kind = QR_ACK_INTERRUPT;
+        a->cue_remaining = a->clip_samples ? a->clip_samples : a->interrupt_samples;
+        if (!a->cue_remaining) a->cue_remaining = QR_CUE_SAMPLES;
     }
 }
 
@@ -256,10 +281,12 @@ static void publish_timing(audio_timing_t timing)
     }
     if (timing.wake_us) {
         qr_diag_timing(QR_TIMING_CUE, rounded_ms(timing.wake_us));
-        ESP_LOGI(TAG, "latency wake_to_cloud_i2s_ms=%" PRIu32, rounded_ms(timing.wake_us));
+        ESP_LOGI(TAG, "latency wake_to_%s_i2s_ms=%" PRIu32,
+                 timing.wake_cached ? "cache" : "cloud", rounded_ms(timing.wake_us));
     }
     if (timing.cue_us) {
-        ESP_LOGI(TAG, "latency interrupt_to_cue_i2s_ms=%" PRIu32, rounded_ms(timing.cue_us));
+        ESP_LOGI(TAG, "latency interrupt_to_cue_i2s_ms=%" PRIu32 " cached=%d",
+                 rounded_ms(timing.cue_us), timing.interrupt_cached);
     }
     if (timing.pcm_us) {
         qr_diag_timing(QR_TIMING_BUFFER, rounded_ms(timing.pcm_us));
@@ -385,6 +412,15 @@ bool qr_audio_listening(qr_audio_handle_t a)
     return listening;
 }
 
+bool qr_audio_wake_pending(qr_audio_handle_t a)
+{
+    if (!a) return false;
+    xSemaphoreTake(a->lock, portMAX_DELAY);
+    bool hit = !a->ready && a->wake_pending && !atomic_load(&a->stopping);
+    xSemaphoreGive(a->lock);
+    return hit;
+}
+
 bool qr_audio_take_wake(qr_audio_handle_t a, unsigned timeout_ms)
 {
     if (timeout_ms > 1000) timeout_ms = 1000;
@@ -410,6 +446,8 @@ void qr_audio_arm_wake(qr_audio_handle_t a)
             a->wake_pending = false;
             xSemaphoreTake(a->wake_detected, 0); // Clear stale notification before rearming.
             a->failure_armed = false;
+            a->cache_ready = false;
+            clear_clip_locked(a);
             a->wake_hit_us = 0;
             a->probe.active = false;
             a->cue_hit_us = 0;
@@ -424,6 +462,18 @@ void qr_audio_connecting(qr_audio_handle_t a)
     xSemaphoreTake(a->lock, portMAX_DELAY);
     if (!a->wake_pending && a->probe.active && !a->ready && !atomic_load(&a->stopping)) {
         a->failure_armed = true;
+    }
+    xSemaphoreGive(a->lock);
+}
+
+void qr_audio_cache_ready(qr_audio_handle_t a)
+{
+    if (!a) return;
+    xSemaphoreTake(a->lock, portMAX_DELAY);
+    if (a->failure_armed && a->probe.active && !a->cache_ready && !atomic_load(&a->stopping)) {
+        a->cache_ready = true;
+        select_clip_locked(a, QR_ACK_WAKE);
+        local_wake_locked(a); // Preparation may have overlapped all eight frames.
     }
     xSemaphoreGive(a->lock);
 }
@@ -464,7 +514,7 @@ bool qr_audio_wake_greeting(qr_audio_handle_t a)
 {
     if (!a) return false;
     TickType_t start = xTaskGetTickCount();
-    const TickType_t limit = pdMS_TO_TICKS(QR_WAKE_QUIET_FRAMES * QR_AUDIO_FRAME_SAMPLES * 1000 / QR_CODEC_RATE);
+    const TickType_t window = pdMS_TO_TICKS(QR_WAKE_QUIET_FRAMES * QR_AUDIO_FRAME_SAMPLES * 1000 / QR_CODEC_RATE);
     for (;;) {
         xSemaphoreTake(a->lock, portMAX_DELAY);
         if (!a->ready || !a->probe.active || atomic_load(&a->stopping)) {
@@ -472,7 +522,18 @@ bool qr_audio_wake_greeting(qr_audio_handle_t a)
             return false;
         }
         TickType_t elapsed = xTaskGetTickCount() - start;
+        // A fast handshake may finish before the initial RX DMA drain. Allow
+        // one more window only for a hit, waking immediately on each frame.
+        TickType_t limit = a->clip_samples ? 2 * window : window;
         if (a->probe.continuing || a->probe.quiet_frames >= QR_WAKE_QUIET_FRAMES || elapsed >= limit) {
+            // A local selection still pending here never obtained eight clean
+            // frames. Preserve uncertain speech and do not request a second cue.
+            if (a->clip_samples) {
+                clear_clip_locked(a);
+                a->probe.active = false;
+                xSemaphoreGive(a->lock);
+                return false;
+            }
             bool greet = wake_quiet_locked(a, false);
             xSemaphoreGive(a->lock);
             return greet;
@@ -489,7 +550,9 @@ void qr_audio_wake_failed(qr_audio_handle_t a)
     if (!a->ready && a->failure_armed && !atomic_load(&a->stopping)) {
         a->failure_armed = false;
         a->cue_hit_us = 0;
-        start_cue_locked(a, QR_ACK_WAKE); // Always the 80 ms tone, including legacy packages.
+        clear_clip_locked(a);
+        a->cue_kind = QR_ACK_WAKE;
+        a->cue_remaining = QR_CUE_SAMPLES; // Always the 80 ms fault tone.
     }
     xSemaphoreGive(a->lock);
 }
@@ -961,6 +1024,10 @@ static void mic_task(void *arg)
                     }
                 } else if (qr_frame_push(&a->uplink, a->capture, pending, &a->stats.dropped)) {
                     qr_wake_probe_frame(&a->probe, a->capture, pending);
+                    if (a->probe.active && local_wake_locked(a)) {
+                        pending = 0;
+                        break;
+                    }
                     if (a->uplink.count > a->stats.uplink_peak) {
                         a->stats.uplink_peak = a->uplink.count;
                     }
@@ -984,6 +1051,7 @@ typedef struct {
     uint32_t epoch;
     int64_t origin_us;
     bool cue;
+    bool cached;
     bool cloud_pcm;
 } playback_t;
 
@@ -1000,11 +1068,19 @@ static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
     }
     const size_t block = a->jitter.block;
     p->origin_us = 0;
+    p->cached = false;
     if (!a->mute_blocks && !p->dsp.flush) {
         if (a->cue_remaining) {
             cue = a->cue_remaining;
             kind = a->cue_kind;
             a->cue_remaining -= QR_DMA_FRAMES;
+            // Copy one bounded block before releasing the lock. Once RX
+            // returns from set_ready(false) it may replace the cache storage.
+            if (a->clip_samples) {
+                qr_cache_render(&a->clip, a->mono, QR_DMA_FRAMES, a->clip_samples - cue);
+                p->cached = true;
+                if (!a->cue_remaining) clear_clip_locked(a);
+            }
             p->origin_us = a->cue_hit_us;
             a->cue_hit_us = 0;
         } else if (a->ready) {
@@ -1024,9 +1100,10 @@ static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
     xSemaphoreGive(a->lock);
 
     if (cue) {
-        size_t samples = cue_samples(a, kind);
-        if (samples) {
-            qr_ack_render(a->voice, kind, a->mono, QR_DMA_FRAMES, samples - cue);
+        if (p->cached || (kind == QR_ACK_INTERRUPT && a->interrupt_samples)) {
+            if (!p->cached) {
+                qr_ack_render(a->voice, kind, a->mono, QR_DMA_FRAMES, a->interrupt_samples - cue);
+            }
             for (size_t i = 0; i < QR_DMA_FRAMES; ++i) {
                 // Kconfig bounds gain to 1..100 percent.
                 a->mono[i] = (int16_t)((int32_t)a->mono[i] * CONFIG_QR_PLAYBACK_GAIN_PERCENT / 100);
@@ -1067,13 +1144,16 @@ static void playback_task(void *arg)
             } else {
                 if (sound) {
                     a->pa_tail = DRAIN_BLOCKS;
-                    if (state.cloud_pcm && a->wake_hit_us && written_us > a->wake_hit_us) {
+                    if ((state.cloud_pcm || (state.cached && a->cue_kind == QR_ACK_WAKE)) &&
+                        a->wake_hit_us && written_us > a->wake_hit_us) {
                         a->timing.wake_us = written_us - a->wake_hit_us;
+                        a->timing.wake_cached = state.cached;
                         a->wake_hit_us = 0;
                     }
                     if (state.origin_us > 0 && written_us > state.origin_us) {
                         if (state.cue) {
                             a->timing.cue_us = written_us - state.origin_us;
+                            a->timing.interrupt_cached = state.cached;
                         } else {
                             a->timing.pcm_us = written_us - state.origin_us;
                         }
