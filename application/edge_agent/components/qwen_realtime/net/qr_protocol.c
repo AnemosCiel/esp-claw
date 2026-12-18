@@ -154,22 +154,47 @@ bool qr_restore_vad(char *dst, size_t cap, const char *vad)
     return n > 0 && (size_t)n < cap;
 }
 
+static const char update_prefix[] = "{\"type\":\"session.update\",\"session\":{\"instructions\":";
+
+static bool begin_update(char *dst, size_t cap, const char *model, const char *voice)
+{
+    if (!dst || cap <= sizeof(update_prefix) || !model || strcmp(model, QR_DEFAULT_MODEL) || !voice ||
+        (strcmp(voice, "Momo") && strcmp(voice, "Tina") && strcmp(voice, "Cici"))) {
+        return false;
+    }
+    memcpy(dst, update_prefix, sizeof(update_prefix) - 1);
+    return true;
+}
+
+static bool finish_update(char *dst, size_t cap, const char *voice, const char *detection, bool transcribe)
+{
+    static const char asr[] = "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},";
+    int n = snprintf(dst, cap,
+                     ",\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
+                     "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000,"
+                     "\"sample_format\":\"s16le\",\"channels\":1,\"packing\":\"interleaved\",\"channel_layout\":\"mono\"}},"
+                     "\"output\":{\"voice\":\"%s\",\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
+                     "%s\"turn_detection\":%s}}",
+                     voice, voice, QR_OUTPUT_HZ, transcribe ? asr : "", detection);
+    return n > 0 && (size_t)n < cap;
+}
+
+bool qr_prefetch_update(char *dst, size_t cap, const char *model, const char *voice)
+{
+    if (!begin_update(dst, cap, model, voice)) return false;
+    size_t prefix = sizeof(update_prefix) - 1;
+    size_t used = qr_prefetch_instructions(dst + prefix, cap - prefix, voice);
+    return used && finish_update(dst + prefix + used, cap - prefix - used, voice, "null", false);
+}
+
 bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                                const qr_profile_t *profile,
                                const char *prior_user, const char *prior_reply, bool manual)
 {
-    if (!dst || !cap || !model || strcmp(model, QR_DEFAULT_MODEL) || !voice ||
-        (strcmp(voice, "Momo") && strcmp(voice, "Tina") && strcmp(voice, "Cici")) ||
-        !turn_detection(vad)) {
-        return false;
-    }
-    static const char prefix[] = "{\"type\":\"session.update\",\"session\":{\"instructions\":";
-    if (cap <= sizeof(prefix)) {
-        return false;
-    }
-    memcpy(dst, prefix, sizeof(prefix) - 1);
-    dst += sizeof(prefix) - 1;
-    cap -= sizeof(prefix) - 1;
+    const char *detection = turn_detection(vad);
+    if (!detection || !begin_update(dst, cap, model, voice)) return false;
+    dst += sizeof(update_prefix) - 1;
+    cap -= sizeof(update_prefix) - 1;
     size_t used = qr_persona_instructions_context(dst, cap, voice, profile, prior_user, prior_reply);
     if (!used) {
         return false;
@@ -194,16 +219,8 @@ bool qr_session_update_context(char *dst, size_t cap, const char *model, const c
         return false;
     }
 #endif
-    int n = snprintf(dst, cap,
-                     ",\"tools\":%s%s],"
-                     "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
-                     "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000,"
-                     "\"sample_format\":\"s16le\",\"channels\":1,\"packing\":\"interleaved\",\"channel_layout\":\"mono\"}},"
-                     "\"output\":{\"voice\":\"%s\",\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
-                     "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},"
-                     "\"turn_detection\":%s}}",
-                     tools, extra, voice, voice, QR_OUTPUT_HZ, manual ? "null" : turn_detection(vad));
-    return n > 0 && (size_t)n < cap;
+    int n = snprintf(dst, cap, ",\"tools\":%s%s]", tools, extra);
+    return n > 0 && (size_t)n < cap && finish_update(dst + n, cap - (size_t)n, voice, manual ? "null" : detection, true);
 }
 
 void qr_session_update_sent(qr_session_t *s)

@@ -66,6 +66,7 @@ typedef struct {
     atomic_bool tx_pending;     // exclusive mbedTLS retry, even while select is unlocked
     int64_t tx_deadline_us;     // WS TX lock serializes poll -> header -> optional payload
     bool attempted;             // WebSocket task only
+    bool prefetch;              // Immutable until the WS task exits.
     bool ticket_attempt;
     bool cold_retry;
     int64_t ticket_expires;
@@ -190,6 +191,9 @@ static int qr_tls_poll_read(esp_transport_handle_t t, int timeout)
     }
     int ready = esp_transport_poll_read(qr_link.tls, 0); // includes cached plaintext
     xSemaphoreGive(qr_link.io);
+    // An idle client normally sleeps in select for a second. Keep the
+    // speculative connection interruptible when a real wake needs RX.
+    if (qr_link.prefetch && timeout > 50) timeout = 50;
     return ready || timeout <= 0 ? ready : qr_wait_socket(qr_link.fd, timeout, false);
 }
 
@@ -219,9 +223,11 @@ static int qr_tls_read(esp_transport_handle_t t, char *buf, int len, int timeout
             return n;
         }
         int64_t left = qr_link.deadline_us - esp_timer_get_time();
-        if (left <= 0 || qr_wait_socket(qr_link.fd, (int)((left + 999) / 1000), false) <= 0) {
-            break;
-        }
+        if (left <= 0) break;
+        int ms = (int)((left + 999) / 1000);
+        bool slice = qr_link.prefetch && ms > 50;
+        int ready = qr_wait_socket(qr_link.fd, slice ? 50 : ms, false);
+        if (ready < 0 || (!ready && !slice)) break;
     }
     // ws_read_payload passes 0 through unchanged, and client 1.8 loops
     // without advancing payload_offset. Only idle poll may return timeout 0.

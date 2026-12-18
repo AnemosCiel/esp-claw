@@ -23,6 +23,8 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lwip/dns.h"
+#include "lwip/tcpip.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/platform_util.h"
 #include "qr_rx_pool.h"
@@ -46,6 +48,9 @@ static atomic_flag started = ATOMIC_FLAG_INIT;
 enum {
     IO_BYTES = 4096,
     HANDSHAKE_TIMEOUT_MS = 20000,
+    PREFETCH_TOTAL_MS = 6000,
+    PREFETCH_IO_MS = 1200,
+    PREFETCH_SEND_MS = 300,
     WAKE_TIMEOUT_MS = 6000,
     REFRESH_BIND_MS = 800, // Includes upload and commit. Normal mic FIFO is 1280 ms.
     SEND_TIMEOUT_MS = 1500,
@@ -126,6 +131,7 @@ typedef struct {
 
     // RX only.
     qr_dialog_t dialog;
+    int64_t prefetch_deadline_us;
     int64_t speech_end_us;
     bool keep_error;
     bool wake_pending; // First attempt only, through the first greeting audio.
@@ -274,6 +280,7 @@ static bool start_client(net_t *n)
     if (!qr_link.gate || !qr_tls_bind(&n->fault)) {
         return false;
     }
+    qr_link.prefetch = n->prefetch_deadline_us != 0;
 #if QR_TLS_CACHE
     qr_link.ticket_expires = ticket_expires;
 #endif
@@ -302,7 +309,7 @@ static bool start_client(net_t *n)
     wc->ext_transport = n->ws;
     wc->disable_auto_reconnect = true;
     wc->buffer_size = IO_BYTES;
-    wc->network_timeout_ms = 8000;
+    wc->network_timeout_ms = qr_link.prefetch ? PREFETCH_IO_MS : 8000;
     wc->ping_interval_sec = 15;
     wc->pingpong_timeout_sec = 30;
     wc->task_stack = WS_STACK;
@@ -314,14 +321,30 @@ static bool start_client(net_t *n)
            esp_websocket_client_start(n->client) == ESP_OK;
 }
 
+// RX only. Preserve a consumed edge until rx_worker enters the normal wake
+// path. Never re-arm the detector or clear preroll during prefetch teardown.
+static bool prefetch_stop(net_t *n)
+{
+    if (n->wake_pending || qr_audio_take_wake(n->audio, 0)) {
+        n->wake_pending = true;
+        fail(n, NET_SLEEP);
+    } else if (esp_timer_get_time() >= n->prefetch_deadline_us) {
+        fail(n, NET_REPLY);
+    }
+    return atomic_load(&n->fault) != NET_OK;
+}
+
 static bool send_text(void *ctx, const char *text, size_t len)
 {
     net_t *n = ctx;
-    if (atomic_load(&n->fault) != NET_OK) {
+    // TX is never started for a boot prefetch. Check for speech before
+    // each synthetic chunk, commit and create, not just between packets.
+    if (atomic_load(&n->fault) != NET_OK || (n->prefetch_deadline_us && prefetch_stop(n))) {
         return false;
     }
     int64_t start = esp_timer_get_time();
-    int sent = esp_websocket_client_send_text(n->client, text, (int)len, pdMS_TO_TICKS(SEND_TIMEOUT_MS));
+    unsigned timeout = n->prefetch_deadline_us ? PREFETCH_SEND_MS : SEND_TIMEOUT_MS;
+    int sent = esp_websocket_client_send_text(n->client, text, (int)len, pdMS_TO_TICKS(timeout));
     qr_record_peak(&n->max_send_ms, esp_timer_get_time() - start);
     if (sent != (int)len) {
         fail(n, NET_TX);
@@ -578,6 +601,58 @@ static void silent_packet(net_t *n, qr_action_t action, qr_event_t *event, int64
     }
 }
 
+static void send_update(net_t *n)
+{
+    n->update_us = esp_timer_get_time();
+    if (send_text(n, n->buf->update, strlen(n->buf->update))) {
+        qr_session_update_sent(&n->buf->session);
+    }
+}
+
+// Boot traffic never enters the live handler: in particular QR_ENABLE
+// cannot promote a microphone, and QR_BEGIN cannot start playback or tools.
+static void prefetch_packet(net_t *n, qr_action_t action, qr_event_t *event, int64_t arrival_us)
+{
+    qr_session_t *s = &n->buf->session;
+    switch (action) {
+    case QR_UPDATE:
+        send_update(n);
+        return;
+    case QR_ENABLE:
+        if (arrival_us < n->update_us) fail(n, NET_FRAME);
+        else commit_wake(n);
+        return;
+    case QR_WAKE_COMMITTED: {
+        static const char create[] = "{\"type\":\"response.create\"}";
+        if (arrival_us < n->wake_us.upload) fail(n, NET_FRAME);
+        else if (send_text(n, create, sizeof(create) - 1)) {
+            s->wake_response = true;
+            s->silent_wake = true;
+        }
+        return;
+    }
+    case QR_BEGIN:
+        if (!event->greeting || !event->silent) {
+            fail(n, NET_FRAME);
+            return;
+        }
+        qr_greeting_begin(s);
+        break;
+    case QR_AUDIO:
+        audio_delta(n, event->value, arrival_us, true);
+        break;
+    case QR_ASSISTANT_TEXT:
+    case QR_FINISH:
+    case QR_IGNORE:
+        break;
+    default:
+        fail(n, NET_REPLY);
+        return;
+    }
+    qr_greeting_event(s, action, event);
+    if (event->silent && !s->silent_wake) fail(n, NET_SLEEP);
+}
+
 static void handle_packet(net_t *n, const packet_t *packet)
 {
     qr_event_t event;
@@ -588,6 +663,11 @@ static void handle_packet(net_t *n, const packet_t *packet)
     }
     bool had_audio = session->has_audio; // QR_MUTE clears this in the parser.
     qr_action_t action = qr_session_receive(session, packet->data, packet->length, &event);
+    if (n->prefetch_deadline_us) {
+        prefetch_packet(n, action, &event, packet->arrival_us);
+        qr_event_free(&event);
+        return;
+    }
     if (event.silent || ((n->refresh_wait || session->silent_wake) && action == QR_SERVER_ERROR)) {
         silent_packet(n, action, &event, packet->arrival_us);
         qr_greeting_event(session, action, &event);
@@ -601,10 +681,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
     }
     switch (action) {
     case QR_UPDATE:
-        n->update_us = esp_timer_get_time();
-        if (send_text(n, n->buf->update, strlen(n->buf->update))) {
-            qr_session_update_sent(session);
-        }
+        send_update(n);
         break;
     case QR_ENABLE:
         if (packet->arrival_us < n->update_us || atomic_load(&n->fault) != NET_OK) {
@@ -831,11 +908,8 @@ static void wake_failed(net_t *n)
     }
 }
 
-static void run_session(net_t *n)
+static void reset_session(net_t *n)
 {
-#if QR_TLS_CACHE
-    bool first_attempt = n->wake_pending;
-#endif
     atomic_store(&n->fault, NET_OK);
     qr_session_reset(&n->buf->session);
     n->refresh_wait = false;
@@ -864,6 +938,58 @@ static void run_session(net_t *n)
         char *slot = n->rx_pool->slots[i];
         xQueueSend(n->free_slots, &slot, 0);
     }
+}
+
+static void close_client(net_t *n, qr_wifi_lease_t *lease)
+{
+    if (n->client) {
+        esp_websocket_client_destroy(n->client);
+        n->client = NULL;
+    }
+    if (!qr_wifi_end(lease)) {
+        vTaskDelay(1);
+        if (!qr_wifi_end(lease)) {
+            ESP_LOGW(TAG, "Wi-Fi power policy restore failed");
+        }
+    }
+}
+
+static void close_transports(net_t *n, bool first_attempt, net_fault_t fault)
+{
+    if (n->ws) {
+        esp_transport_destroy(n->ws);
+        n->ws = NULL;
+    }
+    if (qr_link.gate) {
+        esp_transport_destroy(qr_link.gate);
+        qr_link.gate = NULL;
+    }
+#if QR_TLS_CACHE
+    // WS and TX have exited. The custom gate left the TLS socket open.
+    // SAVE may succeed with NULL. USE checks it and arms cfg.client_session;
+    // never SAVE again on that object, as doing so would invalidate cfg.
+    expire_ticket(n, true);
+    if (first_attempt && qr_link.tls && fault == NET_SLEEP && n->ready_us && !qr_link.redirected &&
+        !qr_link.ticket_expires && !atomic_load(&qr_link.tx_timeout) && !atomic_load(&qr_link.rx_timeout) &&
+        esp_transport_ssl_session_ticket_operation(qr_link.tls, ESP_TRANSPORT_SESSION_TICKET_SAVE) == ESP_OK &&
+        esp_transport_ssl_session_ticket_operation(qr_link.tls, ESP_TRANSPORT_SESSION_TICKET_USE) == ESP_OK &&
+        esp_transport_close(qr_link.tls) == 0) {
+        strcpy(n->buf->ticket_url, n->cfg->ws_url);
+        n->expires_us = esp_timer_get_time() + 5 * 60 * 1000000LL;
+        n->cached_tls = qr_link.tls;
+        qr_link.tls = NULL;
+    }
+#endif
+    if (qr_link.tls) {
+        esp_transport_destroy(qr_link.tls);
+        qr_link.tls = NULL;
+    }
+}
+
+static void run_session(net_t *n)
+{
+    bool first_attempt = n->wake_pending;
+    reset_session(n);
     qr_status_set("connecting", "Opening a verified WSS session");
     qr_wifi_lease_t lease = {0};
     bool no_sleep = qr_wifi_begin(&lease);
@@ -929,16 +1055,7 @@ static void run_session(net_t *n)
     if (n->ready_us) {
         xSemaphoreTake(n->tx_idle, portMAX_DELAY);
     }
-    if (n->client) {
-        esp_websocket_client_destroy(n->client);
-        n->client = NULL;
-    }
-    if (!qr_wifi_end(&lease)) {
-        vTaskDelay(1);
-        if (!qr_wifi_end(&lease)) {
-            ESP_LOGW(TAG, "Wi-Fi power policy restore failed");
-        }
-    }
+    close_client(n, &lease);
     const char *reason = reasons[fault];
     if (n->ended_by_tool) {
         reason = "end_tool";
@@ -949,34 +1066,7 @@ static void run_session(net_t *n)
              " ps_none=%d nodelay=%d", reason, n->barges, n->overflows,
              atomic_load(&qr_link.tx_timeout), atomic_load(&qr_link.rx_timeout), no_sleep, qr_link.nodelay);
     report_turn(n, "close");
-    if (n->ws) {
-        esp_transport_destroy(n->ws);
-        n->ws = NULL;
-    }
-    if (qr_link.gate) {
-        esp_transport_destroy(qr_link.gate);
-        qr_link.gate = NULL;
-    }
-#if QR_TLS_CACHE
-    // WS and TX have exited. The custom gate left the TLS socket open.
-    // SAVE may succeed with NULL. USE checks it and arms cfg.client_session;
-    // never SAVE again on that object, as doing so would invalidate cfg.
-    expire_ticket(n, true);
-    if (first_attempt && qr_link.tls && fault == NET_SLEEP && n->ready_us && !qr_link.redirected &&
-        !qr_link.ticket_expires && !atomic_load(&qr_link.tx_timeout) && !atomic_load(&qr_link.rx_timeout) &&
-        esp_transport_ssl_session_ticket_operation(qr_link.tls, ESP_TRANSPORT_SESSION_TICKET_SAVE) == ESP_OK &&
-        esp_transport_ssl_session_ticket_operation(qr_link.tls, ESP_TRANSPORT_SESSION_TICKET_USE) == ESP_OK &&
-        esp_transport_close(qr_link.tls) == 0) {
-        strcpy(n->buf->ticket_url, n->cfg->ws_url);
-        n->expires_us = esp_timer_get_time() + 5 * 60 * 1000000LL;
-        n->cached_tls = qr_link.tls;
-        qr_link.tls = NULL;
-    }
-#endif
-    if (qr_link.tls) {
-        esp_transport_destroy(qr_link.tls);
-        qr_link.tls = NULL;
-    }
+    close_transports(n, first_attempt, fault);
 }
 
 static void *allocate_rx(size_t bytes)
@@ -991,21 +1081,114 @@ static void dispose_rx(void *pool)
     heap_caps_free(pool);
 }
 
+// Client destruction has joined the callback. No fragment can arrive
+// after this point, so all borrowed slot references can now be retired.
+static void release_rx(net_t *n)
+{
+    n->incoming = NULL;
+    n->fragment = (qr_fragment_t){0};
+    xQueueReset(n->packets);
+    xQueueReset(n->free_slots);
+    qr_rx_pool_release(&n->rx_pool, dispose_rx);
+    mbedtls_platform_zeroize(n->buf->update, sizeof(n->buf->update));
+}
+
+// ESP-TLS resolves synchronously, outside its connect timeout. Prime the
+// resolver on the TCP/IP thread before entering it. A late callback only
+// updates this boot-only result. TLS still authenticates the original host.
+static atomic_int boot_dns;
+
+static void dns_complete(const char *name, const ip_addr_t *addr, void *arg)
+{
+    (void)name;
+    (void)arg;
+    atomic_store(&boot_dns, addr ? 1 : -1);
+}
+
+static void resolve_boot_host(void *arg)
+{
+    const net_t *n = arg; // Immutable configuration lives until reboot.
+    const char *host = n->cfg->ws_url + strlen("wss://");
+    const char *end = strchr(host, '/');
+    char name[128];
+    if (!end || end == host || (size_t)(end - host) >= sizeof(name)) {
+        atomic_store(&boot_dns, -1);
+        return;
+    }
+    memcpy(name, host, end - host);
+    name[end - host] = 0;
+    ip_addr_t addr;
+    err_t result = dns_gethostbyname(name, &addr, dns_complete, NULL);
+    if (result != ERR_INPROGRESS) atomic_store(&boot_dns, result == ERR_OK ? 1 : -1);
+}
+
+static void prefetch(net_t *n)
+{
+    int64_t start = esp_timer_get_time();
+    n->prefetch_deadline_us = start + PREFETCH_TOTAL_MS * 1000;
+    if (prefetch_stop(n)) goto done;
+    // The profile is only a local cache key. The wire format has no
+    // profile, memory, previous conversation, skills or microphone input.
+    qr_persona_t *p = &n->buf->persona;
+    qr_persona_open(p, n->cfg);
+    bool prepared = p->loaded && qr_cache_prepare(&p->profile);
+    qr_persona_close(p);
+    if (!prepared || prefetch_stop(n) ||
+        !qr_prefetch_update(n->buf->update, sizeof(n->buf->update), n->cfg->model, n->cfg->voice) ||
+        tcpip_try_callback(resolve_boot_host, n) != ERR_OK) goto done;
+    while (!atomic_load(&boot_dns) && !prefetch_stop(n)) vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+    if (atomic_load(&boot_dns) != 1 || prefetch_stop(n) || !sta_up() ||
+        !qr_rx_pool_acquire(&n->rx_pool, allocate_rx)) goto done;
+
+    reset_session(n);
+    n->buf->session.input_blocked = true;
+    qr_wifi_lease_t lease = {0};
+    qr_wifi_begin(&lease);
+    if (!prefetch_stop(n) && !start_client(n)) fail(n, NET_ALLOC);
+    while (!prefetch_stop(n)) {
+        packet_t packet;
+        if (xQueueReceive(n->packets, &packet, pdMS_TO_TICKS(POLL_MS)) == pdTRUE) {
+            if (!prefetch_stop(n)) handle_packet(n, &packet);
+            atomic_fetch_sub(&n->pending_packets, 1);
+            xQueueSend(n->free_slots, &packet.data, 0);
+        } else if (!sta_up()) {
+            fail(n, NET_WIFI);
+        }
+    }
+    atomic_store(&qr_link.stopped, true);
+    close_client(n, &lease);
+    close_transports(n, false, atomic_load(&n->fault));
+done:
+    n->prefetch_deadline_us = 0;
+    bool published = qr_greeting_publish();
+    release_rx(n);
+    ESP_LOGI(TAG, "boot_prefetch=%s elapsed_ms=%u",
+             published ? "published" : n->wake_pending ? "preempted" : "failed",
+             elapsed_ms(start, esp_timer_get_time()));
+}
+
 static void rx_worker(void *arg)
 {
     net_t *n = arg;
     qr_cache_init(n->cfg->voice);
+    bool boot = true;
     for (;;) {
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
         if (!n->keep_error) {
             qr_status_set("sleeping", "Say 大小姐 to start");
         }
-        while (!qr_audio_take_wake(n->audio, 1000)) {
+        while (!qr_audio_take_wake(n->audio, boot ? 250 : 1000)) {
+            if (boot && sta_up() && time(NULL) >= 1704067200) {
+                boot = false;
+                prefetch(n);
+                if (n->wake_pending) break;
+            }
 #if QR_TLS_CACHE
             expire_ticket(n, false);
 #endif
         }
+        boot = false;
         n->wake_us.taken = esp_timer_get_time();
         qr_audio_connecting(n->audio);
         n->wake_pending = true;
@@ -1068,14 +1251,7 @@ static void rx_worker(void *arg)
         if (n->keep_error) expire_ticket(n, true);
 #endif
         if (qr_greeting_publish()) ESP_LOGI(TAG, "wake cache refreshed");
-        // run_session has already joined TX and destroyed the WS client.
-        // No callback can enqueue a slot or finish a fragment past this point.
-        n->incoming = NULL;
-        n->fragment = (qr_fragment_t){0};
-        xQueueReset(n->packets);
-        xQueueReset(n->free_slots);
-        qr_rx_pool_release(&n->rx_pool, dispose_rx);
-        mbedtls_platform_zeroize(n->buf->update, sizeof(n->buf->update));
+        release_rx(n);
         // One optimistic save at most, after audio shutdown and TX teardown.
         // A concurrent web edit wins. Never retry against another revision.
         if (qr_persona_close(&n->buf->persona) != QR_PROFILE_OK) {

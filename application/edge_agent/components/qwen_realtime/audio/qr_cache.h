@@ -11,7 +11,7 @@ typedef struct {
 
 // RX owner only. Prepare and replace only while audio has released its clip.
 void qr_cache_init(const char *voice);
-void qr_cache_prepare(const qr_profile_t *profile);
+bool qr_cache_prepare(const qr_profile_t *profile);
 bool qr_cache_put(const int16_t *pcm, size_t count, unsigned hz);
 
 // Audio owner only. Pick after prepare, discard snapshot before next mutation.

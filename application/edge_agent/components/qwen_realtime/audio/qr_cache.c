@@ -39,24 +39,25 @@ void qr_cache_init(const char *voice)
 
 // Compare just the persona used for this voice and user. A save of another
 // user's settings or a revision increment does not change this greeting.
-void qr_cache_prepare(const qr_profile_t *p)
+bool qr_cache_prepare(const qr_profile_t *p)
 {
-    if (!bank) return;
+    if (!bank) return false;
     if (voice_id >= QR_STYLE_COUNT || !qr_profile_valid(p)) {
         prepared = false;
         memset(bank, 0, sizeof(*bank));
-        return;
+        return false;
     }
     const qr_person_t *person = p->active ? &p->people[p->active - 1] : NULL;
     if (prepared && bank->active == p->active && !strcmp(bank->soul, p->soul) &&
         !strcmp(bank->style, p->styles[voice_id]) &&
-        (!person || !memcmp(&bank->person, person, sizeof(*person)))) return;
+        (!person || !memcmp(&bank->person, person, sizeof(*person)))) return true;
     memset(bank, 0, sizeof(*bank));
     bank->active = p->active;
     strcpy(bank->soul, p->soul);
     strcpy(bank->style, p->styles[voice_id]);
     if (person) bank->person = *person;
     prepared = true;
+    return true;
 }
 
 static void encode(uint8_t *block, const int16_t *pcm, size_t n)

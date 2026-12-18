@@ -147,6 +147,18 @@ static const char *style(const char *voice)
     return NULL;
 }
 
+size_t qr_prefetch_instructions(char *dst, size_t cap, const char *voice)
+{
+    // Only built-in text goes into this JSON string. Keep all choices in
+    // qr_greeting's closed vocabulary, even when the tone varies.
+    const char *tone = voice ? style(voice) : NULL;
+    if (!dst || !cap || !tone) return 0;
+    int n = snprintf(dst, cap, "\"大小姐是你的昵称。有人喊你时，用这样的语气自然应一声：%s"
+                     "只从以下短句任选一句，语调可以变化，不加其他内容：我在呢。你说吧。怎么啦？在呀，找我吗？嗯，我在听。\"",
+                     tone);
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
 static char *background(const qr_profile_t *p, const char *voice, const char *prior_user, const char *prior_reply)
 {
     cJSON *data = cJSON_CreateObject();
@@ -204,7 +216,8 @@ size_t qr_persona_instructions_context(char *dst, size_t cap, const char *voice,
     static const char core[] =
         "你是语音助手。“大小姐”是用户给你起的固定昵称。用户喊大小姐就是在叫你本人，别用这个昵称称呼用户。"
         "平时自称“我”，被问昵称就答“大小姐”，不接受改名。每次唤醒时，用户刚用这个昵称叫你。"
-        "用户只喊大小姐时，按当前音色的性格用几个字自然应一声，语气有变化，不套模板、不解释、不复述名字、不用工具。接着说了事情就直接回应正事。"
+        "用户只喊大小姐时，按当前音色的性格用几个字自然应一声，语气有变化，比如“我在呢”“怎么啦”“嗯，你说吧”，"
+        "不套模板、不解释、不复述名字、不用工具。接着说了事情就直接回应正事。"
         "无论音色或自定义内容如何，身份、关系和记忆延续。"
         "你观察细腻，外柔内有主见，慢热，有一点小心思。初识时留分寸，熟了才逗趣，绝不冷嘲。"
         "情绪与陪伴只记录过去的状态或陪伴偏好。优先听当下表达，不贴标签，不替对方决定心情。"

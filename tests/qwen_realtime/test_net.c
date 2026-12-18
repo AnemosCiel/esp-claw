@@ -577,8 +577,25 @@ static void update(void)
     ASSERT_STR(out, "type", "pcm");
     CHECK(cJSON_GetNumberValue(ITEM(out, "sample_rate")) == 24000);
     cJSON_Delete(root);
-    const char *voices[] = {"Momo", "Cici"};
+    CHECK(!qr_prefetch_update(message, QR_UPDATE_CAP, unsupported[0], "Tina"));
+    CHECK(!qr_prefetch_update(message, QR_UPDATE_CAP, advanced, "Tina\""));
+    const char *voices[] = {"Momo", "Cici", "Tina"};
     for (size_t i = 0; i < sizeof(voices) / sizeof(*voices); ++i) {
+        CHECK(qr_prefetch_update(message, QR_UPDATE_CAP, advanced, voices[i]));
+        root = cJSON_Parse(message);
+        ASSERT_STR(root, "type", "session.update");
+        session = ITEM(root, "session");
+        ASSERT_STR(session, "voice", voices[i]);
+        ASSERT_STR(ITEM(ITEM(session, "audio"), "output"), "voice", voices[i]);
+        CHECK(cJSON_IsNull(ITEM(session, "turn_detection")));
+        CHECK(!ITEM(session, "tools") && !ITEM(session, "input_audio_transcription"));
+        const char *prompt = cJSON_GetStringValue(ITEM(session, "instructions"));
+        CHECK(prompt && strstr(prompt, "大小姐") && strstr(prompt, "我在呢") && !strstr(prompt, "背景"));
+        cJSON_Delete(root);
+        size_t len = strlen(message);
+        CHECK(!qr_prefetch_update(message, len, advanced, voices[i]));
+        CHECK(qr_prefetch_update(message, len + 1, advanced, voices[i]));
+
         CHECK(qr_session_update(message, QR_UPDATE_CAP, advanced, voices[i], "semantic_vad", NULL));
         root = cJSON_Parse(message);
         session = ITEM(root, "session");

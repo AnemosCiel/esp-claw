@@ -15,23 +15,31 @@ const uint8_t *ack_blob(size_t *bytes) { *bytes = 0; return NULL; }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); \
     exit(EXIT_FAILURE); } ++checks; } while (0)
 
-static void receive(const char *json)
+static qr_action_t receive(const char *json)
 {
     qr_event_t event;
+    bool silent = session.silent_wake;
     qr_action_t action = qr_session_receive(&session, json, strlen(json), &event);
+    if (silent) CHECK(event.silent);
     if (action == QR_BEGIN && event.greeting) qr_greeting_begin(&session);
     if (action == QR_AUDIO) qr_greeting_pcm(pcm, 4800);
     qr_greeting_event(&session, action, &event);
     qr_event_free(&event);
+    return action;
+}
+
+static void response_audio(void)
+{
+    receive("{\"type\":\"response.created\",\"response\":{\"id\":\"a\"}}");
+    receive("{\"type\":\"response.audio.delta\",\"response_id\":\"a\",\"delta\":\"AQI=\"}");
+    receive("{\"type\":\"response.audio.done\",\"response_id\":\"a\"}");
 }
 
 static void start(bool wake, unsigned hz)
 {
     session = (qr_session_t){.phase = QR_READY, .wake_response = wake,
                              .silent_wake = wake && hz == 16000, .output_hz = hz};
-    receive("{\"type\":\"response.created\",\"response\":{\"id\":\"a\"}}");
-    receive("{\"type\":\"response.audio.delta\",\"response_id\":\"a\",\"delta\":\"AQI=\"}");
-    receive("{\"type\":\"response.audio.done\",\"response_id\":\"a\"}");
+    response_audio();
 }
 
 #define TRANSCRIPT(line) "{\"type\":\"response.audio_transcript.done\",\"response_id\":\"a\",\"transcript\":\"" line "\"}"
@@ -94,6 +102,15 @@ int main(void)
     receive("{\"type\":\"response.done\",\"response\":{\"id\":\"a\",\"status\":\"completed\","
             "\"output\":[{\"type\":\"message\",\"content\":[{\"transcript\":\"找我有什么事呀？\"}]}]}}");
     CHECK(qr_greeting_publish() && qr_cache_pick(QR_ACK_WAKE, &clip) == old);
+    // Boot prefetch has no microphone, input ASR or user turn.
+    session = (qr_session_t){.phase = QR_WAIT_WAKE_COMMIT, .input_blocked = true, .output_hz = 24000};
+    CHECK(receive("{\"type\":\"input_audio_buffer.committed\"}") == QR_WAKE_COMMITTED);
+    session.silent_wake = session.wake_response = true;
+    response_audio();
+    receive(TRANSCRIPT("嗯，我在听。"));
+    receive(done);
+    CHECK(!session.user_turn && !session.tools_allowed && session.asr == QR_ASR_NONE);
+    CHECK(qr_greeting_publish() && qr_cache_pick(QR_ACK_WAKE, &clip) && clip.samples == 3200);
     printf("greeting: %u/%u checks PASS\n", checks, checks);
     return 0;
 }

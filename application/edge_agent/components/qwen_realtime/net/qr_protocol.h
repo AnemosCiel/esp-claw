@@ -124,6 +124,8 @@ typedef struct {
 /* All non-NULL values in the event are borrowed until qr_event_free(). */
 qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event);
 void qr_event_free(qr_event_t *event);
+// Manual synthetic wake only. No user context, tools or input transcription.
+bool qr_prefetch_update(char *dst, size_t cap, const char *model, const char *voice);
 bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                        const qr_profile_t *profile);
 bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
