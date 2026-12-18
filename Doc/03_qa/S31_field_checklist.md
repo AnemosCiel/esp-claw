@@ -66,7 +66,7 @@ COM3 确认 ESP32-S31、16 MiB；旧数据完整备份经 ROM `verify-flash` 验
 
 150.2 秒三份统计的单轮最长到包间隔 418 / 648 / 658 ms，累计欠载 4 / 4 / 7，溢出均为 0，上行丢弃 278 / 340 / 402。后续 COM4 被动监测 160 秒共 8 组，最后两份相隔 30.69 秒，累计欠载由 8 增至 33、溢出为 0、上行丢弃由 544 增至 790，旧版音频写入累计最大间隔 1072 ms（约 1.07 秒）。间歇断音根因仍待核实。
 
-后续 `60569dca` full 28 步 PASS，未烧录。以下清单仅用于当前候选，历史烧录和测试结果不得沿用。
+后续 `60569dca` full 28 步 PASS，未烧录。以下清单仅用于当时候选，历史烧录和测试结果不得沿用。
 
 ## 一阶段最低功能必验
 
@@ -100,7 +100,7 @@ COM3 确认 ESP32-S31、16 MiB；旧数据完整备份经 ROM `verify-flash` 验
 - [ ] 损坏记录恢复：在可控测试条件下检查页面提示和重新填写路径；无安全复现条件则标未测。
 - [ ] 完成后停止采集，按隐私要求保存或删除脱敏日志；汇总未通过和未测项目。
 
-## 候选版本专项（功能待现场验证）
+## 历史候选版本专项（功能待现场验证）
 
 2026-12-17 19:28 +08，按用户授权升级 `feat/s31-qwen-realtime` 的 HEAD `5f3389b5`，使用代码 `608866f0` 净树 fast 36/36 的原产物。应用 SHA-256 为 `0d98ff24dfb3aa031abe7b6dd1990ba8cefb31530e4866bf58bcb24385329548`。COM3 确认 S31、16 MiB，板端分区表 SHA 与本地一致。原活动槽为 `ota_1` seq4，向 `ota_0` 的 `0x20000` 写入 3,767,776 字节，经 ROM 独立 `verify-flash` 校验匹配，再仅切换首选择扇区 `0x10000` 为 seq5。首选择扇区独立 `verify-flash` 后读回两扇区，seq4 未变。未写 NVS、SYSTEM、storage，未备份旧固件。
 
@@ -146,7 +146,7 @@ COM4 115200 的脱敏启动摘要见 `.ci/field-608866f0/boot-summary.json`。�
 
 ## 2026-12-17 唤醒候选现场验收（待授权上板）
 
-- 候选 `66f2a7ee` 净树 fast 35/35 PASS，27.92 秒，Host 132789，应用 3783488 B，DIRAM 111120/503744，3 条 IDF 蓝牙 Kconfig 提示；reviewer PASS。报告 `.ci/qa-66f2a7ee-fast.json`。现板仍为 `a68065ae`。
+- 候选 `66f2a7ee` 净树 fast 35/35 PASS，27.92 秒，Host 132789，应用 3783488 B，DIRAM 111120/503744，3 条 IDF 蓝牙 Kconfig 提示；reviewer PASS。报告 `.ci/qa-66f2a7ee-fast.json`。当时板上为 `a68065ae`。
 - 旧板两次本地识别至首段送 I2S 约 2.22 / 6.39 秒，并非嘴停或听感时延；四轮普通首包 484–987 ms，累计 `server_cancelled` 无法归因。脱敏证据见 `.ci/field-a68065ae/wake-delay-{before,check,after-dialog,events}.json`。
 - [ ] 固定播放音量，无唤醒词视频记录时长与每小时误唤醒次数；视频背景下真人远、近距离各喊同一唤醒词，分别记录尝试数和成功数及漏检。
 - [ ] 单喊听短应、核对昵称与自称；直接接说检查首字、首声及回答，记录独立声学时间。
@@ -166,7 +166,7 @@ COM4 115200 的脱敏启动摘要见 `.ci/field-608866f0/boot-summary.json`。�
 
 ## 2026-12-17 唤醒速度与候选
 
-现板 `34312d5e` 的观测中，两次离线命中至首写 I2S 为 3928 / 1960 ms，非声学端到端。第二次候选 score 0.1506、bg 20、recent 90、accepted 1，分段为 prep 3、created 562、updated 142、quiet 0、send 274、ack 80、first 701 ms，播放缓冲 101 ms，恢复睡眠时卡顿/丢帧/打断为零。证据 `.ci/field-34312d5e/wake-speed-{before,events,after}.json`。听感、漏唤率与视频误唤待验。旧板数值不代表候选优化收益。
+旧版 `34312d5e` 的观测中，两次离线命中至首写 I2S 为 3928 / 1960 ms，非声学端到端。第二次候选 score 0.1506、bg 20、recent 90、accepted 1，分段为 prep 3、created 562、updated 142、quiet 0、send 274、ack 80、first 701 ms，播放缓冲 101 ms，恢复睡眠时卡顿/丢帧/打断为零。证据 `.ci/field-34312d5e/wake-speed-{before,events,after}.json`。听感、漏唤率与视频误唤待验。旧板数值不代表候选优化收益。
 
 候选 `4ef968d3` 未烧录。净树 fast 37/37 PASS、157.891 秒、Host 132801，reviewer 无阻断，见 `.ci/qa-4ef968d3-fast.json`。
 
@@ -174,9 +174,17 @@ COM4 115200 的脱敏启动摘要见 `.ci/field-608866f0/boot-summary.json`。�
 
 票据控制流桩模拟 6/6 场景、30 项断言通过，覆盖正常携票、重定向禁止、到期冷连、握手失败剩余预算回退、证书错误及预算耗尽不重试。不能证明服务端接受恢复。见 `.ci/ticket-smoke/result.log`。
 
-## 77eebf92 候选现场验收
+## 77eebf92 现场验收
 
-现板仍为 `34312d5e`，候选未上板。以下均待授权及现场验证。
+2026-12-18 21:42（UTC+8）经用户授权在 COM3 升级 S31 16 MiB，分区表匹配。保留 `ota_1` seq8，应用写入 `ota_0`（0x20000），选择扇区 0x10000 更新为 seq9，ROM 双校验通过。未写 NVS，未备份旧版。COM4 观察 17.02 秒仅启动一次，槽位和 ELF 匹配。两次 HTTPS 指纹匹配，boot_id 稳定，状态 sleeping。独立 QA 复核通过。证据见 `.ci/field-77eebf92/{preflight,flash-summary,boot-summary,status-summary}.json`。
+
+采集前用户反馈唤醒响应偏慢。21:46 首轮离线识别成功，走云端至首写 I2S 为 2248 ms。prep / created / updated / quiet / send / ack / first 分别为 3 / 524 / 443 / 0 / 189 / 79 / 800 ms，TLS 460 ms 和 WS 52 ms 已计入 created，PCM 至 I2S 为 93 ms。模型选中时间技能，`skill_local_time ok=1 peak_bytes=4222`，该轮 `speech_end_to_first_delta` 为 1263 ms，PCM 至 I2S 为 280 ms。日志不能确认实际听感、报时内容或灯光动作。
+
+21:49 非停机读取显示 `mounted=prepared=1`，唤醒及打断短句均为零，slot 0 补充失败一次，`done=1 cancelled=0`，启动后 453.38 秒前不可重试，符合 5 分钟退避。失败原因待查。证据见 `.ci/field-77eebf92/{wake-live,cache-state}.jsonl`。
+
+21:51 第二轮离线命中，云端至首写 I2S 为 1977 ms。上述七段依次为 3 / 524 / 176 / 0 / 164 / 78 / 866 ms，created 含 TLS 451 ms 和 WS 68 ms，PCM 至 I2S 为 84 ms。时间技能再次执行成功，`peak_bytes=4222`，`speech_end_to_first_delta` 为 1016 ms，PCM 至 I2S 为 258 ms。21:52:13 会话因 `idle_timeout` 关闭。
+
+21:52:15 slot 1 补充失败，退避 600 秒。复查 `mounted=prepared=1`、`failures=2`，两类短句仍为零，未见收发超时。原因未定位，补充过程见 `.ci/field-77eebf92/synth-observe.json`。听感、报时正确性及以下各项仍需完整验收。
 
 - [ ] 分别检查冷缓存、补充后和重启后的短句，切换音色及修改人格后检查匹配与回退。记录 `wake_to_cache_i2s_ms` 或 `wake_to_cloud_i2s_ms`，另行测量实际出声。
 - [ ] 验证单喊和直接接说、打断及存储不可用时的听感和恢复。不得以软件时间代替声学结果。
