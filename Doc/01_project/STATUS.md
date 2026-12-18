@@ -1,6 +1,9 @@
 # 项目状态
 
-2026-12-19 05:49（UTC+8）· 分支 `feat/s31-qwen-realtime` · 现板代码 `83c6cec6`，启动及 HTTPS 已观察，唤醒听感和速度待测。
+2026-12-19 06:00（UTC+8）· 分支 `feat/s31-qwen-realtime` · 现板 `83c6cec6`，候选 `e5f333bb` 未上板。
+
+- 05:55 现板本次命中本地缓存，从离线识别成功到首写 I2S 为 440 ms，会话就绪晚于该日志约 388 ms。结束时缓存刷新成功，无收发超时。非声学延迟，见 `.ci/field-83c6cec6/wake-speed.jsonl`。
+- 候选 `e5f333bb` 净树 fast 45/45 PASS、41.344 秒，Host 133464（audio 127279），reviewer PASS，见 `.ci/qa-e5f333bb-fast.json`。命中后计时与 DMA 清理重叠，满足 256 ms 和清理后 4 帧连续静音方可提前播放，疑似接话或采集异常退回原 8 帧。理论最多节省 128 ms，声学效果和直接接话待实板验证。
 
 - 05:48 授权升级 S31 16 MiB：`ota_1` seq10，保留原 `ota_0` seq9；ROM 应用及选择扇区校验通过，未写 NVS、未备份旧版。启动观察 17.08 秒，HTTPS 指纹匹配，sleeping，音色仅报告 `other`。见 `.ci/field-83c6cec6/`。独立 QA 复核启动及待机 PASS，5/5 文件字节比对通过。
 - `83c6cec6` 干净 fast 45/45 PASS、31.422 秒，Host 133409（audio 127224、cache 25、greeting 18、net 3102），见 `.ci/qa-83c6cec6-fast.json`。独立 reviewer 复核 PASS，单条 PSRAM 滚动问候待实板验收。当前每次待机单喊仍可能产生一次云端问候费用。
