@@ -1,13 +1,17 @@
 # 项目状态
 
-2026-12-19 06:26（UTC+8）· 分支 `feat/s31-qwen-realtime` · 现板 `e5f333bb`，用户反馈体验良好。候选 `8e26a38f` 未烧录。
+2026-12-19 06:41（UTC+8）· 分支 `feat/s31-qwen-realtime` · 现板 `8e26a38f`。上一版 `e5f333bb` 用户反馈体验良好。
 
-- 候选 `8e26a38f` 上电后符合条件时最多静默预取一次问候，保持待机监听。净树 fast 45/45 PASS、36.25 秒，Host 133512（net 3136、greeting 32），应用 3,876,896 B，占 OTA 73.95%。reviewer PASS，3 条 ESP-IDF 蓝牙 Kconfig NOTE，见 `.ci/qa-8e26a38f-fast.json`。首唤、抢占与失败回退待实板验证。
+- 现板上电后符合条件时最多静默预取一次问候，保持待机监听。净树 fast 45/45 PASS、36.25 秒，Host 133512（net 3136、greeting 32），应用 3,876,896 B，占 OTA 73.95%。reviewer PASS，3 条 ESP-IDF 蓝牙 Kconfig NOTE，见 `.ci/qa-8e26a38f-fast.json`。首唤、抢占与失败回退待实板验证。
+
+- 06:41:46 升级至 `ota_1` seq12，ROM 应用及选择扇区校验通过，保留 `ota_0` seq11，未写 NVS。启动第 5.58 秒记录 `boot_prefetch=published elapsed_ms=1865`，音色 Momo，板端待机稳定。独立启动 QA PASS，7/7 逐字节一致，启动槽与 ELF 匹配，HTTPS 启动 ID 稳定。见 `.ci/field-8e26a38f/`。首唤听感待验。
+- 06:43:03 首次离线唤醒命中缓存，识别到首写 I2S 为 435 ms，首写日志早于 Session ready 约 367 ms。见 `.ci/field-8e26a38f/wake-live.jsonl`。实际声学和听感待验。
+- 首轮 06:43:35 `idle_timeout`，问候发布并刷新，VAD 打断、缓冲满及收发超时均为零。06:43:39 第二次本地命中首写 312 ms。用户反馈速度挺快，但音频开头疑似缺失，原因未定，现场问题未解决。
 
 - 06:07 授权升级 `e5f333bb` 至 `ota_0` seq11，ROM 应用及首选择扇区校验通过，保留 `ota_1` seq10，未写 NVS。启动观察 17.05 秒，HTTPS 指纹匹配，状态 sleeping。独立 QA 核对现场文件与 CI 一致 7/7，启动槽和 ELF 一致。见 `.ci/field-e5f333bb/`。
-- 现板两次走云端，识别到首写 I2S 为 1864 / 1608 ms。首轮 `result=transcript` 未发布并经 `end_tool` 结束，第二轮 `idle_timeout` 后 `result=published`，缓存已刷新。两轮 VAD 打断、缓冲满及收发超时均为零。见 `.ci/field-e5f333bb/wake-live.jsonl`。实际声学延迟和直接接话待验。
+- 上一版两次走云端，识别到首写 I2S 为 1864 / 1608 ms。首轮 `result=transcript` 未发布并经 `end_tool` 结束，第二轮 `idle_timeout` 后 `result=published`，缓存已刷新。两轮 VAD 打断、缓冲满及收发超时均为零。见 `.ci/field-e5f333bb/wake-live.jsonl`。实际声学延迟和直接接话待验。
 - 05:55 上一版 `83c6cec6` 本次命中本地缓存，从离线识别成功到首写 I2S 为 440 ms，会话就绪晚于该日志约 388 ms。结束时缓存刷新成功，无收发超时。非声学延迟，见 `.ci/field-83c6cec6/wake-speed.jsonl`。
-- 现板 `e5f333bb` 净树 fast 45/45 PASS、41.344 秒，Host 133464（audio 127279），reviewer PASS，见 `.ci/qa-e5f333bb-fast.json`。命中后计时与 DMA 清理重叠，满足 256 ms 和清理后 4 帧连续静音方可提前播放，疑似接话或采集异常退回原 8 帧。理论最多节省 128 ms，声学效果和直接接话待实板验证。
+- 上一版 `e5f333bb` 净树 fast 45/45 PASS、41.344 秒，Host 133464（audio 127279），reviewer PASS，见 `.ci/qa-e5f333bb-fast.json`。命中后计时与 DMA 清理重叠，满足 256 ms 和清理后 4 帧连续静音方可提前播放，疑似接话或采集异常退回原 8 帧。理论最多节省 128 ms，声学效果和直接接话待实板验证。
 
 - 05:48 授权升级 S31 16 MiB：`ota_1` seq10，保留原 `ota_0` seq9；ROM 应用及选择扇区校验通过，未写 NVS、未备份旧版。启动观察 17.08 秒，HTTPS 指纹匹配，sleeping，音色仅报告 `other`。见 `.ci/field-83c6cec6/`。独立 QA 复核启动及待机 PASS，5/5 文件字节比对通过。
 - `83c6cec6` 干净 fast 45/45 PASS、31.422 秒，Host 133409（audio 127224、cache 25、greeting 18、net 3102），见 `.ci/qa-83c6cec6-fast.json`。独立 reviewer 复核 PASS，单条 PSRAM 滚动问候待实板验收。当前每次待机单喊仍可能产生一次云端问候费用。

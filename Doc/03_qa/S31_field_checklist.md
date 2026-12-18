@@ -1,8 +1,14 @@
 # S31 现场验收清单（已升级并完成启动观察，功能待测）
 
-## `8e26a38f` 上电预取候选（未上板）
+## `8e26a38f` 上电预取现场记录
 
-净树 fast 45/45 PASS，reviewer PASS，见 `.ci/qa-8e26a38f-fast.json`。现板仍为 `e5f333bb`，用户反馈体验良好。
+净树 fast 45/45 PASS，reviewer PASS，见 `.ci/qa-8e26a38f-fast.json`。上一版 `e5f333bb` 用户反馈体验良好。
+
+2026-12-19 06:41:46（UTC+8）升级至 `ota_1` seq12，ROM 应用及选择扇区校验通过，保留 `ota_0` seq11，未写 NVS。启动第 5.58 秒记录 `boot_prefetch=published elapsed_ms=1865`，音色 Momo，板端待机稳定。独立启动 QA PASS，7/7 逐字节一致，启动槽与 ELF 匹配，HTTPS 启动 ID 稳定。见 `.ci/field-8e26a38f/`。首唤听感待验。
+
+06:43:03 首次离线唤醒命中缓存，识别到首写 I2S 为 435 ms，首写日志早于 Session ready 约 367 ms。见 `.ci/field-8e26a38f/wake-live.jsonl`。实际声学和听感待验。
+
+首轮 06:43:35 `idle_timeout`，问候发布并刷新，VAD 打断、缓冲满及收发超时均为零。06:43:39 第二次本地命中首写 312 ms。用户反馈速度挺快，但音频开头疑似缺失，原因未定，现场问题未解决。
 
 - [ ] 上电联网后检查 `boot_prefetch=published|preempted|failed`，验证成功预取后首次唤醒和正常热滚动。分别记录首写 I2S 与独立声学出声时间。
 - [ ] 预取期间立即唤醒并接话，检查抢占及首字。检查预取失败后的云端回退。预算为协作式，握手抢占可能仍等待。
@@ -12,7 +18,7 @@
 
 用户授权升级 `e5f333bb` 至 `ota_0` seq11，ROM 应用及首选择扇区校验通过，保留 `ota_1` seq10，未写 NVS。启动观察 17.05 秒，HTTPS 指纹匹配，两次采样 boot_id 稳定，状态 sleeping。独立 QA 核对现场文件与 CI 一致 7/7，启动槽和 ELF 一致。见 `.ci/field-e5f333bb/{preflight,flash-summary,boot-summary,status-summary}.json`。
 
-现板首轮云端唤醒从识别到首写 I2S 为 1864 ms，问候校验 `result=transcript` 未发布，会话经 `end_tool` 结束。第二轮仍走云端，首写 I2S 为 1608 ms，经 `idle_timeout` 结束，06:11:30 `result=published` 且缓存刷新。两轮 VAD 打断、缓冲满和收发超时均为零。见 `.ci/field-e5f333bb/wake-live.jsonl`。本地缓存命中、直接接话及实际声学延迟待验。
+上一版首轮云端唤醒从识别到首写 I2S 为 1864 ms，问候校验 `result=transcript` 未发布，会话经 `end_tool` 结束。第二轮仍走云端，首写 I2S 为 1608 ms，经 `idle_timeout` 结束，06:11:30 `result=published` 且缓存刷新。两轮 VAD 打断、缓冲满和收发超时均为零。见 `.ci/field-e5f333bb/wake-live.jsonl`。本地缓存命中、直接接话及实际声学延迟待验。
 
 06:11:54 至 06:14:24 追加监听未记录到第三次离线唤醒，不能据此推断漏唤。
 
@@ -222,7 +228,7 @@ COM4 115200 的脱敏启动摘要见 `.ci/field-608866f0/boot-summary.json`。�
 
 2026-12-19 05:55（UTC+8）上一版 `83c6cec6` 单次命中本地缓存，离线识别至首写 I2S 为 440 ms，会话就绪晚于首写日志约 388 ms。会话结束 `result=published`，缓存刷新成功，收发超时为零。见 `.ci/field-83c6cec6/wake-speed.jsonl`。该数据不是声学延迟。
 
-现板 `e5f333bb` 净树 fast 45/45 PASS，reviewer PASS，见 `.ci/qa-e5f333bb-fast.json`。热缓存提前播放理论最多节省 4 帧共 128 ms，收益待实测。
+上一版 `e5f333bb` 净树 fast 45/45 PASS，reviewer PASS，见 `.ci/qa-e5f333bb-fast.json`。热缓存提前播放理论最多节省 4 帧共 128 ms，收益待实测。
 
 - [ ] 对比单喊的首写 I2S 与实际声学延迟，并检查直接接话首字、疑似语音及采集间断时的回退。
 
