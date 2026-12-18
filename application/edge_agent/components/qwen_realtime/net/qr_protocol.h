@@ -71,6 +71,9 @@ typedef struct {
     bool updated;
     bool awaiting_reply;
     bool wake_response; // Manual response.create while the real mic is still gated.
+    bool silent_wake; // Pending or active cache refresh, never a foreground reply.
+    bool retired_create; // Cancel crossed an unacknowledged manual request.
+    char silent_id[QR_ID_CAP]; // Keep retired refresh IDs out of all subsequent turns.
     bool input_blocked; // RX snapshot for this packet, including its arrival time.
     bool wait_for_speech; // Reject unsourced continuations after a local stop.
     char speech_id[QR_ID_CAP];
@@ -112,6 +115,8 @@ typedef enum {
 typedef struct {
     enum { QR_STOP_NONE, QR_STOP_CANCELLED, QR_STOP_INCOMPLETE } server_stop;
     const char *stop_reason; // Fixed local label, never a server string.
+    bool greeting; // QR_BEGIN sourced by the one manual wake request.
+    bool silent; // This response event belongs to the refresh, including its terminal event.
     void *root;
     const char *value;
 } qr_event_t;

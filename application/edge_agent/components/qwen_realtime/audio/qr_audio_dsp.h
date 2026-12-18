@@ -53,6 +53,7 @@ typedef struct {
     bool continuing;
     bool natural;
     bool cue_sent;
+    bool local_cue; // Cached wake and its echo tail, including pre-authentication.
 } qr_mic_gate_t;
 
 void qr_mic_switch(qr_mic_gate_t *gate, qr_mic_mode_t mode, qr_pcm_ring_t *uplink);
@@ -96,8 +97,8 @@ void qr_wake_probe_frame(qr_wake_probe_t *probe, const int16_t *pcm, size_t n);
 
 enum { QR_WAKE_QUIET_FRAMES = 8, QR_WAKE_FRAMES = 128 }; // 32 ms per frame.
 
-// Exactly one owner may consume the probe. A local reply suppresses the
-// synthetic cloud prompt even if the connection opens during playback.
+// Exactly one owner may consume the probe. A local reply suppresses audible
+// cloud playback even if the connection opens during playback.
 static inline bool qr_wake_probe_claim_local(qr_wake_probe_t *probe)
 {
     if (!probe->active || probe->continuing || probe->voiced ||

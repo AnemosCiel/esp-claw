@@ -94,7 +94,11 @@ bool qr_mic_release(qr_mic_gate_t *gate, bool queued, bool in_flight, bool pa_ta
         return false;
     }
     // A read that started under protection may complete after this transition.
-    ++gate->epoch;
+    // Confirmed near speech spans the muted tail. Keep its partial frame,
+    // but invalidate unconfirmed capture as for every other protected cue.
+    if (!gate->local_cue || !gate->continuing) ++gate->epoch;
+    gate->local_cue = false;
+    gate->continuing = false;
     gate->mode = gate->mode == QR_MIC_WAKING ? QR_MIC_PREROLL : QR_MIC_LISTEN;
     gate->listen_since = now;
     return true;

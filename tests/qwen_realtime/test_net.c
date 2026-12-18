@@ -634,6 +634,43 @@ static void receive(qr_session_t *s, const char *json, qr_action_t action, const
     qr_event_free(&e);
 }
 
+static void silent_greeting(void)
+{
+    qr_session_t s = {.phase = QR_READY, .wake_response = true, .silent_wake = true};
+    const char *created = "{\"type\":\"response.created\",\"response\":{\"id\":\"hot\"}}";
+    const char *done = "{\"type\":\"response.done\",\"response\":{\"id\":\"hot\",\"status\":\"completed\"}}";
+    const char *start = "{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"user\"}";
+    const char *stop = "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"user\"}";
+    qr_event_t e;
+    CHECK(qr_session_receive(&s, created, strlen(created), &e) == QR_BEGIN);
+    CHECK(e.greeting && e.silent && !s.tools_allowed && !s.user_turn);
+    qr_event_free(&e);
+    receive(&s, "{\"type\":\"response.audio.delta\",\"response_id\":\"hot\",\"delta\":\"AQA=\"}", QR_AUDIO, "AQA=");
+    receive(&s, "{\"type\":\"response.audio.done\",\"response_id\":\"hot\"}", QR_FINISH, NULL);
+    CHECK(qr_session_receive(&s, done, strlen(done), &e) == QR_IGNORE);
+    CHECK(e.silent && !s.active && !s.silent_wake && !s.turn_completed && !s.followup.terminal);
+    qr_event_free(&e);
+
+    for (unsigned timeout = 0; timeout < 2; ++timeout) {
+        qr_session_reset(&s);
+        s.phase = QR_READY;
+        s.silent_wake = s.wake_response = true;
+        if (timeout) {
+            CHECK(!qr_session_interrupt(&s)); // create did not arrive before the bound
+            receive(&s, created, QR_IGNORE, NULL);
+        } else {
+            receive(&s, created, QR_BEGIN, NULL);
+        }
+        receive(&s, start, QR_MUTE, NULL); // never a playback interruption
+        receive(&s, stop, QR_SPEECH_END, NULL);
+        receive(&s, created, QR_IGNORE, NULL);
+        CHECK(s.user_turn && !s.silent_wake);
+        receive(&s, "{\"type\":\"response.created\",\"response\":{\"id\":\"answer\"}}", QR_BEGIN, NULL);
+        receive(&s, done, QR_IGNORE, NULL);
+        CHECK(s.active && s.tools_allowed && !strcmp(s.response_id, "answer"));
+    }
+}
+
 static void wake_greeting(void)
 {
     CHECK(qr_session_update_context(message, QR_UPDATE_CAP, QR_DEFAULT_MODEL, "Tina", "server_vad",
@@ -1975,6 +2012,7 @@ int main(void)
     memory_gate();
     memory_lifecycle();
     wake_greeting();
+    silent_greeting();
     server_stops();
     output_rates();
     protocol();

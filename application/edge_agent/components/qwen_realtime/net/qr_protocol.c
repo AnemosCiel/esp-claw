@@ -51,7 +51,8 @@ void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool listening, int64_t n
     if (!d->awake || !listening) {
         return;
     }
-    bool answering = s->user_turn || s->active || s->tools_allowed || s->awaiting_reply || f->terminal;
+    bool answering = s->user_turn || (s->active && !s->silent_wake) || s->tools_allowed ||
+                     s->awaiting_reply || f->terminal;
     if (d->initial_window && !answering) {
         d->initial_window = false;
         d->last_activity_us = now_us;
@@ -575,10 +576,12 @@ static qr_action_t server_error(const cJSON *root)
 bool qr_session_interrupt(qr_session_t *s)
 {
     bool cancel = s->active;
+    if (s->silent_wake && s->wake_response) s->retired_create = true;
 #ifdef QR_SCRIPT_SKILLS
     s->skill_authorized = false;
 #endif
     s->wake_response = false;
+    s->silent_wake = false;
     s->followup = (qr_followup_t){0};
     s->has_audio = false;
     s->active = false;
@@ -612,6 +615,12 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         if (!unique_fields(response) || !id || !*id || strlen(id) >= sizeof(s->response_id)) {
             return QR_INVALID;
         }
+        if (s->retired_create && !s->user_turn) {
+            strcpy(s->silent_id, id);
+            s->retired_create = false;
+            return QR_IGNORE;
+        }
+        if (equals(id, s->silent_id)) return QR_IGNORE;
         // An identified input is still open until its own VAD stop arrives.
         // A stale response must not consume the new speaker's turn.
         if ((s->speaking && s->speech_id[0]) || s->wait_for_speech ||
@@ -628,6 +637,13 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         strcpy(s->recent_responses[s->next_response], id);
         s->next_response = (s->next_response + 1) % history;
         strcpy(s->response_id, id);
+        event->greeting = s->wake_response;
+        if (s->silent_wake) {
+            strcpy(s->silent_id, id);
+            // Only a fresh VAD pair can replace a hidden response. A stray
+            // second create must not become an audible unsolicited reply.
+            s->wait_for_speech = true;
+        }
 #ifdef QR_SCRIPT_SKILLS
         s->skill_authorized &= s->user_turn && !s->wake_response && !s->awaiting_reply;
 #endif
@@ -815,7 +831,7 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         if (item && !reserve_speech(s, id, &speech_only)) {
             return QR_IGNORE;
         }
-        if (s->input_blocked || s->followup.hold_uplink) {
+        if (s->input_blocked || s->followup.hold_uplink || s->wake_response) {
             return QR_IGNORE;
         }
         if (speech_only && (s->speaking || s->user_turn || s->active || s->tools_allowed ||
@@ -833,7 +849,8 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         s->turn_completed = false;
         // VAD owns turn transitions. A late response.cancel has no target
         // response ID and could cancel the next turn or raise a server error.
-        bool interrupted = s->active;
+        bool interrupted = s->active && !s->silent_wake;
+        s->silent_wake = false;
         s->active = false;
         s->speaking = true;
         s->user_turn = false;
@@ -862,6 +879,7 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         // Legacy events lack an ID, but an explicit retraction still applies.
         s->user_turn = paired || (!retracted && !s->speech_id[0]);
         if (s->user_turn) {
+            s->retired_create = false;
             s->wait_for_speech = false;
         }
         return QR_SPEECH_END;
@@ -904,7 +922,18 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         }
         return QR_TRANSCRIPTION_ERROR;
     }
-    return response_event(s, root, type, event);
+    bool silent = s->silent_wake;
+    qr_action_t action = response_event(s, root, type, event);
+    if (silent) {
+        event->silent = true;
+        // Preserve ordinary response validation for the cache collector,
+        // without arming a follow-up window or publishing playback state.
+        s->followup = (qr_followup_t){0};
+        if (!s->active && !s->wake_response) {
+            s->silent_wake = false;
+        }
+    }
+    return action;
 }
 
 void qr_event_free(qr_event_t *event)

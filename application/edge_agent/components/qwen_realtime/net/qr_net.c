@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_net.h"
 #include "qr_cache.h"
-#include "qr_synth.h"
+#include "qr_greeting.h"
 #include "qr_wake_input.h"
 
 #include <inttypes.h>
@@ -47,6 +47,7 @@ enum {
     IO_BYTES = 4096,
     HANDSHAKE_TIMEOUT_MS = 20000,
     WAKE_TIMEOUT_MS = 6000,
+    REFRESH_BIND_MS = 800, // Includes upload and commit. Normal mic FIFO is 1280 ms.
     SEND_TIMEOUT_MS = 1500,
     POLL_MS = 50,
     STABLE_SEC = 30,
@@ -128,6 +129,7 @@ typedef struct {
     int64_t speech_end_us;
     bool keep_error;
     bool wake_pending; // First attempt only, through the first greeting audio.
+    bool refresh_wait; // Hot hit: no mic append before create attribution or fallback.
     bool greeting_turn; // Diagnostic only. Retained through response.done.
     int64_t wake_deadline_us;
     struct {
@@ -144,9 +146,6 @@ typedef struct {
     unsigned barges;
     unsigned overflows;
     bool ended_by_tool;
-#if CONFIG_QWEN_REALTIME_ONLY
-    bool completed_turn;
-#endif
     qr_action_t pending_tool;
     bool vad_interrupted;
     const char *turn_end;
@@ -412,33 +411,42 @@ static void report_turn(net_t *n, const char *reason)
     n->delta_count = n->max_gap_ms = 0;
 }
 
+static void send_cancel(net_t *n)
+{
+    char request[96];
+    int len = snprintf(request, sizeof(request),
+                       "{\"type\":\"response.cancel\",\"event_id\":\"qr_cancel_%" PRIu32 "\"}",
+                       ++n->cancel_id);
+    if (len > 0 && (size_t)len < sizeof(request)) {
+        send_text(n, request, (size_t)len);
+    }
+}
+
 static void cancel_turn(net_t *n)
 {
+    qr_greeting_abort();
     n->pending_tool = QR_IGNORE;
     n->speech_end_us = 0;
     qr_persona_settle(&n->buf->persona, NULL, false);
     if (qr_session_interrupt(&n->buf->session)) {
         // Only control messages use RX. The client serializes complete sends
         // with TX. Mute before touching the network, even on a stalled socket.
-        char request[96];
-        int len = snprintf(request, sizeof(request),
-                           "{\"type\":\"response.cancel\",\"event_id\":\"qr_cancel_%" PRIu32 "\"}",
-                           ++n->cancel_id);
-        if (len > 0 && (size_t)len < sizeof(request)) {
-            send_text(n, request, (size_t)len);
-        }
+        send_cancel(n);
     }
 }
 
-static void audio_delta(net_t *n, const char *delta, int64_t arrival_us)
+static void audio_delta(net_t *n, const char *delta, int64_t arrival_us, bool silent)
 {
     size_t bytes = 0;
     if (mbedtls_base64_decode((unsigned char *)n->rx_pool->decoded, sizeof(n->rx_pool->decoded), &bytes,
                               (const unsigned char *)delta, strlen(delta)) != 0 ||
         bytes == 0 || bytes % sizeof(int16_t)) {
-        fail(n, NET_FRAME);
+        qr_greeting_abort();
+        if (!silent) fail(n, NET_FRAME);
         return;
     }
+    if (silent || n->greeting_turn) qr_greeting_pcm(n->rx_pool->decoded, bytes / sizeof(int16_t));
+    if (silent) return;
     if (n->last_delta_us) {
         uint32_t gap_ms = (uint32_t)((arrival_us - n->last_delta_us) / 1000);
         if (gap_ms > n->max_gap_ms) {
@@ -470,6 +478,8 @@ static void sync_followup(net_t *n, bool listening)
     atomic_store(&n->hold_uplink, s->followup.hold_uplink);
 }
 
+static void start_uplink(net_t *n, bool greeting);
+
 static void commit_wake(net_t *n)
 {
     size_t samples = 0;
@@ -479,12 +489,18 @@ static void commit_wake(net_t *n)
         return;
     }
     n->wake_us.upload = esp_timer_get_time();
-    n->wake_deadline_us = n->wake_us.upload + WAKE_TIMEOUT_MS * 1000;
+    n->wake_deadline_us = n->wake_us.upload + (n->refresh_wait ? REFRESH_BIND_MS : WAKE_TIMEOUT_MS) * 1000;
     // session.updated consumed the initial payload. RX rebuilds the VAD
     // update only after the commit acknowledgement.
     char *scratch = n->buf->update;
     while (samples) {
-        if (esp_timer_get_time() >= n->wake_deadline_us) {
+        if (n->refresh_wait && (qr_audio_wake_following(n->audio) || esp_timer_get_time() >= n->wake_deadline_us)) {
+            // No commit yet. Clear any synthetic prefix before enabling real audio.
+            static const char clear[] = "{\"type\":\"input_audio_buffer.clear\"}";
+            if (send_text(n, clear, sizeof(clear) - 1)) start_uplink(n, false);
+            return;
+        }
+        if (!n->refresh_wait && esp_timer_get_time() >= n->wake_deadline_us) {
             fail(n, NET_REPLY);
             return;
         }
@@ -505,6 +521,7 @@ static void commit_wake(net_t *n)
 
 static void start_uplink(net_t *n, bool greeting)
 {
+    n->refresh_wait = false;
     // Restore only turn detection. WS ordering puts this before all mic
     // appends, even if response.created precedes the second session.updated.
     if (n->wake_pending) {
@@ -529,6 +546,38 @@ static unsigned elapsed_ms(int64_t start, int64_t end)
     return end > start ? (unsigned)((end - start) / 1000) : 0;
 }
 
+static void abandon_refresh(net_t *n)
+{
+    qr_session_t *s = &n->buf->session;
+    bool requested = s->wake_response || s->active;
+    qr_greeting_abort();
+    qr_session_interrupt(s);
+    if (n->refresh_wait) {
+        // TX has never run on this socket. Only here can an unscoped cancel
+        // be sent without racing the user's next VAD response.
+        if (requested) send_cancel(n);
+        s->phase = QR_READY;
+        start_uplink(n, false);
+    }
+}
+
+static void silent_packet(net_t *n, qr_action_t action, qr_event_t *event, int64_t arrival_us)
+{
+    qr_session_t *s = &n->buf->session;
+    if (qr_audio_wake_following(n->audio) || esp_timer_get_time() >= n->wake_deadline_us ||
+        action == QR_INVALID || action == QR_SERVER_ERROR) {
+        abandon_refresh(n);
+        return;
+    }
+    if (action == QR_BEGIN && event->greeting && n->refresh_wait) {
+        qr_greeting_begin(s);
+        n->wake_deadline_us = n->wake_us.upload + WAKE_TIMEOUT_MS * 1000;
+        start_uplink(n, false);
+    } else if (action == QR_AUDIO) {
+        audio_delta(n, event->value, arrival_us, true);
+    }
+}
+
 static void handle_packet(net_t *n, const packet_t *packet)
 {
     qr_event_t event;
@@ -539,6 +588,12 @@ static void handle_packet(net_t *n, const packet_t *packet)
     }
     bool had_audio = session->has_audio; // QR_MUTE clears this in the parser.
     qr_action_t action = qr_session_receive(session, packet->data, packet->length, &event);
+    if (event.silent || ((n->refresh_wait || session->silent_wake) && action == QR_SERVER_ERROR)) {
+        silent_packet(n, action, &event, packet->arrival_us);
+        qr_greeting_event(session, action, &event);
+        qr_event_free(&event);
+        return;
+    }
     bool was_playing = false;
     if (event.server_stop != QR_STOP_NONE) {
         qr_diag_server_stop(event.server_stop == QR_STOP_INCOMPLETE);
@@ -561,6 +616,9 @@ static void handle_packet(net_t *n, const packet_t *packet)
         n->wake_us.enabled = esp_timer_get_time();
         if (n->wake_pending && qr_audio_wake_greeting(n->audio)) {
             commit_wake(n);
+        } else if (n->wake_pending && qr_audio_wake_cached(n->audio) && !qr_audio_wake_following(n->audio)) {
+            n->refresh_wait = true;
+            commit_wake(n);
         } else {
             start_uplink(n, false);
         }
@@ -568,16 +626,20 @@ static void handle_packet(net_t *n, const packet_t *packet)
         break;
     case QR_WAKE_COMMITTED: {
         n->wake_us.confirmed = esp_timer_get_time();
-        bool greeting = qr_audio_wake_quiet(n->audio, false);
+        bool greeting = n->refresh_wait ? !qr_audio_wake_following(n->audio) &&
+                                          esp_timer_get_time() < n->wake_deadline_us :
+                                        qr_audio_wake_quiet(n->audio, false);
         static const char create[] = "{\"type\":\"response.create\"}";
         if (!greeting || send_text(n, create, sizeof(create) - 1)) {
             session->wake_response = greeting;
-            start_uplink(n, greeting);
+            session->silent_wake = greeting && n->refresh_wait;
+            if (!session->silent_wake) start_uplink(n, greeting);
         }
         break;
     }
     case QR_BEGIN:
-        n->greeting_turn = n->wake_pending;
+        n->greeting_turn = event.greeting && n->wake_pending;
+        if (n->greeting_turn) qr_greeting_begin(session);
         // Keep capturing a possible continuation until greeting audio arrives.
         if (!n->wake_pending && !qr_audio_begin(n->audio)) {
             // A stop for the previous reply raced the parser. Never issue an
@@ -610,7 +672,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
                 break;
             }
         }
-        audio_delta(n, event.value, packet->arrival_us);
+        audio_delta(n, event.value, packet->arrival_us, false);
         if (atomic_load(&n->fault) == NET_OK && session->active) {
             if (n->wake_pending) {
                 ESP_LOGI(TAG, "wake_ms prep=%u created=%u updated=%u quiet=%u send=%u ack=%u first=%u",
@@ -701,6 +763,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
     }
     // Retract on server cancel, supersession or a new utterance. A successful
     // response still has to survive the locally interruptible playback tail.
+    qr_greeting_event(session, action, &event);
     qr_persona_settle(&n->buf->persona, session, false);
     sync_followup(n, false);
     qr_event_free(&event);
@@ -710,6 +773,11 @@ static void poll_playback(net_t *n, int64_t arrival_us)
 {
     qr_session_t *s = &n->buf->session;
     bool tool_ready;
+    if ((n->refresh_wait || s->silent_wake) &&
+        (esp_timer_get_time() >= n->wake_deadline_us ||
+         (!s->wake_response && qr_audio_wake_following(n->audio)))) {
+        abandon_refresh(n);
+    }
     if (qr_audio_poll(n->audio, arrival_us, &s->input_blocked, &tool_ready)) {
         cancel_turn(n);
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
@@ -722,20 +790,13 @@ static void poll_playback(net_t *n, int64_t arrival_us)
     }
     // Keep the utterance local until response.created has supplied the
     // greeting ID. Otherwise a late create can consume the next user turn.
-    if (n->wake_pending && s->active && qr_audio_wake_continuing(n->audio)) {
+    if (n->wake_pending && !n->refresh_wait && s->active && qr_audio_wake_continuing(n->audio)) {
         cancel_turn(n);
         n->wake_pending = false;
         qr_audio_wake_quiet(n->audio, true);
         ESP_LOGI(TAG, "wake_retract=continuation");
     }
     bool listening = qr_audio_listening(n->audio);
-#if CONFIG_QWEN_REALTIME_ONLY
-    // turn_completed requires a user VAD turn and a matching completed
-    // response.done. Let the interruptible playback tail drain first.
-    if (s->turn_completed && ((listening && s->has_audio) || tool_ready)) {
-        n->completed_turn = true;
-    }
-#endif
     qr_persona_settle(&n->buf->persona, s, listening || tool_ready);
     if (tool_ready && n->pending_tool != QR_IGNORE) {
         qr_action_t action = n->pending_tool;
@@ -777,11 +838,10 @@ static void run_session(net_t *n)
 #endif
     atomic_store(&n->fault, NET_OK);
     qr_session_reset(&n->buf->session);
+    n->refresh_wait = false;
+    n->greeting_turn = false;
 #ifdef QR_SCRIPT_SKILLS
     n->buf->session.tool_scratch = n->buf->update;
-#endif
-#if CONFIG_QWEN_REALTIME_ONLY
-    n->completed_turn = false;
 #endif
     n->fragment = (qr_fragment_t){0};
     n->incoming = NULL;
@@ -822,7 +882,7 @@ static void run_session(net_t *n)
         net_fault_t expired = qr_receive_deadline(&n->dialog, start, n->buf->session.speaking,
                                                   qr_audio_playing(n->audio), n->ready_us ? 0 : deadline,
                                                   received ? packet.arrival_us : 0);
-        if (n->wake_pending && n->wake_deadline_us && start >= n->wake_deadline_us) {
+        if (n->wake_pending && !n->refresh_wait && n->wake_deadline_us && start >= n->wake_deadline_us) {
             fail(n, NET_REPLY);
         }
         if (expired != NET_OK) {
@@ -851,6 +911,7 @@ static void run_session(net_t *n)
         }
     }
     atomic_store(&qr_link.stopped, true);
+    qr_greeting_abort();
     if (n->wake_pending) {
         wake_failed(n);
     } else {
@@ -934,32 +995,18 @@ static void rx_worker(void *arg)
 {
     net_t *n = arg;
     qr_cache_init(n->cfg->voice);
-#if CONFIG_QWEN_REALTIME_ONLY
-    bool replenish = false;
-#endif
     for (;;) {
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
         if (!n->keep_error) {
             qr_status_set("sleeping", "Say 大小姐 to start");
         }
-#if CONFIG_QWEN_REALTIME_ONLY
-        // Spend this opportunity once, only after rearming local wake.
-        if (replenish && sta_up()) qr_synth_start(n->cfg, n->audio);
-        replenish = false;
-#endif
         while (!qr_audio_take_wake(n->audio, 1000)) {
-#if CONFIG_QWEN_REALTIME_ONLY
-            qr_synth_collect(n->audio);
-#endif
 #if QR_TLS_CACHE
             expire_ticket(n, false);
 #endif
         }
         n->wake_us.taken = esp_timer_get_time();
-#if CONFIG_QWEN_REALTIME_ONLY
-        qr_synth_cancel();
-#endif
         qr_audio_connecting(n->audio);
         n->wake_pending = true;
         n->wake_deadline_us = 0;
@@ -1007,9 +1054,6 @@ static void rx_worker(void *arg)
                 break;
             }
             run_session(n);
-#if CONFIG_QWEN_REALTIME_ONLY
-            replenish = n->completed_turn && n->ready_us && atomic_load(&n->fault) == NET_SLEEP;
-#endif
             if (!qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
                 break;
             }
@@ -1023,6 +1067,7 @@ static void rx_worker(void *arg)
 #if QR_TLS_CACHE
         if (n->keep_error) expire_ticket(n, true);
 #endif
+        if (qr_greeting_publish()) ESP_LOGI(TAG, "wake cache refreshed");
         // run_session has already joined TX and destroyed the WS client.
         // No callback can enqueue a slot or finish a fragment past this point.
         n->incoming = NULL;

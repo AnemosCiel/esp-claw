@@ -540,6 +540,30 @@ static void check_wake_preroll(void)
     CHECK(qr_mic_release(&gate, false, false, false, release, release));
     CHECK(!qr_mic_can_send(&gate, protected) && qr_mic_can_send(&gate, gate.epoch));
 
+    // A confirmed local-cue overlap preserves the start of the utterance
+    // across PA drain, echo protection and authentication in either order.
+    for (unsigned early = 0; early < 2; ++early) {
+        qr_mic_switch(&gate, QR_MIC_WAKING, &up);
+        gate.local_cue = true;
+        protected = gate.epoch;
+        CHECK(qr_pcm_write(&up, speech, FRAME));
+        if (early) CHECK(qr_mic_promote(&gate, &up, release - 2));
+        gate.continuing = true;
+        CHECK(!qr_mic_release(&gate, false, false, false, release, release - 1));
+        CHECK(!qr_mic_can_send(&gate, protected));
+        CHECK(qr_mic_release(&gate, false, false, false, release, release));
+        CHECK(!gate.local_cue && !gate.continuing && gate.epoch == protected);
+        CHECK(qr_mic_can_send(&gate, protected) == (early != 0));
+        if (!early) CHECK(qr_mic_promote(&gate, &up, release + 1));
+        CHECK(qr_mic_can_send(&gate, protected));
+        CHECK(qr_pcm_read(&up, out, FRAME) == FRAME && !memcmp(speech, out, sizeof(speech)));
+    }
+    qr_mic_switch(&gate, QR_MIC_HOLD, &up);
+    gate.local_cue = true;
+    protected = gate.epoch;
+    CHECK(qr_mic_release(&gate, false, false, false, release, release));
+    CHECK(!gate.local_cue && !qr_mic_can_send(&gate, protected));
+
     // The slow connection may retain only clean, post-hit speech. No TX
     // permission or VAD before session.updated, even with a complete frame.
     qr_mic_switch(&gate, QR_MIC_WAKING, &up);

@@ -36,6 +36,11 @@ void qr_audio_cache_ready(qr_audio_handle_t audio);
  * prompt. False starts normal uplink, gated during any local reply and tail. */
 bool qr_audio_wake_greeting(qr_audio_handle_t audio);
 
+/** Per-wake latches. A claimed local reply permits a silent refresh only
+ * until near speech wins. These flags are independent of TX authentication. */
+bool qr_audio_wake_cached(qr_audio_handle_t audio);
+bool qr_audio_wake_following(qr_audio_handle_t audio);
+
 /** Non-consuming RX poll while waiting for the greeting audio. */
 bool qr_audio_wake_continuing(qr_audio_handle_t audio);
 

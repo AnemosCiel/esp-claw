@@ -233,7 +233,7 @@ def host_tally(name, result):
         "config_api": r"Qwen HTTP/NVS: {} checks PASS, [0-9]+ commits",
         "service": r"service: {} checks PASS",
         "net": r"net: {} checks PASS",
-        "synth": r"synth: {} checks PASS",
+        "greeting": r"greeting: {} checks PASS",
         "light": r"light: {} checks PASS",
         "lua": r"lua: {} checks PASS",
         "skills": r"skills: {} checks PASS",
@@ -287,7 +287,8 @@ def host():
                     "-I", QR / "audio", "-I", QR / "net", "-I", config,
                     QR / "qwen_realtime.c", config / "qr_config.c"],
         "net": dialogue,
-        "synth": ["-I", QR / "audio", *dialogue, QR / "net/qr_synth_protocol.c"],
+        "greeting": ["-I", QR / "audio", *dialogue, QR / "net/qr_greeting.c",
+                     QR / "audio/qr_cache.c", QR / "audio/qr_ack.c"],
         "config_api": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME=1", "-DCONFIG_QWEN_REALTIME_ONLY=1",
                        "-I", TEST / "config_mocks", "-I", COMPONENTS / "app_config/include",
                        "-I", QR / "include", "-I", config, "-I", CJSON,
@@ -600,7 +601,8 @@ def realtime_allocation_sizes():
     from elftools.elf.elffile import ELFFile
 
     wanted = {"qr_net.c": {"net_t", "buffers_t", "qr_rx_pool_t"}, "qr_audio.c": {"qr_audio"},
-              "qr_cache.c": {"bank_t"}, "qr_synth.c": {"render_t"}, "qr_lua.c": {"job_t"}}
+              "qr_cache.c": {"qr_cache_bank_t"}, "qr_greeting.c": {"qr_greeting_capture_t"},
+              "qr_lua.c": {"job_t"}}
     expected = set.union(*wanted.values())
     sizes = {}
     with (BUILD / "edge_agent.elf").open("rb") as stream:
@@ -642,26 +644,22 @@ def realtime_allocation_sizes():
     internal = {"net_t": sizes["net_t"], "struct qr_audio": sizes["qr_audio"], "rx_stack": 8192}
     resident = {
         "buffers_t": sizes["buffers_t"], "mn7": REPORT["embedded_wake"]["uncompressed_bytes"],
-        "bank_t": sizes["bank_t"],
+        "qr_cache_bank_t": sizes["qr_cache_bank_t"],
         "playback_pcm": 2 * 24000 * 16, "uplink_pcm": 2 * 512 * wake_frames, "standby_pcm": 2 * 8000,
         "reference_pcm": 2 * (16000 * delay_ms // 1000 + n + 256), "scratch_pcm": scratch,
         "play_stack": 4096, "mic_stack": 6144, "wake_stack": 12288, "tx_stack": 5120,
     }
-    active = {"qr_rx_pool_t": sizes["qr_rx_pool_t"]}
+    # The single published clip stays readable while the current WSS response
+    # is being validated. Include the temporary candidate in the active peak.
+    active = {"qr_rx_pool_t": sizes["qr_rx_pool_t"],
+              "qr_greeting_capture_t": sizes["qr_greeting_capture_t"]}
     REPORT["realtime_allocations"] = dict(
         source="Selected dynamic requests only. Target types from ELF DWARF, MN7 from bundle, "
                "rings and task stack requests from qr_audio.c and qr_net.c. Not runtime heap usage.",
         assumptions=dict(aec_feed_N_samples=n, wake_W_samples=w, uplink_allocated_frames=wake_frames, playback_seconds=16,
                          playback_fallback_seconds=12, delay_ms=delay_ms),
         excludes="Voice subtotals exclude static sections, portal stacks, DMA, allocator overhead, "
-                 "task control blocks, queues, network and DSP internals, background synthesis, "
-                 "overflow clips and Lua skill requests",
-        synthesis_requests=dict(
-            source="qr_synth.c, one background render, separate from voice subtotals",
-            psram_render_bytes=sizes["render_t"], internal_stack_bytes=8192),
-        cache_overflow_requests=dict(
-            source="qr_cache.c, only for clips outside the current voice bank. 132 bytes per 256 samples.",
-            psram_per_clip_limit_bytes=132 * (19200 // 256)),
+                 "task control blocks, queues, network and DSP internals and Lua skill requests",
         lua_skill_requests=dict(
             source="qr_lua.c, per invocation, separate from voice subtotals. Excludes allocator overhead.",
             job_copy="Additional PSRAM for job_t including copied arguments, plus actual script length.",
