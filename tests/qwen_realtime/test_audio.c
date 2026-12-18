@@ -630,6 +630,14 @@ static void check_wake_preroll(void)
 
 static void check_natural_turn(void)
 {
+    const int64_t wake_us = INT64_C(86400000000);
+    qr_turn_t local = {0};
+    qr_turn_seed_wake(&local, QR_WAKE_QUIET_FRAMES, wake_us);
+    CHECK(qr_turn_decide(&local, true, 1500, 2000, true, wake_us + 32000) == QR_TURN_STAGE);
+    local = (qr_turn_t){0};
+    qr_turn_seed_wake(&local, QR_WAKE_QUIET_FRAMES, wake_us);
+    CHECK(qr_turn_decide(&local, true, 1500, 2000, true, wake_us + 96001) == QR_TURN_DROP);
+
     qr_turn_t t = {0};
     qr_turn_result_t result = QR_TURN_DROP;
     int64_t now = 0;

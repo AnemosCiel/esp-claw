@@ -421,15 +421,6 @@ bool qr_audio_listening(qr_audio_handle_t a)
     return listening;
 }
 
-bool qr_audio_wake_pending(qr_audio_handle_t a)
-{
-    if (!a) return false;
-    xSemaphoreTake(a->lock, portMAX_DELAY);
-    bool hit = !a->ready && a->wake_pending && !atomic_load(&a->stopping);
-    xSemaphoreGive(a->lock);
-    return hit;
-}
-
 bool qr_audio_take_wake(qr_audio_handle_t a, unsigned timeout_ms)
 {
     if (timeout_ms > 1000) timeout_ms = 1000;
@@ -894,13 +885,16 @@ static void mic_task(void *arg)
     size_t pending = 0;
     uint32_t session = 0;
     uint32_t ref_sum = 0;
+    int64_t last_probe_us = 0;
     while (!atomic_load(&a->stopping)) {
         xSemaphoreTake(a->lock, portMAX_DELAY);
         bool reset_turn = session != a->gate.epoch;
         if (reset_turn) {
             qr_turn_reset(&a->turn);
-            // The eight quiet wake frames already establish a fresh onset.
-            if (a->gate.local_cue) a->turn.quiet = QR_WAKE_QUIET_FRAMES;
+            if (a->gate.local_cue) {
+                qr_turn_seed_wake(&a->turn, QR_WAKE_QUIET_FRAMES, last_probe_us);
+            }
+            last_probe_us = 0;
             session = a->gate.epoch;
             pending = 0;
             ref_sum = 0;
@@ -1070,6 +1064,7 @@ static void mic_task(void *arg)
                         break;
                     }
                 } else if (qr_frame_push(&a->uplink, a->capture, pending, &a->stats.dropped)) {
+                    if (a->probe.active) last_probe_us = captured_us;
                     qr_wake_probe_frame(&a->probe, a->capture, pending);
                     qr_wake_probe_frame(&a->following, a->capture, pending);
                     if (a->probe.active && local_wake_locked(a)) {

@@ -35,6 +35,16 @@ void qr_turn_deinit(qr_turn_t *turn);
 qr_turn_result_t qr_turn_step(qr_turn_t *turn, int16_t *clean, unsigned ref_mean,
                               bool output_active, int64_t now_us);
 
+// Only after reset on entry to a cached wake. Date the quiet onset from
+// capture, not worker scheduling, so the regular 96 ms gap check still applies.
+static inline void qr_turn_seed_wake(qr_turn_t *t, unsigned quiet_frames, int64_t captured_us)
+{
+    if (captured_us > 0) {
+        t->quiet = quiet_frames;
+        t->last_us = captured_us;
+    }
+}
+
 // Compare moving envelopes, allowing a one-frame acoustic delay. PCM16 means
 // are scaled by 128 so n*n*255*255 fits in 32 bits and squared products in 64.
 static inline bool qr_turn_echo(const qr_turn_t *t, unsigned lag)
