@@ -1,5 +1,13 @@
 # S31 现场验收清单（已升级并完成启动观察，功能待测）
 
+## 2026-12-19 06:07 现场升级（UTC+8）
+
+用户授权升级 `e5f333bb` 至 `ota_0` seq11，ROM 应用及首选择扇区校验通过，保留 `ota_1` seq10，未写 NVS。启动观察 17.05 秒，HTTPS 指纹匹配，两次采样 boot_id 稳定，状态 sleeping。独立 QA 核对现场文件与 CI 一致 7/7，启动槽和 ELF 一致。见 `.ci/field-e5f333bb/{preflight,flash-summary,boot-summary,status-summary}.json`。
+
+现板首轮云端唤醒从识别到首写 I2S 为 1864 ms，问候校验 `result=transcript` 未发布，会话经 `end_tool` 结束。第二轮仍走云端，首写 I2S 为 1608 ms，经 `idle_timeout` 结束，06:11:30 `result=published` 且缓存刷新。两轮 VAD 打断、缓冲满和收发超时均为零。见 `.ci/field-e5f333bb/wake-live.jsonl`。本地缓存命中、直接接话及实际声学延迟待验。
+
+06:11:54 至 06:14:24 追加监听未记录到第三次离线唤醒，不能据此推断漏唤。
+
 ## 2026-12-19 05:48 现场升级（UTC+8）
 
 - 用户授权升级 83c6cec6，ESP32-S31 16 MiB，应用 SHA-256 `1391282f8d093e2989d57b443b54bf19f129532469e2792e406774a5810cfbcf`。写入 `ota_1` 并选择 seq10，保留原 `ota_0` seq9；ROM 应用及选择扇区校验通过。未写 NVS，未备份旧版本。
@@ -204,11 +212,11 @@ COM4 115200 的脱敏启动摘要见 `.ci/field-608866f0/boot-summary.json`。�
 
 ## 滚动问候验收（83c6cec6 已上板，功能待测）
 
-2026-12-19 05:55（UTC+8）现板单次命中本地缓存，离线识别至首写 I2S 为 440 ms，会话就绪晚于首写日志约 388 ms。会话结束 `result=published`，缓存刷新成功，收发超时为零。见 `.ci/field-83c6cec6/wake-speed.jsonl`。该数据不是声学延迟。
+2026-12-19 05:55（UTC+8）上一版 `83c6cec6` 单次命中本地缓存，离线识别至首写 I2S 为 440 ms，会话就绪晚于首写日志约 388 ms。会话结束 `result=published`，缓存刷新成功，收发超时为零。见 `.ci/field-83c6cec6/wake-speed.jsonl`。该数据不是声学延迟。
 
-候选 `e5f333bb` 未上板，净树 fast 45/45 PASS，reviewer PASS，见 `.ci/qa-e5f333bb-fast.json`。热缓存提前播放理论最多节省 4 帧共 128 ms，收益待实测。
+现板 `e5f333bb` 净树 fast 45/45 PASS，reviewer PASS，见 `.ci/qa-e5f333bb-fast.json`。热缓存提前播放理论最多节省 4 帧共 128 ms，收益待实测。
 
-- [ ] 候选上板后对比单喊的首写 I2S 与实际声学延迟，并检查直接接话首字、疑似语音及采集间断时的回退。
+- [ ] 对比单喊的首写 I2S 与实际声学延迟，并检查直接接话首字、疑似语音及采集间断时的回退。
 
 `83c6cec6` 干净 fast 45/45 PASS，见 `.ci/qa-83c6cec6-fast.json`；已授权上板，独立 QA 复核启动及待机 PASS，5/5 文件字节比对通过。上述 `77eebf92` 实测及旧缓存补充失败为历史现场事实，不代表当前版本结果。
 
