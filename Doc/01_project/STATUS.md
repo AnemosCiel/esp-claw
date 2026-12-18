@@ -1,6 +1,8 @@
 # 项目状态
 
-2026-12-19 06:12（UTC+8）· 分支 `feat/s31-qwen-realtime` · 现板 `e5f333bb`，本地缓存命中及声学效果待测。
+2026-12-19 06:26（UTC+8）· 分支 `feat/s31-qwen-realtime` · 现板 `e5f333bb`，用户反馈体验良好。候选 `8e26a38f` 未烧录。
+
+- 候选 `8e26a38f` 上电后符合条件时最多静默预取一次问候，保持待机监听。净树 fast 45/45 PASS、36.25 秒，Host 133512（net 3136、greeting 32），应用 3,876,896 B，占 OTA 73.95%。reviewer PASS，3 条 ESP-IDF 蓝牙 Kconfig NOTE，见 `.ci/qa-8e26a38f-fast.json`。首唤、抢占与失败回退待实板验证。
 
 - 06:07 授权升级 `e5f333bb` 至 `ota_0` seq11，ROM 应用及首选择扇区校验通过，保留 `ota_1` seq10，未写 NVS。启动观察 17.05 秒，HTTPS 指纹匹配，状态 sleeping。独立 QA 核对现场文件与 CI 一致 7/7，启动槽和 ELF 一致。见 `.ci/field-e5f333bb/`。
 - 现板两次走云端，识别到首写 I2S 为 1864 / 1608 ms。首轮 `result=transcript` 未发布并经 `end_tool` 结束，第二轮 `idle_timeout` 后 `result=published`，缓存已刷新。两轮 VAD 打断、缓冲满及收发超时均为零。见 `.ci/field-e5f333bb/wake-live.jsonl`。实际声学延迟和直接接话待验。

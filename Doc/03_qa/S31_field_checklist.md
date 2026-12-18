@@ -1,5 +1,13 @@
 # S31 现场验收清单（已升级并完成启动观察，功能待测）
 
+## `8e26a38f` 上电预取候选（未上板）
+
+净树 fast 45/45 PASS，reviewer PASS，见 `.ci/qa-8e26a38f-fast.json`。现板仍为 `e5f333bb`，用户反馈体验良好。
+
+- [ ] 上电联网后检查 `boot_prefetch=published|preempted|failed`，验证成功预取后首次唤醒和正常热滚动。分别记录首写 I2S 与独立声学出声时间。
+- [ ] 预取期间立即唤醒并接话，检查抢占及首字。检查预取失败后的云端回退。预算为协作式，握手抢占可能仍等待。
+- [ ] 核验静默预取无现场麦克风上行、输入 ASR、工具和记忆上传，确认结束关闭加密连接、缓存仅在 PSRAM、无后台重试，并核对可能产生的额外费用。
+
 ## 2026-12-19 06:07 现场升级（UTC+8）
 
 用户授权升级 `e5f333bb` 至 `ota_0` seq11，ROM 应用及首选择扇区校验通过，保留 `ota_1` seq10，未写 NVS。启动观察 17.05 秒，HTTPS 指纹匹配，两次采样 boot_id 稳定，状态 sleeping。独立 QA 核对现场文件与 CI 一致 7/7，启动槽和 ELF 一致。见 `.ci/field-e5f333bb/{preflight,flash-summary,boot-summary,status-summary}.json`。
