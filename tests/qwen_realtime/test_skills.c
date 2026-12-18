@@ -6,6 +6,7 @@
 #include "cJSON.h"
 #include "qr_config.h"
 #include "qr_protocol.h"
+#include "qr_update.h"
 
 #define CHECK(expr) do { ++checks; if (!(expr)) { \
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); exit(EXIT_FAILURE); \
@@ -18,9 +19,6 @@ static char scratch[QR_UPDATE_CAP];
 static cJSON *output;
 static bool light_error, send_error;
 static const char scene[] = "{\"scene\":\"reading\",\"brightness\":50}";
-
-qr_profile_result_t qr_profile_load(qr_profile_t *p) { (void)p; return QR_PROFILE_ERROR; }
-qr_profile_result_t qr_profile_save(qr_profile_t *p) { (void)p; return QR_PROFILE_ERROR; }
 
 static bool light(uint8_t red, uint8_t green, uint8_t blue)
 {
@@ -130,7 +128,7 @@ static const char *unique_description(const cJSON *items, const char *name, bool
 
 static void check_tools(const cJSON *catalog)
 {
-    CHECK(qr_session_update(scratch, sizeof(scratch), QR_DEFAULT_MODEL, "Tina", "server_vad", NULL));
+    CHECK(qr_session_update_context(scratch, sizeof(scratch), QR_DEFAULT_MODEL, "Tina", "server_vad", NULL, NULL, NULL, false));
     cJSON *update = cJSON_ParseWithOpts(scratch, NULL, true);
     cJSON *tools = GET(GET(update, "session"), "tools");
     const char *names[] = {"set_light", "end_conversation", "list_skills", "skill_light_scene",

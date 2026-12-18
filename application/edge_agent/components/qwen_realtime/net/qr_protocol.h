@@ -4,14 +4,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "qr_profile.h"
 #ifdef QR_SCRIPT_SKILLS
 #include "qr_skills.h"
 #endif
 
-// Includes a JSON-encoded profile inside the instructions string (up to 4x
-// expansion for quotes/backslashes) and tools.
+// Session reset and the outbound format must agree on the default sample rate.
+#define QR_OUTPUT_HZ 24000u
 enum { QR_MESSAGE_MAX = 64 * 1024, QR_CALL_LIMIT = 4, QR_ID_CAP = 96 };
+
+// RX reuses the outbound update buffer for tool replies after setup.
+// Budget for the double-encoded profile, instructions and optional tools.
 #ifdef QR_SCRIPT_SKILLS
 enum { QR_UPDATE_CAP = 8192 + 4096 + 512 }; // Tool schemas and persona guidance.
 #else
@@ -124,14 +126,6 @@ typedef struct {
 /* All non-NULL values in the event are borrowed until qr_event_free(). */
 qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event);
 void qr_event_free(qr_event_t *event);
-// Manual synthetic wake only. No user context, tools or input transcription.
-bool qr_prefetch_update(char *dst, size_t cap, const char *model, const char *voice);
-bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                       const qr_profile_t *profile);
-bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                               const qr_profile_t *profile,
-                               const char *prior_user, const char *prior_reply, bool manual);
-bool qr_restore_vad(char *dst, size_t cap, const char *vad);
 void qr_session_update_sent(qr_session_t *s);
 void qr_session_reset(qr_session_t *s);
 

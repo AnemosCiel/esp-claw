@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <string.h>
 
-const char *const qr_style_voices[QR_STYLE_COUNT] = {"Momo", "Cici", "Tina"};
+const char *const qr_style_voices[QR_STYLE_COUNT] = QR_VOICE_NAMES;
 
 void qr_profile_defaults(qr_profile_t *p)
 {

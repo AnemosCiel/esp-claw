@@ -9,8 +9,6 @@
 #include "qr_turn.h"
 #include "qr_wake_words.h"
 #include "qr_wake_filter.h"
-#include "qr_wake_stats.h"
-#include "qr_wake_probe.h"
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 static unsigned checks;
@@ -21,153 +19,6 @@ static unsigned checks;
         exit(EXIT_FAILURE); \
     } \
 } while (0)
-
-static void check_wake_probe(void)
-{
-    qr_wake_stats_t stats = {0};
-    CHECK(!qr_wake_probe_pass(NULL, false));
-    CHECK(!qr_wake_probe_pass(&stats, false));
-    stats.matches = 1;
-    CHECK(!qr_wake_probe_pass(&stats, true));
-    for (unsigned expected = 0; expected <= 1; ++expected) {
-        stats = (qr_wake_stats_t){.frames = 10, .matches = expected};
-        CHECK(qr_wake_probe_pass(&stats, expected));
-        CHECK(!qr_wake_probe_pass(&stats, !expected));
-        const qr_mn_result_t faults[] = {QR_MN_OTHER, QR_MN_EMPTY, QR_MN_TIMEOUT, QR_MN_MATCH};
-        for (size_t i = 0; i < COUNT(faults); ++i) {
-            qr_wake_stats_t bad = stats;
-            qr_wake_stats_result(&bad, faults[i]);
-            CHECK(!qr_wake_probe_pass(&bad, expected));
-        }
-    }
-}
-
-static void check_wake_stats(void)
-{
-    qr_wake_stats_t s = {0};
-    CHECK(!qr_wake_stats_due(&s, true, 0, UINT32_MAX));
-    CHECK(!qr_wake_stats_due(&s, true, 4999999, 0));
-    const int16_t pcm[] = {INT16_MIN, -1, 0, INT16_MAX};
-    qr_wake_stats_feed(&s, pcm, COUNT(pcm));
-    qr_wake_stats_feed(&s, (int16_t[]){0}, 1);
-    qr_wake_stats_result(&s, QR_MN_LISTENING);
-    qr_wake_stats_result(&s, QR_MN_TIMEOUT);
-    qr_wake_stats_result(&s, QR_MN_OTHER);
-    qr_wake_stats_result(&s, QR_MN_EMPTY);
-    qr_wake_stats_result(&s, QR_MN_MATCH);
-    CHECK(s.frames == 2 && s.peak == 32768 && s.clipped == 2);
-    CHECK(qr_wake_stats_mean(&s) == 65536 / 5);
-    CHECK(s.timeouts == 1 && s.other == 1 && s.empty == 1 && s.matches == 1);
-    CHECK(qr_wake_stats_due(&s, true, 5000000, 1));
-    CHECK((uint32_t)(1 - s.reset_base) == 2);
-    qr_wake_stats_begin(&s, 5000000, 1);
-    CHECK(!s.frames && !s.matches && !s.clipped && !qr_wake_stats_mean(&s));
-    CHECK(!qr_wake_stats_due(&s, true, 5000001, 1));
-    CHECK(qr_wake_stats_due(&s, true, 10000000, 1)); // Even if no PCM arrived.
-    qr_wake_stats_feed(&s, pcm, COUNT(pcm));
-    CHECK(!qr_wake_stats_due(&s, false, 10000001, 2));
-    CHECK(!qr_wake_stats_due(&s, true, 30000000, 3));
-    CHECK(s.reset_base == 3 && !s.frames && !s.peak);
-    int16_t loud[1024];
-    for (size_t i = 0; i < COUNT(loud); ++i) loud[i] = INT16_MIN;
-    for (int i = 0; i < 150; ++i) qr_wake_stats_feed(&s, loud, COUNT(loud));
-    CHECK(s.frames == 150 && qr_wake_stats_mean(&s) == 32768);
-    CHECK(s.max_frame_mean == 32768);
-
-    qr_wake_stats_begin(&s, 0, 0);
-    CHECK(!s.max_frame_mean);
-    int16_t frame[512] = {INT16_MIN};
-    qr_wake_stats_feed(&s, frame, COUNT(frame));
-    CHECK(s.peak == 32768 && s.max_frame_mean == 64);
-    for (size_t i = 0; i < COUNT(frame); ++i) frame[i] = i % 2 ? -500 : 500;
-    qr_wake_stats_feed(&s, frame, COUNT(frame));
-    memset(frame, 0, sizeof(frame));
-    qr_wake_stats_feed(&s, frame, COUNT(frame));
-    CHECK(s.peak == 32768 && s.max_frame_mean == 500 && qr_wake_stats_mean(&s) == 188);
-}
-
-static void check_voice_filter(void)
-{
-    // A geometric impulse response verifies feedback and intermediate headroom.
-    static const qr_voice_profile_t test = {
-        .voice = "test",
-        .sos = {
-            {1, 0, 0, -0.5f, 0},
-            {2, 0, 0, 0, 0},
-            {2, 0, 0, 0, 0},
-            {0.5f, 0, 0, 0, 0},
-            {1, 0, 0, 0, 0},
-        },
-    };
-    qr_voice_state_t state = {0};
-    int16_t impulse[] = {1000, 0, 0, 0};
-    const int16_t expected[] = {2000, 1000, 500, 250};
-    qr_voice_filter(&test, &state, impulse, COUNT(impulse));
-    CHECK(!memcmp(impulse, expected, sizeof(expected)));
-
-    const char *bypass[] = {NULL, "", "Momo", "Cici", "Tina", "Serena ", "serena", "xuxiaoqiao_v3.10", "custom"};
-    const int16_t raw[] = {INT16_MIN, -1, 0, 1, INT16_MAX};
-    qr_voice_state_t saved = state;
-    for (size_t i = 0; i < COUNT(bypass); ++i) {
-        const qr_voice_profile_t *profile = qr_voice_select(bypass[i]);
-        CHECK(!profile);
-        int16_t pcm[COUNT(raw)];
-        memcpy(pcm, raw, sizeof(raw));
-        qr_voice_filter(profile, &state, pcm, COUNT(pcm));
-        CHECK(!memcmp(pcm, raw, sizeof(raw)) && !memcmp(&saved, &state, sizeof(saved)));
-    }
-    qr_voice_reset(&state);
-    int16_t peaks[] = {0, 15000, INT16_MAX, INT16_MIN};
-    qr_voice_filter(&test, &state, peaks, COUNT(peaks));
-    CHECK(peaks[0] == 0 && peaks[1] == 30000 && peaks[2] == INT16_MAX);
-    qr_voice_reset(&state);
-    int16_t negative[] = {INT16_MIN, 0};
-    qr_voice_filter(&test, &state, negative, COUNT(negative));
-    CHECK(negative[0] == INT16_MIN && negative[1] == INT16_MIN);
-}
-
-static void check_voice_profiles(void)
-{
-    const char *voices[] = {"Serena", "xuxiaoqiao_v3.1"};
-    const size_t chunks[] = {1, 3, 127, 256, 383};
-    int16_t src[1024], full[COUNT(src)], split[COUNT(src)];
-    uint32_t seed = 9;
-    for (size_t i = 0; i < COUNT(src); ++i) {
-        seed = seed * 1664525u + 1013904223u;
-        src[i] = (int16_t)(seed >> 16);
-    }
-    for (size_t i = 0; i < COUNT(voices); ++i) {
-        const qr_voice_profile_t *profile = qr_voice_select(voices[i]);
-        CHECK(profile && !strcmp(profile->voice, voices[i]));
-        qr_voice_state_t state = {0};
-        memcpy(full, src, sizeof(src));
-        qr_voice_filter(profile, &state, full, COUNT(full));
-        CHECK(memcmp(full, src, sizeof(src)));
-        for (size_t k = 0; k < COUNT(chunks); ++k) {
-            qr_voice_reset(&state);
-            memcpy(split, src, sizeof(src));
-            for (size_t pos = 0; pos < COUNT(split); pos += chunks[k]) {
-                size_t left = COUNT(split) - pos;
-                qr_voice_filter(profile, &state, split + pos, chunks[k] < left ? chunks[k] : left);
-            }
-            CHECK(!memcmp(full, split, sizeof(full)));
-        }
-        qr_voice_reset(&state);
-        memset(split, 0, sizeof(split));
-        qr_voice_filter(profile, &state, split, COUNT(split));
-        const int16_t silence[COUNT(split)] = {0};
-        CHECK(!memcmp(split, silence, sizeof(split)));
-        split[0] = 8192;
-        qr_voice_filter(profile, &state, split, COUNT(split));
-        CHECK(split[0] != 0 && memcmp(split + 1, silence + 1, sizeof(split) - sizeof(split[0])));
-        // One 16 ms drain block must suffice even after a full-scale impulse.
-        qr_voice_reset(&state);
-        memset(split, 0, sizeof(split));
-        split[0] = INT16_MAX;
-        qr_voice_filter(profile, &state, split, COUNT(split));
-        CHECK(!memcmp(split + 256, silence + 256, sizeof(split) - 256 * sizeof(split[0])));
-    }
-}
 
 static void check_stream_resampling(void)
 {
@@ -1426,7 +1277,7 @@ static void check_rate_gates(unsigned rate)
     CHECK(qr_jitter_pull(&j, out, j.block, &end, 0) == 1 && end);
 }
 
-static void check_render(unsigned rate, const qr_voice_profile_t *profile)
+static void check_render(unsigned rate)
 {
     const size_t block = rate * 16 / 1000;
     int16_t src[QR_CLOUD_BLOCK], dst[QR_NATIVE_BLOCK + 1], expected[QR_NATIVE_BLOCK];
@@ -1436,7 +1287,6 @@ static void check_render(unsigned rate, const qr_voice_profile_t *profile)
     for (size_t t = 0; t < COUNT(tails); ++t) {
         qr_playback_dsp_t s = {0};
         qr_resampler_t fir = {0};
-        qr_voice_state_t eq = {0};
         for (unsigned k = 0; k < 3; ++k) {
             size_t count = k == 0 ? block : (k == 1 ? tails[t] : 0);
             unsigned gain = k == 0 ? 100 : 35;
@@ -1444,9 +1294,9 @@ static void check_render(unsigned rate, const qr_voice_profile_t *profile)
                 src[i] = (int16_t)((int)((i * 1531u) % 65536u) - 32768);
             }
             dst[QR_NATIVE_BLOCK] = 1234;
-            qr_render_block(&s, profile, src, block, count, k == 1, dst, gain);
+            qr_render_block(&s, src, block, count, k == 1, dst, gain);
             CHECK(dst[QR_NATIVE_BLOCK] == 1234 && s.active == (k == 0));
-            CHECK(s.flush == (k == 1 && (profile || (rate == QR_CLOUD_RATE && t != 0))));
+            CHECK(s.flush == (k == 1 && rate == QR_CLOUD_RATE && t != 0));
             for (size_t i = count; i < block; ++i) {
                 CHECK(!src[i]);
             }
@@ -1458,10 +1308,6 @@ static void check_render(unsigned rate, const qr_voice_profile_t *profile)
                 }
                 CHECK(!memcmp(&s.filter, &fir, sizeof(fir)));
             }
-            qr_voice_filter(profile, &eq, expected, COUNT(expected));
-            if (k && !s.flush) {
-                qr_voice_reset(&eq);
-            }
             CHECK(!memcmp(expected, dst, sizeof(expected)));
             qr_ref_write(&q, dst, COUNT(expected), q.capacity);
             qr_ref_read(&q, mr, COUNT(expected));
@@ -1469,10 +1315,9 @@ static void check_render(unsigned rate, const qr_voice_profile_t *profile)
                 CHECK(mr[2 * i + 1] == expected[i] && !mr[2 * i]);
             }
         }
-        CHECK(!memcmp(&s.eq, &eq, sizeof(eq)));
         // A missing tick drains the filter now, never requests another flush tick.
-        qr_render_block(&s, profile, src, block, block, false, dst, 35);
-        qr_render_block(&s, profile, src, block, 0, false, dst, 35);
+        qr_render_block(&s, src, block, block, false, dst, 35);
+        qr_render_block(&s, src, block, 0, false, dst, 35);
         CHECK(!s.active && !s.flush);
     }
 }
@@ -1525,9 +1370,7 @@ int main(void)
         check_greeting_start(rates[i]);
         check_rate_gates(rates[i]);
         check_stall_stats(rates[i]);
-        check_render(rates[i], NULL);
-        check_render(rates[i], qr_voice_select("Serena"));
-        check_render(rates[i], qr_voice_select("xuxiaoqiao_v3.1"));
+        check_render(rates[i]);
         CHECK(replay_down(RECOVER, QR_PLAYBACK_SECONDS, 0, 0, rates[i], true) == 0);
         CHECK(replay_down(FAST, QR_PLAYBACK_SECONDS, 0, 0, rates[i], true) == 0);
         for (unsigned phase = 0; phase < COUNT(gaps_ms); ++phase) {
@@ -1535,12 +1378,8 @@ int main(void)
             CHECK(replay_down(SLOW, QR_PLAYBACK_SECONDS, 0, phase, rates[i], true) <= 6);
         }
     }
-    check_voice_filter();
-    check_voice_profiles();
     check_wake_words();
     check_wake_filter();
-    check_wake_probe();
-    check_wake_stats();
     check_wake_queue();
     check_cue_guard();
     check_wake_preroll();

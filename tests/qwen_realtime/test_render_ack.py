@@ -33,7 +33,7 @@ def check(ok):
     checks += 1
 
 
-def events(voice="Momo", line="在哦。", rate=24000):
+def events(voice="Momo", line="你说。", rate=24000):
     return [
         {"type": "session.created", "session": {"model": "qwen3.8-omni-flash-realtime"}},
         {"type": "session.updated", "session": {"audio": {"output": {
@@ -77,7 +77,7 @@ def check_protocol():
         incoming = events()
         incoming[index][container]["model"] = "another-model"
         try:
-            client.exchange(FakeSocket(incoming), "Momo", "wake", PROMPT)
+            client.exchange(FakeSocket(incoming), "Momo", PROMPT)
         except client.Refused as exc:
             check(str(exc) == "model_mismatch")
         else:
@@ -91,31 +91,30 @@ def check_protocol():
         incoming[-1]["response"].update(status="failed", status_details={"error": error})
         for stream in ([{"type": "error", "error": error}], incoming):
             try:
-                client.exchange(FakeSocket(stream), "Momo", "wake", PROMPT)
+                client.exchange(FakeSocket(stream), "Momo", PROMPT)
             except client.Refused as exc:
                 check(str(exc) == expected)
             else:
                 raise AssertionError("service failure accepted")
 
     for voice in ("Momo", "Cici", "Tina"):
-        for event, phrase in (("wake", "在哦。"), ("interrupt", "你说。")):
-            ws = FakeSocket(events(voice, phrase, 16000))
-            audio, report = client.exchange(ws, voice, event, PROMPT)
-            check(audio == REPLY and report["transcript"] == phrase and report["sample_rate"] == 16000)
-            check(report["duration_ms"] == 200 and report["usage"] ==
-                  {"total_tokens": 18, "input_tokens_details": {"audio_tokens": 7}})
-            check([msg["type"] for msg in ws.sent] == ["session.update"] + ["input_audio_buffer.append"] * 4 +
-                  ["input_audio_buffer.commit", "response.create"])
-            check(b"".join(base64.b64decode(x["audio"]) for x in ws.sent[1:-2]) == PROMPT)
-            session = ws.sent[0]["session"]
-            check(phrase in session["instructions"] and session["turn_detection"] is None)
-            check(session["voice"] == voice and session["modalities"] == ["text", "audio"])
-            check(session["audio"]["input"]["format"] == {
-                "type": "pcm", "sample_rate": 16000, "sample_format": "s16le", "channels": 1,
-                "packing": "interleaved", "channel_layout": "mono"})
-            check(session["audio"]["output"] == {"voice": voice, "format": {"type": "pcm", "sample_rate": 24000}})
+        ws = FakeSocket(events(voice, "你说。", 16000))
+        audio, report = client.exchange(ws, voice, PROMPT)
+        check(audio == REPLY and report["transcript"] == "你说。" and report["sample_rate"] == 16000)
+        check(report["duration_ms"] == 200 and report["usage"] ==
+              {"total_tokens": 18, "input_tokens_details": {"audio_tokens": 7}})
+        check([msg["type"] for msg in ws.sent] == ["session.update"] + ["input_audio_buffer.append"] * 4 +
+              ["input_audio_buffer.commit", "response.create"])
+        check(b"".join(base64.b64decode(x["audio"]) for x in ws.sent[1:-2]) == PROMPT)
+        session = ws.sent[0]["session"]
+        check("你说。" in session["instructions"] and session["turn_detection"] is None)
+        check(session["voice"] == voice and session["modalities"] == ["text", "audio"])
+        check(session["audio"]["input"]["format"] == {
+            "type": "pcm", "sample_rate": 16000, "sample_format": "s16le", "channels": 1,
+            "packing": "interleaved", "channel_layout": "mono"})
+        check(session["audio"]["output"] == {"voice": voice, "format": {"type": "pcm", "sample_rate": 24000}})
 
-    for incoming in (events("Cici"), events(line="在哦，你好！"), events(rate=8000), events()[:4] + events()[6:],
+    for incoming in (events("Cici"), events(line="你说，你好！"), events(rate=8000), events()[:4] + events()[6:],
                      events()[:7] + events()[8:], [{"type": "error", "message": KEY}],
                      events()[:5] + [dict(events()[5], response_id="other")],
                      events()[:5] + [dict(events()[5], delta="!!!")],
@@ -125,7 +124,7 @@ def check_protocol():
                      events()[:4] + [dict(events()[4], delta=base64.b64encode(bytes(288001)).decode())],
                      [{"type": "unknown"}] * 512):
         try:
-            client.exchange(FakeSocket(incoming), "Momo", "wake", PROMPT)
+            client.exchange(FakeSocket(incoming), "Momo", PROMPT)
         except (client.Refused, ValueError):
             check(True)
         else:
@@ -137,7 +136,7 @@ def check_cli(root):
     client.os = SimpleNamespace(environ={"DASHSCOPE_API_KEY": KEY})
     output = client.CI / "raw"
     args = ["--workspace", WORKSPACE, "--input-dir", str(root), "--output-dir", str(output),
-            "--voice", "Momo", "--event", "wake"]
+            "--voice", "Momo"]
     calls = []
 
     def connect(url, **opts):
@@ -154,7 +153,7 @@ def check_cli(root):
         check(all(word not in logs.getvalue() for word in (WORKSPACE, KEY, "private-id", "wss://")))
 
     def write_prompt(rate):
-        with wave.open(str(root / "wake.wav"), "wb") as wav:
+        with wave.open(str(root / "interrupt.wav"), "wb") as wav:
             wav.setparams((1, 2, rate, 0, "NONE", ""))
             wav.writeframes(PROMPT)
 
@@ -181,17 +180,17 @@ def check_cli(root):
               "model=qwen3.8-omni-flash-realtime")
         check(opts["proxy"] is None and opts["ssl"].check_hostname and opts["ssl"].verify_mode == ssl.CERT_REQUIRED)
         check(opts["additional_headers"] == {"Authorization": "Bearer " + KEY} and opts["logger"].disabled)
-        with wave.open(str(output / "Momo-wake.wav"), "rb") as wav:
+        with wave.open(str(output / "Momo-interrupt.wav"), "rb") as wav:
             check(wav.getframerate() == 24000 and wav.getnchannels() == 1 and wav.getsampwidth() == 2)
             check(wav.readframes(wav.getnframes()) == REPLY)
-        meta = output / "Momo-wake.json"
+        meta = output / "Momo-interrupt.json"
         report = meta.read_text(encoding="utf-8")
         check(not any(x in report for x in (KEY, WORKSPACE, "private-id", "request_id", "wss://")))
-        check(json.loads(report)["transcript"] == "在哦。")
+        check(json.loads(report)["transcript"] == "你说。")
         invoke(args, 0)
         check(len(calls) == 1 and meta.read_text(encoding="utf-8") == report)
         invoke(args + ["--voice", "Tina"], 1)
-        check(len(calls) == 2 and not (output / "Tina-wake.wav").exists())
+        check(len(calls) == 2 and not (output / "Tina-interrupt.wav").exists())
         meta.unlink()
         invoke(args, 1)
         check(len(calls) == 2)

@@ -4,10 +4,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "qr_voice.h"
 
 #define QR_PROFILE_COUNT 3
 #define QR_MEMORY_COUNT 4
-#define QR_STYLE_COUNT 3
+#define QR_STYLE_COUNT QR_VOICE_COUNT
 
 /* Stable order in the QRP1 record. Match the configured voice exactly. */
 extern const char *const qr_style_voices[QR_STYLE_COUNT];

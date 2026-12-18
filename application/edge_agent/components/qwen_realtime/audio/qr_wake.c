@@ -2,9 +2,6 @@
 #include "qr_wake.h"
 #include "qr_wake_filter.h"
 #include "qr_wake_words.h"
-#ifdef QR_WAKE_PROBE
-#include "qr_wake_probe.h"
-#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -91,10 +88,6 @@ esp_err_t qr_wake_open(qr_wake_handle_t *out, size_t *chunk)
         qr_wake_close(w);
         return err;
     }
-#ifdef QR_WAKE_PROBE
-    qr_wake_probe_run(w, *chunk);
-    w->iface->clean(w->data);
-#endif
     *out = w;
     return ESP_OK;
 }

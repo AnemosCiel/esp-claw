@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_wake_input.h"
 
-// Offline Huihui “大小姐” from scripts/generate_wake_probe.ps1, samples
-// [1152, 14464) of qr_probe_wake.pcm. No microphone or speaker involved.
+// Offline Huihui “大小姐”, samples [1152, 14464) of the original 16 kHz synthesis.
 extern const int16_t wake_start[] asm("_binary_qr_wake_input_pcm_start");
 extern const int16_t wake_end[] asm("_binary_qr_wake_input_pcm_end");
 

@@ -210,32 +210,14 @@ typedef struct {
 size_t qr_resample_24_to_16(qr_resampler_t *state, const int16_t *src, size_t n, int16_t *dst,
                             unsigned gain_percent);
 
-// Normalized biquads at 16 kHz. Each row is b0, b1, b2, a1, a2 (a0 = 1).
-typedef struct {
-    const char *voice;
-    float sos[5][5];
-} qr_voice_profile_t;
-
-typedef struct {
-    float delay[5][2];
-} qr_voice_state_t;
-
-// NULL selects bit-exact bypass. State belongs to a single playback stream.
-#ifndef ESP_PLATFORM
-const qr_voice_profile_t *qr_voice_select(const char *voice);
-#endif
-void qr_voice_reset(qr_voice_state_t *state);
-void qr_voice_filter(const qr_voice_profile_t *profile, qr_voice_state_t *state, int16_t *mono, size_t samples);
-
 typedef struct {
     qr_resampler_t filter;
-    qr_voice_state_t eq;
     bool flush;
     bool active;
 } qr_playback_dsp_t;
 
 // src is a writable 16 ms staging block, dst holds QR_NATIVE_BLOCK samples.
-void qr_render_block(qr_playback_dsp_t *state, const qr_voice_profile_t *profile, int16_t *src, size_t block,
+void qr_render_block(qr_playback_dsp_t *state, int16_t *src, size_t block,
                      size_t count, bool end, int16_t *dst, unsigned gain_percent);
 
 // Write delayed reference into the right slot, leaving ES8311 microphone samples in the left.

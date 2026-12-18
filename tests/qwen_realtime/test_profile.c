@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "qr_profile.h"
 #include "qr_persona.h"
+#include "qr_protocol.h"
 #include "cJSON.h"
 #include "nvs.h"
 
@@ -391,7 +392,7 @@ static void persona_round(const char *voice, unsigned active, const char *learne
     qr_persona_open(&p, &cfg);
     CHECK(p.loaded && p.profile.active == active);
     char message[QR_UPDATE_CAP];
-    CHECK(qr_persona_update(&p, &cfg, message, sizeof(message)));
+    CHECK(qr_persona_prepare(&p, &cfg, message, sizeof(message), false));
     cJSON *root = cJSON_ParseWithOpts(message, NULL, true);
     check_text(root, "type", "session.update");
     cJSON *session = cJSON_GetObjectItemCaseSensitive(root, "session");
@@ -460,6 +461,14 @@ static void select_profile(uint8_t active)
 
 static void test_voice_continuity(void)
 {
+    // Fixed on-disk QRP1 slots. Check independently of the production names.
+    static const char *const slots[] = {"Momo", "Cici", "Tina"};
+    CHECK(QR_STYLE_COUNT == sizeof(slots) / sizeof(slots[0]));
+    for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
+        CHECK(!strcmp(qr_style_voices[i], slots[i]) && qr_voice_id(slots[i]) == i);
+    }
+    CHECK(qr_voice_id(NULL) == QR_VOICE_COUNT && qr_voice_id("momo") == QR_VOICE_COUNT);
+
     memset(&flash, 0, sizeof(flash));
     flash.available = 500;
     qr_profile_t initial;
@@ -583,16 +592,16 @@ static void test_reconnect(void)
         select_profile(guest ? 0 : 1);
         unsigned writes = flash.sets;
         qr_persona_open(&p, &cfg);
-        CHECK(qr_persona_update(&p, &cfg, message, sizeof(message)));
+        CHECK(qr_persona_prepare(&p, &cfg, message, sizeof(message), false));
         size_t original = strlen(message);
         check_history(message, NULL, NULL, guest);
         late_asr(&p);
         // No space for an excerpt must not drop the selected profile.
-        CHECK(qr_persona_update(&p, &cfg, message, original + 1) && p.loaded);
+        CHECK(qr_persona_prepare(&p, &cfg, message, original + 1, false) && p.loaded);
         check_history(message, NULL, NULL, guest);
         // Encoding a packet does not guarantee delivery. A second socket may need the same context.
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
-            CHECK(qr_persona_update(&p, &cfg, message, sizeof(message)));
+            CHECK(qr_persona_prepare(&p, &cfg, message, sizeof(message), false));
             check_history(message, "森林里的小鹿呢？", "小鹿在桥上。", guest);
         }
 
@@ -611,7 +620,7 @@ static void test_reconnect(void)
             if (failure == NEW_SPEECH) s.asr = QR_ASR_STARTED;
             if (failure == NO_ASR) s.asr = QR_ASR_NONE;
             qr_persona_settle(&p, &s, failure != NOT_DRAINED);
-            CHECK(qr_persona_update(&p, &cfg, message, sizeof(message)));
+            CHECK(qr_persona_prepare(&p, &cfg, message, sizeof(message), false));
             check_history(message, "森林里的小鹿呢？", "小鹿在桥上。", guest);
             CHECK(!strstr(message, "不应携带") && !strstr(message, "未确认"));
         }
@@ -626,13 +635,13 @@ static void test_reconnect(void)
         qr_persona_settle(&p, &s, false);
         CHECK(!strcmp(p.prior.user, "森林里的小鹿呢？"));
         qr_persona_settle(&p, &s, true);
-        CHECK(qr_persona_update(&p, &cfg, message, sizeof(message)));
+        CHECK(qr_persona_prepare(&p, &cfg, message, sizeof(message), false));
         check_history(message, user, reply, guest);
         CHECK(!strstr(message, "森林里的小鹿"));
         CHECK(qr_persona_close(&p) == QR_PROFILE_OK && writes == flash.sets);
         CHECK(!memcmp(&p, (unsigned char[sizeof(p)]){0}, sizeof(p)));
         qr_persona_open(&p, &cfg);
-        CHECK(qr_persona_update(&p, &cfg, message, sizeof(message)));
+        CHECK(qr_persona_prepare(&p, &cfg, message, sizeof(message), false));
         check_history(message, NULL, NULL, guest);
         CHECK(!strstr(message, user) && !strstr(message, "冬天雪地"));
         CHECK(qr_persona_close(&p) == QR_PROFILE_OK && writes == flash.sets);
@@ -651,7 +660,7 @@ static void test_reconnect(void)
     CHECK(qr_persona_close(&p) == QR_PROFILE_CONFLICT && writes == flash.sets);
     CHECK(!memcmp(&p, (unsigned char[sizeof(p)]){0}, sizeof(p)));
     qr_persona_open(&p, &cfg);
-    CHECK(qr_persona_update(&p, &cfg, message, sizeof(message)));
+    CHECK(qr_persona_prepare(&p, &cfg, message, sizeof(message), false));
     check_history(message, NULL, NULL, true);
     CHECK(!strstr(message, "小鹿") && !strstr(message, "学吉他"));
     CHECK(qr_persona_close(&p) == QR_PROFILE_OK && writes == flash.sets);
@@ -661,7 +670,7 @@ static void test_reconnect(void)
     late_asr(&p);
     // A different workspace can itself be trusted, but cannot inherit this wake.
     strcpy(cfg.ws_url, "wss://other.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=" QR_DEFAULT_MODEL);
-    CHECK(qr_config_valid(&cfg) && qr_persona_update(&p, &cfg, message, sizeof(message)));
+    CHECK(qr_config_valid(&cfg) && qr_persona_prepare(&p, &cfg, message, sizeof(message), false));
     CHECK(!p.loaded && !p.prior.user[0]);
     CHECK(!strstr(message, "小鹿在桥上") && !strstr(message, fixtures[0].relation));
     CHECK(qr_persona_close(&p) == QR_PROFILE_OK);
@@ -674,7 +683,7 @@ static void test_reconnect(void)
     qr_persona_reply(&p, "听到了。");
     qr_persona_settle(&p, &done, true);
     CHECK(p.dirty && !p.prior.user[0] && !p.prior.reply[0]);
-    CHECK(qr_persona_update(&p, &cfg, message, sizeof(message)));
+    CHECK(qr_persona_prepare(&p, &cfg, message, sizeof(message), false));
     CHECK(!strstr(message, fixtures[0].memories[0]) && !strstr(message, "请忘记第一条记忆"));
     CHECK(qr_persona_close(&p) == QR_PROFILE_OK);
 }

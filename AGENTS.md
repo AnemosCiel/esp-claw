@@ -1,6 +1,6 @@
 # ESP-Claw 工程入口
 
-开工先读 [项目状态](Doc/01_project/STATUS.md)；决策读 [DECISIONS](Doc/01_project/DECISIONS.md)，风险读 [KNOWN_ISSUES](Doc/01_project/KNOWN_ISSUES.md)，需求架构见 `Doc/02_specs/`，验收见 `Doc/03_qa/`。上游工程规范全文见 [.agents/upstream-guide.md](.agents/upstream-guide.md)，并按需查阅 `.agents/design.md`、`.agents/docs.md`、`.agents/gotchas.md` 和 `.agents/spec/`。
+开工先读[项目状态](Doc/01_project/STATUS.md)。S31 专用版见[功能需求](Doc/02_specs/S31_requirements.md)、[架构与模块职责](Doc/02_specs/S31_architecture.md)、[使用指南](Doc/02_specs/S31_Qwen_guide.md)和[现场验收](Doc/03_qa/S31_field_checklist.md)。项目档案包括[决策记录](Doc/01_project/DECISIONS.md)和[已知问题](Doc/01_project/KNOWN_ISSUES.md)。上游工程规范全文见 [.agents/upstream-guide.md](.agents/upstream-guide.md)，并按需查阅 `.agents/design.md`、`.agents/docs.md`、`.agents/gotchas.md` 和 `.agents/spec/`。
 
 ## 命令
 

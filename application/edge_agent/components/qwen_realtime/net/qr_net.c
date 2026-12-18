@@ -31,6 +31,7 @@
 #include "qr_worker.h"
 
 #include "qr_protocol.h"
+#include "qr_update.h"
 #include "qr_persona.h"
 #include "qr_diag.h"
 #include "qr_light.h"

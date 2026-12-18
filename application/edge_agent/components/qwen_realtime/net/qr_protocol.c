@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_protocol.h"
-#include "qr_config.h"
-#include "qr_persona.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -119,108 +117,10 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
     return QR_COMPLETE;
 }
 
-#define QR_OUTPUT_HZ 24000u
-
 void qr_session_reset(qr_session_t *s)
 {
     memset(s, 0, sizeof(*s));
     s->output_hz = QR_OUTPUT_HZ;
-}
-
-bool qr_session_update(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                       const qr_profile_t *profile)
-{
-    return qr_session_update_context(dst, cap, model, voice, vad, profile, NULL, NULL, false);
-}
-
-static const char *turn_detection(const char *vad)
-{
-    if (vad && !strcmp(vad, "semantic_vad")) {
-        return "{\"type\":\"semantic_vad\",\"silence_duration_ms\":800}";
-    }
-    if (vad && !strcmp(vad, "server_vad")) {
-        return "{\"type\":\"server_vad\",\"silence_duration_ms\":650}";
-    }
-    return NULL;
-}
-
-bool qr_restore_vad(char *dst, size_t cap, const char *vad)
-{
-    const char *detection = turn_detection(vad);
-    if (!dst || !cap || !detection) {
-        return false;
-    }
-    int n = snprintf(dst, cap, "{\"type\":\"session.update\",\"session\":{\"turn_detection\":%s}}", detection);
-    return n > 0 && (size_t)n < cap;
-}
-
-static const char update_prefix[] = "{\"type\":\"session.update\",\"session\":{\"instructions\":";
-
-static bool begin_update(char *dst, size_t cap, const char *model, const char *voice)
-{
-    if (!dst || cap <= sizeof(update_prefix) || !model || strcmp(model, QR_DEFAULT_MODEL) || !voice ||
-        (strcmp(voice, "Momo") && strcmp(voice, "Tina") && strcmp(voice, "Cici"))) {
-        return false;
-    }
-    memcpy(dst, update_prefix, sizeof(update_prefix) - 1);
-    return true;
-}
-
-static bool finish_update(char *dst, size_t cap, const char *voice, const char *detection, bool transcribe)
-{
-    static const char asr[] = "\"input_audio_transcription\":{\"model\":\"qwen3-asr-flash-realtime\"},";
-    int n = snprintf(dst, cap,
-                     ",\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
-                     "\"audio\":{\"input\":{\"format\":{\"type\":\"pcm\",\"sample_rate\":16000,"
-                     "\"sample_format\":\"s16le\",\"channels\":1,\"packing\":\"interleaved\",\"channel_layout\":\"mono\"}},"
-                     "\"output\":{\"voice\":\"%s\",\"format\":{\"type\":\"pcm\",\"sample_rate\":%u}}},"
-                     "%s\"turn_detection\":%s}}",
-                     voice, voice, QR_OUTPUT_HZ, transcribe ? asr : "", detection);
-    return n > 0 && (size_t)n < cap;
-}
-
-bool qr_prefetch_update(char *dst, size_t cap, const char *model, const char *voice)
-{
-    if (!begin_update(dst, cap, model, voice)) return false;
-    size_t prefix = sizeof(update_prefix) - 1;
-    size_t used = qr_prefetch_instructions(dst + prefix, cap - prefix, voice);
-    return used && finish_update(dst + prefix + used, cap - prefix - used, voice, "null", false);
-}
-
-bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                               const qr_profile_t *profile,
-                               const char *prior_user, const char *prior_reply, bool manual)
-{
-    const char *detection = turn_detection(vad);
-    if (!detection || !begin_update(dst, cap, model, voice)) return false;
-    dst += sizeof(update_prefix) - 1;
-    cap -= sizeof(update_prefix) - 1;
-    size_t used = qr_persona_instructions_context(dst, cap, voice, profile, prior_user, prior_reply);
-    if (!used) {
-        return false;
-    }
-    dst += used;
-    cap -= used;
-    static const char tools[] =
-        "[{\"type\":\"function\",\"function\":{\"name\":\"end_conversation\","
-        "\"description\":\"当你判断用户正向你道别或想结束聊天时，可在自然回应后调用。回到待机，不关灯。\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
-        "{\"type\":\"function\",\"function\":{\"name\":\"set_light\","
-        "\"description\":\"设置板载彩灯颜色，红绿蓝分量均为0至255的整数，全零关灯。\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{"
-        "\"red\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
-        "\"green\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},"
-        "\"blue\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}},"
-        "\"required\":[\"red\",\"green\",\"blue\"]}}}";
-    const char *extra = "";
-#ifdef QR_SCRIPT_SKILLS
-    extra = qr_skills_tools();
-    if (!extra || extra[0] != ',' || strlen(extra) > 4096) {
-        return false;
-    }
-#endif
-    int n = snprintf(dst, cap, ",\"tools\":%s%s]", tools, extra);
-    return n > 0 && (size_t)n < cap && finish_update(dst + n, cap - (size_t)n, voice, manual ? "null" : detection, true);
 }
 
 void qr_session_update_sent(qr_session_t *s)

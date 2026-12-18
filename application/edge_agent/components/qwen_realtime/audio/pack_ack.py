@@ -10,7 +10,6 @@ import wave
 
 VOICES = ("Momo", "Cici", "Tina")
 NAMES = tuple(f"{voice}-interrupt.wav" for voice in VOICES)
-ARCHIVED = {f"{voice}-wake.wav" for voice in VOICES}
 FRAME = 256
 MAX_BYTES = 60 * 1024
 STEPS = (
@@ -70,7 +69,6 @@ def encode_block(samples: tuple) -> bytes:
 
 def build(source: Path) -> bytes:
     names = {p.name for p in source.iterdir()} if source.exists() else set()
-    names -= ARCHIVED
     if not names:
         return b"QRA0"
     if names != set(NAMES):

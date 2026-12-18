@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "qr_config.h"
+#include "qr_voice.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -113,11 +114,6 @@ bool qr_config_needs_workspace(const qr_config_t *cfg)
     return false;
 }
 
-static bool supported_voice(const char *voice)
-{
-    return !strcmp(voice, "Momo") || !strcmp(voice, "Tina") || !strcmp(voice, "Cici");
-}
-
 static bool reserved_empty(const qr_config_t *cfg)
 {
     for (size_t i = 0; i < sizeof(cfg->reserved); ++i) {
@@ -149,7 +145,7 @@ static const char *validate_current(const qr_config_t *cfg)
     const char *err = validate_fields(cfg);
     if (err) return err;
     if (!omni38(cfg->model)) return "Unsupported realtime model";
-    if (!supported_voice(cfg->voice)) return "Choose Momo, Tina or Cici";
+    if (qr_voice_id(cfg->voice) == QR_VOICE_COUNT) return "Choose Momo, Tina or Cici";
     if (strcmp(cfg->vad_mode, "semantic_vad") && strcmp(cfg->vad_mode, "server_vad")) {
         return "Invalid VAD mode";
     }
@@ -187,7 +183,7 @@ bool qr_config_decode_saved(qr_config_t *cfg)
         memset(cfg->reserved, 0, sizeof(cfg->reserved));
         strcpy(cfg->vad_mode, "semantic_vad");
     }
-    if (!supported_voice(cfg->voice)) strcpy(cfg->voice, QR_DEFAULT_VOICE);
+    if (qr_voice_id(cfg->voice) == QR_VOICE_COUNT) strcpy(cfg->voice, QR_DEFAULT_VOICE);
     strcpy(cfg->model, QR_DEFAULT_MODEL);
     set_model_query(cfg, base_len);
     return !validate_current(cfg);

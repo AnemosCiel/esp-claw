@@ -1,3 +1,5 @@
+> **S31 专用分支：**请先阅读[当前功能规格](Doc/02_specs/S31_requirements.md)和[现场指南](Doc/02_specs/S31_Qwen_guide.md)。下方为上游通用介绍，能力不一定适用于本构建。
+
 <div align="center">
 
   <a href="https://esp-claw.com/">

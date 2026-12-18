@@ -8,9 +8,6 @@
 static unsigned checks;
 static qr_session_t session;
 static int16_t pcm[4800];
-qr_profile_result_t qr_profile_load(qr_profile_t *p) { (void)p; abort(); }
-qr_profile_result_t qr_profile_save(qr_profile_t *p) { (void)p; abort(); }
-const uint8_t *ack_blob(size_t *bytes) { *bytes = 0; return NULL; }
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); \
     exit(EXIT_FAILURE); } ++checks; } while (0)
@@ -60,18 +57,18 @@ int main(void)
     start(true, 24000);
     receive(TRANSCRIPT("嗯？怎么啦！"));
     receive(done);
-    CHECK(!qr_cache_pick(QR_ACK_WAKE, &clip));
+    CHECK(!qr_cache_pick(&clip));
     qr_greeting_abort(); // Later turns cannot revoke a completed candidate.
     CHECK(qr_greeting_publish() && !qr_greeting_publish());
-    size_t old = qr_cache_pick(QR_ACK_WAKE, &clip);
+    size_t old = qr_cache_pick(&clip);
     CHECK(old && clip.samples == 3200);
     start(true, 16000);
     receive("{\"type\":\"response.audio_transcript.delta\",\"response_id\":\"a\",\"delta\":\"在\"}");
     receive("{\"type\":\"response.audio_transcript.delta\",\"response_id\":\"a\",\"delta\":\"呀！\"}");
     receive(done);
-    CHECK(qr_cache_pick(QR_ACK_WAKE, &clip) == old);
+    CHECK(qr_cache_pick(&clip) == old);
     CHECK(qr_greeting_publish());
-    CHECK(qr_cache_pick(QR_ACK_WAKE, &clip) && clip.samples == 4800);
+    CHECK(qr_cache_pick(&clip) && clip.samples == 4800);
     const char *reject[] = {
         TRANSCRIPT("我在呢，小张"),
         "{\"type\":\"response.function_call_arguments.done\",\"response_id\":\"a\"}",
@@ -97,11 +94,11 @@ int main(void)
     qr_greeting_abort();
     receive(done);
     CHECK(!qr_greeting_publish());
-    CHECK(qr_cache_pick(QR_ACK_WAKE, &clip) && clip.samples == 4800);
+    CHECK(qr_cache_pick(&clip) && clip.samples == 4800);
     start(true, 24000);
     receive("{\"type\":\"response.done\",\"response\":{\"id\":\"a\",\"status\":\"completed\","
             "\"output\":[{\"type\":\"message\",\"content\":[{\"transcript\":\"找我有什么事呀？\"}]}]}}");
-    CHECK(qr_greeting_publish() && qr_cache_pick(QR_ACK_WAKE, &clip) == old);
+    CHECK(qr_greeting_publish() && qr_cache_pick(&clip) == old);
     // Boot prefetch has no microphone, input ASR or user turn.
     session = (qr_session_t){.phase = QR_WAIT_WAKE_COMMIT, .input_blocked = true, .output_hz = 24000};
     CHECK(receive("{\"type\":\"input_audio_buffer.committed\"}") == QR_WAKE_COMMITTED);
@@ -110,7 +107,7 @@ int main(void)
     receive(TRANSCRIPT("嗯，我在听。"));
     receive(done);
     CHECK(!session.user_turn && !session.tools_allowed && session.asr == QR_ASR_NONE);
-    CHECK(qr_greeting_publish() && qr_cache_pick(QR_ACK_WAKE, &clip) && clip.samples == 3200);
+    CHECK(qr_greeting_publish() && qr_cache_pick(&clip) && clip.samples == 3200);
     printf("greeting: %u/%u checks PASS\n", checks, checks);
     return 0;
 }

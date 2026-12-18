@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Manually render raw S31 cues. Never invoked by builds; each requested clip may incur a charge."""
+"""Manually render raw S31 interruption prompts. Never invoked by builds; each requested clip may incur a charge."""
 
 import argparse
 import base64
@@ -17,7 +17,7 @@ import wave
 CI = Path(__file__).resolve().parents[1] / ".ci"
 MODEL = "qwen3.8-omni-flash-realtime"
 VOICES = ("Momo", "Cici", "Tina")
-LINES = {"wake": "在哦。", "interrupt": "你说。"}
+LINE = "你说。"
 LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 
 
@@ -106,8 +106,7 @@ def usage_counts(usage, depth=0):
     return counts
 
 
-def exchange(ws, voice, event, pcm):
-    line = LINES[event]
+def exchange(ws, voice, pcm):
     deadline = time.monotonic() + 45
     phase = "created"
     audio = bytearray()
@@ -133,7 +132,7 @@ def exchange(ws, voice, event, pcm):
             require(msg["response"].get("model", MODEL) == MODEL, "model_mismatch")
         if kind == "session.created":
             require(phase == "created", "unexpected_session")
-            send(session_update(voice, line))
+            send(session_update(voice, LINE))
             phase = "updated"
         elif kind == "session.updated":
             require(phase == "updated", "unexpected_session")
@@ -167,11 +166,11 @@ def exchange(ws, voice, event, pcm):
                 if not texts and pieces:
                     texts.append("".join(pieces))
                 require(texts and all(isinstance(t, str) and
-                        re.sub(r"[\s。！!~～，,.？?]", "", t) == line[:-1] for t in texts),
+                        re.sub(r"[\s。！!~～，,.？?]", "", t) == LINE[:-1] for t in texts),
                         "transcript_mismatch")
                 require(len(audio) >= rate * 2 * 0.08 and len(audio) % 2 == 0 and any(audio),
                         "missing_or_invalid_audio")
-                return audio, dict(voice=voice, event=event, transcript=texts[0].strip(),
+                return audio, dict(voice=voice, event="interrupt", transcript=texts[0].strip(),
                                    sample_rate=rate, duration_ms=round(len(audio) * 500 / rate),
                                    usage=usage_counts(response.get("usage")))
             if kind not in ("response.audio.delta", "response.audio.done", "response.text.done",
@@ -193,10 +192,10 @@ def exchange(ws, voice, event, pcm):
     raise Refused("event_limit")
 
 
-def render(workspace, key, voice, event, pcm):
+def render(workspace, key, voice, pcm):
     # The synchronous websockets 16 handshake raises on redirects. Never
     # use automatic reconnect, a proxy, an arbitrary endpoint or debug logs.
-    require(LABEL.fullmatch(workspace) and voice in VOICES and event in LINES, "invalid_target")
+    require(LABEL.fullmatch(workspace) and voice in VOICES, "invalid_target")
     import websockets
     from websockets.sync.client import connect
     require(websockets.__version__.split(".")[0] == "16", "requires_websockets_16")
@@ -208,7 +207,7 @@ def render(workspace, key, voice, event, pcm):
     with connect(uri, ssl=context, proxy=None, logger=logger,
                  additional_headers={"Authorization": f"Bearer {key}"}, compression=None,
                  open_timeout=10, close_timeout=3, max_size=512 * 1024, max_queue=8) as ws:
-        return exchange(ws, voice, event, pcm)
+        return exchange(ws, voice, pcm)
 
 
 def run(argv):
@@ -217,7 +216,6 @@ def run(argv):
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--voice", choices=VOICES)
-    parser.add_argument("--event", choices=LINES)
     parser.add_argument("--allow-billing", action="store_true")
     parser.add_argument("--key-stdin", action="store_true")
     args = parser.parse_args(argv)
@@ -228,27 +226,27 @@ def run(argv):
     dest.mkdir(parents=True, exist_ok=True)
     jobs = []
     for voice in ([args.voice] if args.voice else VOICES):
-        for event in ([args.event] if args.event else LINES):
-            stem = f"{voice}-{event}"
-            wav, meta = dest / (stem + ".wav"), dest / (stem + ".json")
-            if wav.is_file() and meta.is_file():
-                print(stem, "skipped_existing")
-                continue
-            require(not wav.exists() and not meta.exists(), "partial_output_exists")
-            jobs.append((voice, event, wav, meta, read_input(args.input_dir / (event + ".wav"))))
+        stem = f"{voice}-interrupt"
+        wav, meta = dest / (stem + ".wav"), dest / (stem + ".json")
+        if wav.is_file() and meta.is_file():
+            print(stem, "skipped_existing")
+            continue
+        require(not wav.exists() and not meta.exists(), "partial_output_exists")
+        jobs.append((voice, wav, meta))
     if not jobs:
         return
+    pcm = read_input(args.input_dir / "interrupt.wav")
     key = (sys.stdin.readline(512).rstrip("\r\n") if args.key_stdin else os.environ.get("DASHSCOPE_API_KEY", ""))
     require(re.fullmatch(r"[A-Za-z0-9._-]{8,255}", key), "missing_or_invalid_key")
-    for voice, event, wav, meta, pcm in jobs:
-        print(voice, event, "requesting", flush=True)
-        audio, report = render(args.workspace, key, voice, event, pcm)
+    for voice, wav, meta in jobs:
+        print(voice, "requesting", flush=True)
+        audio, report = render(args.workspace, key, voice, pcm)
         with wav.open("xb") as raw, wave.open(raw, "wb") as writer:
             writer.setparams((1, 2, report["sample_rate"], 0, "NONE", ""))
             writer.writeframes(audio)
         with meta.open("x", encoding="utf-8") as out:
             json.dump(report, out, ensure_ascii=False, indent=2)
-        print(voice, event, report["duration_ms"], "ms", flush=True)
+        print(voice, report["duration_ms"], "ms", flush=True)
 
 
 def main(argv=None):

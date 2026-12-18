@@ -1,3 +1,5 @@
+> **S31 dedicated branch:** See the [current S31 specification](Doc/02_specs/S31_requirements.md) and [field guide](Doc/02_specs/S31_Qwen_guide.md). The upstream overview below describes the general project and may not apply to this build.
+
 <div align="center">
 
   <a href="https://esp-claw.com/en/">

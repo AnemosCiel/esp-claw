@@ -4,54 +4,6 @@
 #include <limits.h>
 #include <string.h>
 
-#ifndef ESP_PLATFORM
-// Archived profiles are only used by offline DSP tests.
-#include "qr_daniya_profile.h"
-
-const qr_voice_profile_t *qr_voice_select(const char *voice)
-{
-    if (voice && *voice) {
-        for (size_t i = 0; i < sizeof(qr_daniya_profiles) / sizeof(qr_daniya_profiles[0]); ++i) {
-            if (strcmp(voice, qr_daniya_profiles[i].voice) == 0) {
-                return &qr_daniya_profiles[i];
-            }
-        }
-    }
-    return NULL;
-}
-#endif
-
-void qr_voice_reset(qr_voice_state_t *state)
-{
-    memset(state, 0, sizeof(*state));
-}
-
-void qr_voice_filter(const qr_voice_profile_t *profile, qr_voice_state_t *state, int16_t *mono, size_t samples)
-{
-    if (!profile) {
-        return;
-    }
-    for (size_t i = 0; i < samples; ++i) {
-        float x = mono[i];
-        // Transposed direct form II. Keep intermediate peaks in floating point.
-        for (size_t k = 0; k < sizeof(profile->sos) / sizeof(profile->sos[0]); ++k) {
-            const float *b = profile->sos[k];
-            float *delay = state->delay[k];
-            float y = b[0] * x + delay[0];
-            delay[0] = b[1] * x - b[3] * y + delay[1];
-            delay[1] = b[2] * x - b[4] * y;
-            x = y;
-        }
-        if (x >= INT16_MAX) {
-            mono[i] = INT16_MAX;
-        } else if (x <= INT16_MIN) {
-            mono[i] = INT16_MIN;
-        } else {
-            mono[i] = (int16_t)(x + (x < 0 ? -0.5f : 0.5f));
-        }
-    }
-}
-
 bool qr_health_update(qr_audio_health_t *health, qr_health_path_t path, bool success)
 {
     const unsigned bit = 1u << path;
@@ -525,7 +477,7 @@ size_t qr_resample_24_to_16(qr_resampler_t *state, const int16_t *src, size_t n,
     return written;
 }
 
-void qr_render_block(qr_playback_dsp_t *state, const qr_voice_profile_t *profile, int16_t *src, size_t block,
+void qr_render_block(qr_playback_dsp_t *state, int16_t *src, size_t block,
                      size_t count, bool end, int16_t *dst, unsigned gain_percent)
 {
     if ((block != QR_NATIVE_BLOCK && block != QR_CLOUD_BLOCK) || count > block || gain_percent > 100) {
@@ -541,12 +493,8 @@ void qr_render_block(qr_playback_dsp_t *state, const qr_voice_profile_t *profile
             dst[i] = (int32_t)src[i] * (int32_t)gain_percent / 100;
         }
     }
-    qr_voice_filter(profile, &state->eq, dst, QR_NATIVE_BLOCK);
-    state->flush = end && count && (profile || (block == QR_CLOUD_BLOCK && block - count < QR_FIR_TAPS));
+    state->flush = end && count && block == QR_CLOUD_BLOCK && block - count < QR_FIR_TAPS;
     state->active = count && !end;
-    if (profile && !state->flush && !state->active) {
-        qr_voice_reset(&state->eq);
-    }
 }
 
 void qr_ref_read(qr_pcm_ring_t *ref, int16_t *mr, size_t frames)

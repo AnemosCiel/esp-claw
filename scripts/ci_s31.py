@@ -18,13 +18,13 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".ci"
+LOGS = CI / "logs"
+HOST = CI / "host"
 APP = ROOT / "application/edge_agent"
 MODE = sys.argv[1]
 COMPAT = MODE == "compat"
-WAKE_PROBE = MODE == "wakeprobe"
-PROBE_FILES = [CI / "wake-probe" / f"qr_probe_{name}.pcm" for name in ("wake", "control", "pause")]
 PROFILE = "full" if COMPAT else "realtime"
-BUILD = CI / ("build-wakeprobe" if WAKE_PROBE else "build-compat" if COMPAT else "build-rt")
+BUILD = CI / ("build-compat" if COMPAT else "build-rt")
 SDKCONFIG = BUILD / "sdkconfig"
 COMPONENTS = APP / "components"
 FRONTEND = COMPONENTS / "http_server/frontend_source"
@@ -44,14 +44,12 @@ IDF = Path(os.getenv("IDF_PATH") or Path(os.getenv("LOCALAPPDATA", "")) / "EdgeC
 TOOLS = Path(os.getenv("IDF_TOOLS_PATH") or "C:/Espressif/tools")
 PY = Path(sys.executable)
 IDF_CMD = [PY, IDF / "tools/idf.py"]
-IDF_BUILD = [*IDF_CMD, "-B", BUILD, "-D", "CCACHE_ENABLE=OFF", "-D", f"SDKCONFIG={SDKCONFIG.as_posix()}",
-             "-D", "QR_WAKE_PROBE=" + ("ON" if WAKE_PROBE else "OFF")]
+IDF_BUILD = [*IDF_CMD, "-B", BUILD, "-D", "CCACHE_ENABLE=OFF", "-D", f"SDKCONFIG={SDKCONFIG.as_posix()}"]
 # 9a4a5151, 16 MiB S31, ESP-IDF v6.1.1. Preserve all partition entries and flags.
 TABLE_SHA256 = "46a6c00b7e1e00a9880e2c0dc458da5f1c33fe62d13ae838dfb8f944fa431024"
 BASELINE = dict(commit="9a4a5151", app_bytes=5133984, diram_bytes=182760, flash_images_bytes=10974304)
 VERSION = sys.argv[2] if len(sys.argv) > 2 else ""
 REPORT = dict(schema="local-ci-report/v1", project="esp-claw", mode=MODE,
-              diagnostic_only=WAKE_PROBE,
               timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
               git_head=None, git_branch=None, git_dirty=None, steps=[], artifacts=[], status="FAIL")
 
@@ -59,6 +57,11 @@ REPORT = dict(schema="local-ci-report/v1", project="esp-claw", mode=MODE,
 def require(ok, msg):
     if not ok:
         raise RuntimeError(msg)
+
+
+def prepare_output_dir(path):
+    require(path.resolve() == path, f"CI output directory must not be redirected: {path}")
+    path.mkdir(exist_ok=True)
 
 
 def rel(path):
@@ -98,7 +101,7 @@ def step(name, command=None):
 def run(name, cmd, cwd=ROOT, env=None):
     cmd = list(map(str, cmd))
     with step(name, subprocess.list2cmdline(cmd)) as entry:
-        log = CI / (name + ".log")
+        log = LOGS / (name + ".log")
         entry.update(log=rel(log), cwd=rel(cwd))
         with log.open("w", encoding="utf-8") as stream, subprocess.Popen(
                 cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -206,7 +209,7 @@ def toolchain():
     # IDF expands SRC_DIRS only when configuring. A fast build must also pick
     # up newly added or removed Qwen sources in an existing build tree.
     sources = sorted(path.relative_to(QR).as_posix() for path in QR.rglob("*.c"))
-    signature = json.dumps([PROFILE, WAKE_PROBE, sources])
+    signature = json.dumps([PROFILE, sources])
     if (refresh or not SDKCONFIG.exists() or common.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
             or defaults.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
             or not (BUILD / "config/sdkconfig.json").exists()
@@ -250,8 +253,8 @@ def host_tally(name, result):
 
 def host_lua(cc, env):
     # Keep upstream warning policy local to Lua, and mirror the device ABI.
-    output = CI / "lua-objects"
-    output.mkdir(exist_ok=True)
+    output = HOST / "lua-objects"
+    prepare_output_dir(output)
     stack = read(BUILD / "config/sdkconfig.json")["LUA_MAXSTACK"]
     flags = ["-DLUA_32BITS=1", "-I", LUA]
     run("compile_lua_core", [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-function",
@@ -262,33 +265,36 @@ def host_lua(cc, env):
 
 
 def host():
+    prepare_output_dir(HOST)
     cc = Path(os.getenv("HOST_CC") or "D:/msys64/ucrt64/bin/gcc.exe")
     env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ["PATH"])
     common = [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
-    run("pack_skills", [PY, "-B", QR / "lua/pack_skills.py", QR / "lua/skills", CI / "qr_skill_bundle.h"])
+    run("pack_skills", [PY, "-B", QR / "lua/pack_skills.py", QR / "lua/skills", HOST / "qr_skill_bundle.h"])
     lua = host_lua(cc, env)
     config = QR / "config"
-    dialogue = ["-pedantic", "-I", QR / "net", "-I", config, "-I", CJSON,
-                QR / "net/qr_protocol.c", QR / "net/qr_persona.c", config / "qr_config.c",
-                config / "qr_profile.c", CJSON / "cJSON.c"]
+    # Keep the packet parser and outbound encoder independent of persona storage.
+    protocol = ["-pedantic", "-I", QR / "net", "-I", config, "-I", CJSON,
+                QR / "net/qr_protocol.c", CJSON / "cJSON.c"]
+    updates = [*protocol, QR / "net/qr_update.c", config / "qr_profile.c"]
+    dialogue = [*updates, QR / "net/qr_persona.c", config / "qr_config.c"]
     suites = {
         "audio": ["-pedantic", "-I", QR / "audio", QR / "audio/qr_audio_dsp.c"],
         "cache": ["-pedantic", "-I", QR / "audio", "-I", config,
-                  QR / "audio/qr_cache.c", QR / "audio/qr_ack.c", config / "qr_profile.c"],
+                  QR / "audio/qr_cache.c", QR / "audio/qr_adpcm.c", config / "qr_profile.c"],
         "light": ["-pedantic", "-I", QR],
         "lua": lua,
-        "skills": ["-DQR_SCRIPT_SKILLS=1", "-I", CI, *dialogue, QR / "lua/qr_skills.c", *lua],
+        "skills": ["-DQR_SCRIPT_SKILLS=1", "-I", HOST, *updates, QR / "lua/qr_skills.c", *lua],
         "config": ["-pedantic", "-I", config, config / "qr_config.c"],
         "profile": ["-I", TEST / "profile_mocks", *dialogue, config / "qr_profile_nvs.c"],
         "app_config": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME_ONLY=1", "-I", TEST / "app_config_mocks",
                        "-I", COMPONENTS / "app_config/include", COMPONENTS / "app_config/app_config.c"],
-        "service": ["-pedantic", "-DESP_PLATFORM", *(["-DQR_WAKE_PROBE=1"] if WAKE_PROBE else []),
+        "service": ["-pedantic", "-DESP_PLATFORM",
                     "-I", TEST / "service_mocks", "-I", QR / "include",
                     "-I", QR / "audio", "-I", QR / "net", "-I", config,
                     QR / "qwen_realtime.c", config / "qr_config.c"],
         "net": dialogue,
-        "greeting": ["-I", QR / "audio", *dialogue, QR / "net/qr_greeting.c",
-                     QR / "audio/qr_cache.c", QR / "audio/qr_ack.c"],
+        "greeting": ["-I", QR / "audio", *protocol, QR / "net/qr_greeting.c",
+                     QR / "audio/qr_cache.c", QR / "audio/qr_adpcm.c", config / "qr_profile.c"],
         "config_api": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME=1", "-DCONFIG_QWEN_REALTIME_ONLY=1",
                        "-I", TEST / "config_mocks", "-I", COMPONENTS / "app_config/include",
                        "-I", QR / "include", "-I", config, "-I", CJSON,
@@ -300,7 +306,7 @@ def host():
     }
     counts = REPORT["host_tests"] = {}
     for name, args in suites.items():
-        exe = CI / f"test_{name}.exe"
+        exe = HOST / f"test_{name}.exe"
         run(f"compile_{name}", [*common, TEST / f"test_{name}.c", *args, "-o", exe], env=env)
         result = run(f"test_{name}", [exe], env=env)
         counts[name] = host_tally(name, result)
@@ -390,26 +396,7 @@ def verify_embedded_frontend(app_path):
     REPORT["embedded_frontend"] = dict(offset_bytes=offset, size_bytes=len(bundle), sha256=digest)
 
 
-def voice_profiles(header):
-    # Read the generated decimal literals directly. No recordings or DSP tools
-    # are needed on a build host to reproduce the little-endian S31 float data.
-    entries = re.findall(r'\.voice\s*=\s*"([^"]+)"\s*,\s*\.sos\s*=\s*\{(.*?)\}\s*\}',
-                         header, flags=re.S)
-    require(sorted(name for name, _ in entries) == ["Serena", "xuxiaoqiao_v3.1"],
-            "Expected exactly two Daniya EQ profiles")
-    for name, body in entries:
-        rows = re.findall(r"\{([^{}]+)\}", body)
-        require(len(rows) == 5, f"Expected five EQ stages for {name}")
-        values = []
-        for row in rows:
-            fields = [v.strip() for v in row.split(",")]
-            require(len(fields) == 5 and all(re.fullmatch(r"-?\d+\.\d+e[+-]\d+f", v) for v in fields),
-                    f"Invalid EQ coefficients for {name}")
-            values.extend(float(v[:-1]) for v in fields)
-        yield name, struct.pack("<25f", *values)
-
-
-def verify_embedded_eq(app_path):
+def verify_embedded_models(app_path):
     image = app_path.read_bytes()
     require(len(image) >= 24 and image[0] == 0xe9, "Invalid ESP image header")
     pos = 24
@@ -419,16 +406,10 @@ def verify_embedded_eq(app_path):
         pos += 8 + size
         require(pos <= len(image), "Truncated ESP segment")
     ui = gzip.decompress((FULL_UI if COMPAT else RT_UI).read_bytes())
-    header = (QR / "audio/qr_daniya_profile.h").read_text(encoding="utf-8")
-    excluded = {}
     model_counts = {}
-    REPORT["embedded_voice_eq"] = dict(excluded_profiles=excluded, realtime_models=model_counts)
-    for name, data in voice_profiles(header):
-        label = name.encode("ascii")
-        excluded[name] = dict(sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data),
-                              coefficient_hits=image.count(data), label_hits=image.count(label),
-                              ui_label_hits=ui.count(label))
-        require(data not in image and label not in image and label not in ui, f"Unexpected linked EQ: {name}")
+    REPORT["embedded_models"] = model_counts
+    for label in (b"Serena", b"xuxiaoqiao_v3.1"):
+        require(label not in image and label not in ui, f"Unexpected legacy voice: {label!r}")
     pattern = rb"qwen[a-z0-9._-]*-(?:omni|audio)(?:-[a-z0-9._]+)*-realtime(?:-[a-z0-9._]+)*"
     for source, content in (("app", image), ("ui", ui)):
         models = re.findall(pattern, content, re.I)
@@ -515,31 +496,12 @@ def verify_embedded_wake(app_path):
                                    uncompressed_sha256=hashlib.sha256(raw).hexdigest(), files=hashes)
 
 
-def verify_wake_probe(app_path):
-    commands = {Path(row["file"]).name: row["command"] for row in read(BUILD / "compile_commands.json")
-                if Path(row["file"]).name in ("qr_audio.c", "qr_wake.c")}
-    require(len(commands) == 2, "Missing wake compile commands")
-    for source, cmd in commands.items():
-        require(("-DQR_WAKE_PROBE" in cmd) == WAKE_PROBE, f"Unexpected probe setting in {source}")
-    if not WAKE_PROBE:
-        return
-    image = app_path.read_bytes()
-    for path, item in zip(PROBE_FILES, REPORT["wake_probe_fixtures"], strict=True):
-        pcm = path.read_bytes()
-        require(len(pcm) % 2 == 0 and not pcm.startswith(b"RIFF") and
-                hashlib.sha256(pcm).hexdigest() == item["sha256"], f"Invalid or changed PCM: {path.name}")
-        require(image.count(pcm) == 1, f"Missing or duplicated probe PCM: {path.name}")
-        item["offset_bytes"] = image.index(pcm)
-
-
 def verify_runtime():
     # LOAD lines include every archive seen by ld. Only count allocated, nonempty
     # input sections from the memory map, excluding discarded and debug sections.
     data = (BUILD / "edge_agent.map").read_text(encoding="utf-8", errors="replace")
     sections = data.split("Linker script and memory map", 1)[-1].split("Cross Reference Table", 1)[0]
-    for path in PROBE_FILES:
-        symbol = f"_binary_{path.stem}_pcm_start"
-        require((symbol in sections) == WAKE_PROBE, f"Unexpected probe linkage: {symbol}")
+    require("_binary_qr_probe_" not in sections, "Unexpected diagnostic PCM in firmware")
     objects = set()
     for addr, size, component, obj in re.findall(
             r"0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+esp-idf/([^/]+)/[^/(\s]+\.a\(([^)]+)\)", sections):
@@ -573,8 +535,8 @@ def verify_runtime():
         require(not extra, f"Unexpected realtime Lua libraries: {sorted(extra)}")
         require(("main", "realtime_main.c.obj") in objects, "Missing realtime entry point")
     require("http_server_qwen_api.c.obj" in http_objects, "Missing realtime provisioning")
-    for obj in ("qr_persona.c.obj", "qr_profile.c.obj", "qr_profile_nvs.c.obj"):
-        require(("qwen_realtime", obj) in objects, f"Missing local profile support: {obj}")
+    for obj in ("qr_protocol.c.obj", "qr_update.c.obj", "qr_persona.c.obj", "qr_profile.c.obj", "qr_profile_nvs.c.obj"):
+        require(("qwen_realtime", obj) in objects, f"Missing realtime dialogue object: {obj}")
 
 
 def static_psram(elf):
@@ -757,12 +719,10 @@ def inspect_build():
     binary = artifact(app_path)
     with step("verify_embedded_wake"):
         verify_embedded_wake(app_path)
-    with step("verify_wake_probe"):
-        verify_wake_probe(app_path)
     with step("verify_embedded_ack"):
         verify_embedded_ack(app_path)
-    with step("verify_embedded_voice_eq"):
-        verify_embedded_eq(app_path)
+    with step("verify_embedded_models"):
+        verify_embedded_models(app_path)
     with step("verify_embedded_frontend"):
         verify_embedded_frontend(app_path)
     REPORT["app"] = dict(**binary, partition=app["label"], partition_bytes=app["size_bytes"],
@@ -804,7 +764,7 @@ def package(names):
         require(artifact(folder / image["path"])["sha256"] == image["sha256"], "Image changed after validation")
     manifest = {k: REPORT[k] for k in ("project", "target", "board", "idf_version", "git_head",
                                       "git_dirty", "timestamp", "flash_images", "embedded_wake", "embedded_ack",
-                                      "embedded_voice_eq", "embedded_frontend", "resource_budget",
+                                      "embedded_models", "embedded_frontend", "resource_budget",
                                       "static_psram", "realtime_allocations")}
     manifest.update(profile=REPORT["runtime"]["profile"],
                     app_partition={key: REPORT["app"][key] for key in
@@ -888,21 +848,15 @@ def main():
     output = CI / "last-report.json"
     save(output, REPORT)
     try:
-        require(MODE in {"fast", "full", "release", "frontend", "compat", "wakeprobe"}, "Invalid mode")
+        require(MODE in {"fast", "full", "release", "frontend", "compat"}, "Invalid mode")
         require(MODE == "release" or not VERSION, "-Version only applies to release")
+        prepare_output_dir(LOGS)
         git_state()
         if MODE == "frontend":
             frontend()
             git_state("_end")
             REPORT["status"] = "PASS"
             return 0
-        if WAKE_PROBE:
-            # The generator validates the exact SAPI voice, PCM format, length and SHA-256.
-            generated = run("generate_wake_probe", ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                                                    "-File", ROOT / "scripts/generate_wake_probe.ps1"])
-            REPORT["wake_probe_fixtures"] = [artifact(path) for path in PROBE_FILES]
-            for item in REPORT["wake_probe_fixtures"]:
-                require(item["sha256"].upper() in generated, f"Unexpected fixture hash: {item['path']}")
         toolchain()
         if MODE != "fast":
             with step("verify_board_defaults"):

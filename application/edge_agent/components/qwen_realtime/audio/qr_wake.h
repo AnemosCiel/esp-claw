@@ -5,7 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
-#include "qr_wake_stats.h"
+
+typedef enum {
+    QR_MN_LISTENING, QR_MN_TIMEOUT, QR_MN_EMPTY, QR_MN_OTHER, QR_MN_MATCH,
+} qr_mn_result_t;
 
 typedef struct qr_wake *qr_wake_handle_t;
 

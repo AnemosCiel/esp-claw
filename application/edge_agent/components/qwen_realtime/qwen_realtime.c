@@ -10,9 +10,6 @@
 #include "qr_config.h"
 #include "qr_diag.h"
 #include "qr_net.h"
-#ifdef QR_WAKE_PROBE
-#include "qr_wake.h"
-#endif
 
 static const char *TAG = "qwen_realtime";
 
@@ -249,17 +246,6 @@ esp_err_t qwen_realtime_start(void)
         qr_status_set("disabled", "");
     } else if (qr_config_needs_workspace(cfg)) {
         qr_status_set("error", "Use the Beijing workspace-specific MaaS WSS endpoint for Qwen 3.8");
-#ifdef QR_WAKE_PROBE
-        // qr_wake_open exercises the embedded fixtures without starting audio or WSS.
-        qr_wake_handle_t wake = NULL;
-        size_t chunk = 0;
-        esp_err_t probe_err = qr_wake_open(&wake, &chunk);
-        if (probe_err == ESP_OK) {
-            qr_wake_close(wake);
-        } else {
-            ESP_LOGI(TAG, "Offline wake probe initialization failed: %d", (int)probe_err);
-        }
-#endif
     } else {
         qr_status_set("standby", "Starting offline wake model, ES8311 and AEC");
         qr_audio_handle_t audio = NULL;

@@ -87,20 +87,18 @@ def run_checks(root, cc):
     write_wav(first, signal(0, 1280))
     rejected(directory)
     subprocess.run([str(cc), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic",
-                    "-I", str(AUDIO), str(HERE / "test_ack.c"), str(AUDIO / "qr_ack.c"),
+                    "-I", str(AUDIO), "-I", str(AUDIO.parent / "config"), str(HERE / "test_ack.c"),
+                    str(AUDIO / "qr_ack.c"), str(AUDIO / "qr_adpcm.c"),
                     "-o", str(root / "test_ack.exe")], check=True)
     official = AUDIO / "ack"
-    check(official.is_dir() and {p.name for p in official.glob("*-interrupt.wav")} == set(NAMES),
+    check(official.is_dir() and {p.name for p in official.iterdir()} == set(NAMES),
           "official firmware requires all three interruption WAVs")
     verify_render(root, official, [packer["read_pcm"](official / name) for name in NAMES])
     round_trip(root, [1280, 1281, 1791])
     round_trip(root, [2903, 5119, 19200])
     round_trip(root, [19200] * 3)
-    before = build(directory)
-    (directory / "Tina-wake.wav").write_bytes(b"unused")
-    check(build(directory) == before, "archived wake prompt affected firmware")
     original = first.read_bytes()
-    extra = directory / "Serena-wake.wav"
+    extra = directory / "Tina-wake.wav"
     extra.write_bytes(original)
     rejected(directory)
     extra.unlink()

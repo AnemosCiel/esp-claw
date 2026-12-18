@@ -44,14 +44,6 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     target_add_binary_data(${COMPONENT_LIB} "${wake_bin}" BINARY)
     target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/audio/qr_wake_input.pcm" BINARY ALIGN 4)
 
-    if(QR_WAKE_PROBE)
-        target_compile_definitions(${COMPONENT_LIB} PRIVATE QR_WAKE_PROBE=1)
-        set(probe_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.ci/wake-probe")
-        foreach(phrase wake control pause)
-            target_add_binary_data(${COMPONENT_LIB} "${probe_dir}/qr_probe_${phrase}.pcm" BINARY ALIGN 4)
-        endforeach()
-    endif()
-
     # Including the file list in the command invalidates a stale package when
     # an input is removed, even if the entire optional set disappears.
     set(ack_dir "${CMAKE_CURRENT_SOURCE_DIR}/audio/ack")
