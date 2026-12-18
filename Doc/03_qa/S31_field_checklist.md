@@ -4,11 +4,14 @@
 
 净树 fast 45/45 PASS，reviewer PASS，见 `.ci/qa-8e26a38f-fast.json`。上一版 `e5f333bb` 用户反馈体验良好。
 
-2026-12-19 06:41:46（UTC+8）升级至 `ota_1` seq12，ROM 应用及选择扇区校验通过，保留 `ota_0` seq11，未写 NVS。启动第 5.58 秒记录 `boot_prefetch=published elapsed_ms=1865`，音色 Momo，板端待机稳定。独立启动 QA PASS，7/7 逐字节一致，启动槽与 ELF 匹配，HTTPS 启动 ID 稳定。见 `.ci/field-8e26a38f/`。首唤听感待验。
+2026-12-19 06:41:46（UTC+8）升级至 `ota_1` seq12，ROM 应用及选择扇区校验通过，保留 `ota_0` seq11，未写 NVS。启动第 5.58 秒记录 `boot_prefetch=published elapsed_ms=1865`，音色 Momo，板端待机稳定。独立启动 QA PASS，7/7 逐字节一致，启动槽与 ELF 匹配，HTTPS 启动 ID 稳定。见 `.ci/field-8e26a38f/`。实际声学待验。
 
-06:43:03 首次离线唤醒命中缓存，识别到首写 I2S 为 435 ms，首写日志早于 Session ready 约 367 ms。见 `.ci/field-8e26a38f/wake-live.jsonl`。实际声学和听感待验。
+06:43:03、06:43:39 两次缓存命中，识别至首写 I2S 分别为 435 和 312 ms。两次首写日志分别早于 Session ready 约 367 和 569 ms。06:43:35、06:44:12 两轮 `idle_timeout` 后均刷新问候，`vad_interrupts`、`buffer_full`、`tx_timeout`、`rx_timeout` 均为零，第二轮有三次普通回复。用户反馈速度快但开头疑似缺失，现场根因未定。见 `.ci/field-8e26a38f/wake-live.jsonl`，实际出声时间需独立测量。
 
-首轮 06:43:35 `idle_timeout`，问候发布并刷新，VAD 打断、缓冲满及收发超时均为零。06:43:39 第二次本地命中首写 312 ms。用户反馈速度挺快，但音频开头疑似缺失，原因未定，现场问题未解决。
+候选 `94244d19` 未烧录，reviewer PASS，净树 fast 45/45 PASS、36.14 秒，Host 133530（cache 43），应用 3,877,040 B，见 `.ci/qa-94244d19-fast.json`。16 / 24 kHz 合成 60 ms ±192 弱接强，旧算法丢 50 ms，定向测试先失败后 43/43 通过。六条官方合成样本离线对照多保留 0.69～18.44 ms，不能证明现板效果。
+
+- [ ] 授权升级后，分别记录预取与滚动后的 `qr_cache head_trim_ms` 实际裁头及 `weak_kept_ms` 相比旧算法增加的片长（含保护），对比缓存问候、普通回答开头及实际出声，记录听感和声学条件。
+
 
 - [ ] 上电联网后检查 `boot_prefetch=published|preempted|failed`，验证成功预取后首次唤醒和正常热滚动。分别记录首写 I2S 与独立声学出声时间。
 - [ ] 预取期间立即唤醒并接话，检查抢占及首字。检查预取失败后的云端回退。预算为协作式，握手抢占可能仍等待。
