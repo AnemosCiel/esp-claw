@@ -19,6 +19,35 @@ const uint8_t *ack_blob(size_t *bytes)
     return NULL;
 }
 
+static void check_attack(unsigned hz)
+{
+    size_t ms = hz / 1000;
+    qr_cache_clip_t clip;
+    memset(input, 0, sizeof(input));
+    for (size_t i = 200 * ms; i < 400 * ms; ++i) input[i] = (i & 16) ? 4096 : -4096;
+    CHECK(qr_cache_put(input, 420 * ms, hz));
+    CHECK(qr_cache_pick(QR_ACK_WAKE, &clip) && clip.samples == 220 * 16);
+
+    // Near-zero noise, 60 ms of quiet speech, then the same strong body.
+    for (size_t i = 0; i < 200 * ms; ++i) {
+        int level = i < 140 * ms ? 15 : 192;
+        input[i] = (i & 4) ? level : -level;
+    }
+    CHECK(!qr_cache_put(input, 200 * ms, hz));
+    CHECK(qr_cache_put(input, 420 * ms, hz));
+    CHECK(qr_cache_pick(QR_ACK_WAKE, &clip) && clip.samples == 280 * 16);
+    qr_cache_render(&clip, output, 256, 0);
+    int peak = 0;
+    for (size_t i = 160; i < 256; ++i) if (abs(output[i]) > peak) peak = abs(output[i]);
+    CHECK(peak > 100 && peak < 512);
+
+    // A long weak prefix may add at most 100 ms to the original clip.
+    for (size_t i = 0; i < 140 * ms; ++i) input[i] = 192;
+    CHECK(!qr_cache_put(input, 200 * ms, hz));
+    CHECK(qr_cache_put(input, 420 * ms, hz));
+    CHECK(qr_cache_pick(QR_ACK_WAKE, &clip) && clip.samples == 320 * 16);
+}
+
 int main(void)
 {
     qr_profile_t profile;
@@ -73,6 +102,8 @@ int main(void)
     CHECK(!qr_cache_pick(QR_ACK_WAKE, &clip));
     qr_cache_render(&clip, output, 1, SIZE_MAX);
     CHECK(!output[0]);
+    check_attack(16000);
+    check_attack(24000);
     printf("cache: %u/%u checks PASS\n", checks, checks);
     return 0;
 }

@@ -5,6 +5,7 @@
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #define allocate(n) heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #else
 #define allocate(n) malloc(n)
@@ -106,9 +107,15 @@ bool qr_cache_put(const int16_t *pcm, size_t count, unsigned hz)
     while (start < end && abs(pcm[start]) < 256) ++start;
     while (end > start && abs(pcm[end - 1]) < 256) --end;
     if (end - start < hz * 80 / 1000) return false;
-    // Keep up to 10 ms of the quiet attack and release within the time budget.
+    // Validate on strong audio alone, then recover a quiet onset from the
+    // preceding 100 ms. Near-zero noise must not extend a silent lead-in.
     size_t pad = hz / 100;
-    start = start > pad ? start - pad : 0;
+    size_t onset = start > hz / 10 ? start - hz / 10 : 0;
+    while (onset < start && abs(pcm[onset]) < 16) ++onset;
+#ifdef ESP_PLATFORM
+    size_t old_start = start > pad ? start - pad : 0;
+#endif
+    start = onset > pad ? onset - pad : 0;
     end = end + pad < count ? end + pad : count;
     // No operation below can fail. Audio has released the previous snapshot.
     size_t samples = hz == 16000 ? end - start : (end - start) * 2 / 3;
@@ -127,6 +134,10 @@ bool qr_cache_put(const int16_t *pcm, size_t count, unsigned hz)
         encode(bank->data + base / FRAME * BLOCK, frame, n);
     }
     bank->samples = samples;
+#ifdef ESP_PLATFORM
+    ESP_LOGI("qr_cache", "head_trim_ms=%u weak_kept_ms=%u",
+             (unsigned)(start * 1000 / hz), (unsigned)((old_start - start) * 1000 / hz));
+#endif
     return true;
 }
 
