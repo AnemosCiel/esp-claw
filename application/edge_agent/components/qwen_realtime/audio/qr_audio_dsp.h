@@ -84,6 +84,7 @@ typedef struct {
     bool voiced;
     bool continuing;
     unsigned quiet_frames;
+    int64_t local_hit_us; // Only the initial uninterrupted offline wake may start a cached cue early.
 } qr_wake_probe_t;
 
 // A fresh HOLD after failed promotion has no PCM backing the old decision.
@@ -95,14 +96,36 @@ static inline void qr_wake_probe_restart(qr_wake_probe_t *probe)
 
 void qr_wake_probe_frame(qr_wake_probe_t *probe, const int16_t *pcm, size_t n);
 
-enum { QR_WAKE_QUIET_FRAMES = 8, QR_WAKE_FRAMES = 128 }; // 32 ms per frame.
+enum {
+    QR_WAKE_FRAME_US = 32000,
+    QR_WAKE_QUIET_FRAMES = 8,
+    QR_WAKE_WINDOW_US = QR_WAKE_QUIET_FRAMES * QR_WAKE_FRAME_US,
+    QR_WAKE_LOCAL_FRAMES = 4,
+    QR_WAKE_FRAMES = 128,
+};
+
+// Called only on complete, post-drain frames. Allow one DMA block of
+// scheduling jitter around 32 ms. A stalled first capture, a burst from
+// backlog or even one possible onset forfeits the shortcut for this wake.
+static inline void qr_wake_probe_timing(qr_wake_probe_t *probe, int64_t previous, int64_t now)
+{
+    if (!probe->local_hit_us) return;
+    bool gap = previous ? now - previous < QR_WAKE_FRAME_US / 2 || now - previous > QR_WAKE_FRAME_US * 3 / 2 :
+                          now - probe->local_hit_us > QR_WAKE_WINDOW_US - QR_WAKE_FRAME_US;
+    if (probe->voiced || now <= probe->local_hit_us || gap) {
+        probe->local_hit_us = 0;
+    }
+}
 
 // Exactly one owner may consume the probe. A local reply suppresses audible
-// cloud playback even if the connection opens during playback.
-static inline bool qr_wake_probe_claim_local(qr_wake_probe_t *probe)
+// cloud playback even if the connection opens during playback. Only a new
+// capture can use the shorter path. Cache preparation alone passes zero.
+static inline bool qr_wake_probe_claim_local(qr_wake_probe_t *probe, int64_t captured_us)
 {
+    bool early = probe->local_hit_us > 0 && captured_us >= probe->local_hit_us &&
+                 captured_us - probe->local_hit_us >= QR_WAKE_WINDOW_US && probe->quiet_frames >= QR_WAKE_LOCAL_FRAMES;
     if (!probe->active || probe->continuing || probe->voiced ||
-        probe->quiet_frames < QR_WAKE_QUIET_FRAMES) return false;
+        (!early && probe->quiet_frames < QR_WAKE_QUIET_FRAMES)) return false;
     probe->active = false;
     return true;
 }

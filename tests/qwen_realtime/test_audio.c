@@ -508,16 +508,47 @@ static void check_wake_preroll(void)
     qr_wake_probe_t probe = {.active = true};
     CHECK(WINDOW > 2000000);
     for (unsigned i = 0; i < QR_WAKE_QUIET_FRAMES; ++i) {
-        CHECK(!qr_wake_probe_claim_local(&probe));
+        CHECK(!qr_wake_probe_claim_local(&probe, release + i * 32000));
         qr_wake_probe_frame(&probe, frame, FRAME);
         CHECK(!probe.continuing && probe.quiet_frames == i + 1);
     }
     qr_wake_probe_t local = probe;
-    CHECK(qr_wake_probe_claim_local(&local) && !local.active);
+    CHECK(qr_wake_probe_claim_local(&local, 0) && !local.active);
     qr_wake_probe_restart(&local);
-    CHECK(!qr_wake_probe_claim_local(&local) && !local.active);
+    CHECK(!qr_wake_probe_claim_local(&local, 0) && !local.active);
     int16_t speech[FRAME];
     for (int i = 0; i < FRAME; ++i) speech[i] = (i / 32) % 2 ? 200 : -200;
+    // DMA drain counts only toward elapsed time. Four fresh quiet frames
+    // are still required, and a cache-ready callback cannot claim early.
+    local = (qr_wake_probe_t){.active = true, .local_hit_us = release};
+    int64_t previous = 0;
+    for (int i = 0; i < 4; ++i) {
+        int64_t now = release + 160000 + i * 32000;
+        qr_wake_probe_frame(&local, frame, FRAME);
+        qr_wake_probe_timing(&local, previous, now);
+        previous = now;
+        CHECK(!qr_wake_probe_claim_local(&local, 0));
+        CHECK(!qr_wake_probe_claim_local(&local, i < 3 ? release + 256000 : now - 1));
+    }
+    CHECK(local.quiet_frames == 4);
+    qr_wake_probe_t retry = local;
+    CHECK(qr_wake_probe_claim_local(&local, previous));
+    CHECK(!qr_wake_probe_claim_local(&local, previous));
+    for (int fault = 0; fault < 5; ++fault) {
+        local = retry;
+        if (fault == 0) qr_wake_probe_restart(&local);
+        if (fault == 1) qr_wake_probe_frame(&local, speech, FRAME);
+        int64_t now = previous + (fault == 2 ? 48001 : fault == 3 ? 0 : 32000);
+        if (fault == 4) local = (qr_wake_probe_t){.active = true, .local_hit_us = release};
+        qr_wake_probe_timing(&local, fault == 4 ? 0 : previous, now);
+        CHECK(!local.local_hit_us);
+        for (unsigned i = local.quiet_frames; i < QR_WAKE_QUIET_FRAMES; ++i) {
+            CHECK(!qr_wake_probe_claim_local(&local, now));
+            qr_wake_probe_frame(&local, frame, FRAME);
+            now += 32000;
+        }
+        CHECK(qr_wake_probe_claim_local(&local, now));
+    }
     qr_wake_probe_frame(&probe, speech, FRAME);
     CHECK(probe.voiced && !probe.continuing && !probe.quiet_frames);
     qr_wake_probe_frame(&probe, frame, FRAME);
@@ -526,7 +557,7 @@ static void check_wake_preroll(void)
     qr_wake_probe_frame(&probe, speech, FRAME);
     qr_wake_probe_frame(&probe, frame, FRAME);
     CHECK(probe.continuing); // Speech survives a pause or a slow handshake.
-    CHECK(!qr_wake_probe_claim_local(&probe) && probe.active);
+    CHECK(!qr_wake_probe_claim_local(&probe, release + 512000) && probe.active);
 
     // The network may be ready before RX DMA finishes draining. The protected
     // capture epoch cannot follow it through the DMA / echo gate.
@@ -631,12 +662,15 @@ static void check_wake_preroll(void)
 static void check_natural_turn(void)
 {
     const int64_t wake_us = INT64_C(86400000000);
-    qr_turn_t local = {0};
-    qr_turn_seed_wake(&local, QR_WAKE_QUIET_FRAMES, wake_us);
-    CHECK(qr_turn_decide(&local, true, 1500, 2000, true, wake_us + 32000) == QR_TURN_STAGE);
-    local = (qr_turn_t){0};
-    qr_turn_seed_wake(&local, QR_WAKE_QUIET_FRAMES, wake_us);
-    CHECK(qr_turn_decide(&local, true, 1500, 2000, true, wake_us + 96001) == QR_TURN_DROP);
+    const unsigned seeds[] = {QR_WAKE_LOCAL_FRAMES, QR_WAKE_QUIET_FRAMES};
+    for (size_t i = 0; i < COUNT(seeds); ++i) {
+        qr_turn_t local = {0};
+        qr_turn_seed_wake(&local, seeds[i], wake_us);
+        CHECK(qr_turn_decide(&local, true, 1500, 2000, true, wake_us + 32000) == QR_TURN_STAGE);
+        local = (qr_turn_t){0};
+        qr_turn_seed_wake(&local, seeds[i], wake_us);
+        CHECK(qr_turn_decide(&local, true, 1500, 2000, true, wake_us + 96001) == QR_TURN_DROP);
+    }
 
     qr_turn_t t = {0};
     qr_turn_result_t result = QR_TURN_DROP;
