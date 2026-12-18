@@ -1,12 +1,13 @@
 # 项目状态
 
-2026-12-19 06:50（UTC+8）· 分支 `feat/s31-qwen-realtime` · 现板 `8e26a38f`。上一版 `e5f333bb` 用户反馈体验良好。
+2026-12-19 06:56（UTC+8）· 分支 `feat/s31-qwen-realtime` · 现板 `94244d19`。
 
-- 现板上电后符合条件时最多静默预取一次问候，保持待机监听。净树 fast 45/45 PASS、36.25 秒，Host 133512（net 3136、greeting 32），应用 3,876,896 B，占 OTA 73.95%。reviewer PASS，3 条 ESP-IDF 蓝牙 Kconfig NOTE，见 `.ci/qa-8e26a38f-fast.json`。抢占与失败回退待实板验证。
+- 现板 `94244d19`，reviewer PASS，净树 fast 45/45、36.14 秒，Host 133530（cache 43），应用 3,877,040 B，仅调整缓存弱起音保留。06:54:42 升级至 `ota_0` seq13，保留 seq12，ROM 双校验通过，未写 NVS。启动 QA 7/7，预取发布，实际声学听感待判定。见 `.ci/qa-94244d19-fast.json`。
 
-- 06:41:46 升级至 `ota_1` seq12，ROM 应用及选择扇区校验通过，保留 `ota_0` seq11，未写 NVS。启动第 5.58 秒记录 `boot_prefetch=published elapsed_ms=1865`，音色 Momo，板端待机稳定。独立启动 QA PASS，7/7 逐字节一致，启动槽与 ELF 匹配，HTTPS 启动 ID 稳定。见 `.ci/field-8e26a38f/`。
+- 历史版本 `8e26a38f` 上电后符合条件时最多静默预取一次问候，保持待机监听。净树 fast 45/45 PASS、36.25 秒，Host 133512（net 3136、greeting 32），应用 3,876,896 B，占 OTA 73.95%。reviewer PASS，3 条 ESP-IDF 蓝牙 Kconfig NOTE，见 `.ci/qa-8e26a38f-fast.json`。抢占与失败回退待实板验证。
+
+- 历史 `8e26a38f` 于 06:41:46 升级至 `ota_1` seq12，ROM 应用及选择扇区校验通过，保留 `ota_0` seq11，未写 NVS。启动第 5.58 秒记录 `boot_prefetch=published elapsed_ms=1865`，音色 Momo，板端待机稳定。独立启动 QA PASS，7/7 逐字节一致，启动槽与 ELF 匹配，HTTPS 启动 ID 稳定。见 `.ci/field-8e26a38f/`。
 - 06:43 两次缓存命中，识别至首写 I2S 435 / 312 ms，两轮 idle timeout 均发布刷新，异常计数为零，第二轮有三次普通回复。用户反馈速度快但开头疑似缺失，根因未定，声学待验。见 `.ci/field-8e26a38f/wake-live.jsonl`。
-- 候选 `94244d19` 未烧录，reviewer PASS，净树 fast 45/45、36.14 秒，Host 133530（cache 43），应用 3,877,040 B，仅调整缓存弱起音保留，现场效果待验。见 `.ci/qa-94244d19-fast.json`。
 
 - 06:07 授权升级 `e5f333bb` 至 `ota_0` seq11，ROM 应用及首选择扇区校验通过，保留 `ota_1` seq10，未写 NVS。启动观察 17.05 秒，HTTPS 指纹匹配，状态 sleeping。独立 QA 核对现场文件与 CI 一致 7/7，启动槽和 ELF 一致。见 `.ci/field-e5f333bb/`。
 - 上一版两次走云端，识别到首写 I2S 为 1864 / 1608 ms。首轮 `result=transcript` 未发布并经 `end_tool` 结束，第二轮 `idle_timeout` 后 `result=published`，缓存已刷新。两轮 VAD 打断、缓冲满及收发超时均为零。见 `.ci/field-e5f333bb/wake-live.jsonl`。实际声学延迟和直接接话待验。
