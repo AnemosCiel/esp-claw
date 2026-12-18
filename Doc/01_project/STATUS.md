@@ -1,10 +1,11 @@
 # 项目状态
 
-2026-12-18 · 分支 `feat/s31-qwen-realtime` · 现板代码 `77eebf92`，升级及启动复核通过，功能部分实测。
+2026-12-19 05:49（UTC+8）· 分支 `feat/s31-qwen-realtime` · 现板代码 `83c6cec6`，启动及 HTTPS 已观察，唤醒听感和速度待测。
 
-- 候选 `83c6cec6` 未上板。干净 fast 45/45 PASS、31.422 秒，Host 133409（audio 127224、cache 25、greeting 18、net 3102），见 `.ci/qa-83c6cec6-fast.json`。独立 reviewer 复核 PASS，单条 PSRAM 滚动问候待实板验收。当前每次待机单喊仍可能产生一次云端问候费用。
+- 05:48 授权升级 S31 16 MiB：`ota_1` seq10，保留原 `ota_0` seq9；ROM 应用及选择扇区校验通过，未写 NVS、未备份旧版。启动观察 17.08 秒，HTTPS 指纹匹配，sleeping，音色仅报告 `other`。见 `.ci/field-83c6cec6/`。独立 QA 复核启动及待机 PASS，5/5 文件字节比对通过。
+- `83c6cec6` 干净 fast 45/45 PASS、31.422 秒，Host 133409（audio 127224、cache 25、greeting 18、net 3102），见 `.ci/qa-83c6cec6-fast.json`。独立 reviewer 复核 PASS，单条 PSRAM 滚动问候待实板验收。当前每次待机单喊仍可能产生一次云端问候费用。
 - `77eebf92` 净树 fast 45/45 PASS，31.70 秒，Host 133433，OTA 74.63%，独立审查通过，见 `.ci/qa-77eebf92-fast.json`。
-- 21:42（UTC+8）授权升级 COM3 S31 16 MiB，保留 `ota_1` seq8，切换 `ota_0` seq9，ROM 双校验通过。未写 NVS，未备份旧版。COM4 观察 17 秒仅一次启动，HTTPS 两次指纹匹配，独立 QA 复核通过。证据见 `.ci/field-77eebf92/`。
+- 历史 `77eebf92`：21:42（UTC+8）授权升级 COM3 S31 16 MiB，保留 `ota_1` seq8，切换 `ota_0` seq9，ROM 双校验通过。未写 NVS，未备份旧版。COM4 观察 17 秒仅一次启动，HTTPS 两次指纹匹配，独立 QA 复核通过。证据见 `.ci/field-77eebf92/`。
 - 离线 MN7 唤醒“大小姐”，首唤不播“在哦”，接说优先；单喊静音观察窗 256 ms 与建连并行，并非延迟承诺；合并发送合成唤醒词。人设提示“大小姐”是她的固定昵称，平时自称“我”，短应并优先接话。失败短音；三条本地“你说”仅用于打断。
 - 播放期支持插话，增加纯回声保护及跨唤醒 `interrupt_totals`；计数重启清零。用户报告无人说话偶发中断，Host 已复现同步或延迟一帧纯回声误判并加保护，尚不能认定为现场唯一原因。
 - 现场 `66f2a7ee` 连喊未唤醒，五次离线命中均被 0.92 阈值拒绝；修复 `34312d5e` 净树 fast 35/35 PASS、24.157 秒，Host 132797（音频 127191），审查通过：`.ci/qa-34312d5e-fast.json`。修复版已上板，真人声学待测。
