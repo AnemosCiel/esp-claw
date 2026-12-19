@@ -14,7 +14,7 @@ static unsigned checks;
 static bool visit(bool library, const char *stem, void *ctx)
 {
     if (!ctx) return false;
-    CHECK(!strncmp(stem, "espclaw_", 8) || !strcmp(stem, "custom"));
+    CHECK(!strncmp(stem, "espclaw_", 8) || !strcmp(stem, library ? "1_Custom" : "custom"));
     ((unsigned *)ctx)[library]++;
     return true;
 }
@@ -55,7 +55,12 @@ int main(void)
     contents("scripts/lib/espclaw_units/init.lua");
     CHECK(qr_script_save(root, false, "espclaw_duration", "x", 1));
     CHECK(qr_script_save(root, true, "espclaw_other", "x", 1));
-    CHECK(qr_script_save(root, false, "Custom", "x", 1));
+    CHECK(qr_script_save(root, false, "EsPclaw_Other", "x", 1));
+    CHECK(qr_script_save(root, false, "Com1", "x", 1));
+    CHECK(qr_script_save(root, false, "NUL", "x", 1));
+    CHECK(!qr_script_check_name("1_ABC"));
+    CHECK(!qr_script_check_name("_1234567890123456789012345678901"));
+    CHECK(qr_script_check_name("_12345678901234567890123456789012"));
     CHECK(qr_script_save(root, true, "../out", "x", 1));
     CHECK(qr_script_save(root, false, "x\\out", "x", 1));
     CHECK(qr_script_save(root, false, "x", "\x1bLua", 4));
@@ -79,10 +84,10 @@ int main(void)
     char out[QR_SCRIPT_MAX + 1];
     memset(out, 'z', QR_SCRIPT_MAX);
     out[QR_SCRIPT_MAX] = 0;
-    CHECK(!qr_script_save(root, true, "custom", out, QR_SCRIPT_MAX));
-    CHECK(!strcmp(contents("scripts/lib/custom/init.lua"), out));
+    CHECK(!qr_script_save(root, true, "1_Custom", out, QR_SCRIPT_MAX));
+    CHECK(!strcmp(contents("scripts/lib/1_Custom/init.lua"), out));
 #ifndef _WIN32
-    CHECK(!symlink("custom", "scripts/lib/alias"));
+    CHECK(!symlink("1_Custom", "scripts/lib/alias"));
     CHECK(qr_script_save(root, true, "alias", "x", 1));
     CHECK(!unlink("scripts/lib/alias"));
 #endif

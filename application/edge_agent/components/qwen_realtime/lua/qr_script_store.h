@@ -4,12 +4,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-enum { QR_SCRIPT_MAX = 4096, QR_SCRIPT_NAME_MAX = 32 };
+// Storage only. The skill VM enforces its own lower execution limit.
+enum { QR_SCRIPT_MAX = 12288, QR_SCRIPT_NAME_MAX = 32 };
 typedef bool (*qr_script_visit_t)(bool library, const char *stem, void *ctx);
 
 // Single local CLI owner. root is the absolute DATA/scripts path from claw_paths.
 // NULL on success, otherwise a static error code. No function replaces a file.
 const char *qr_script_seed(const char *root);
+const char *qr_script_check_name(const char *stem);
 const char *qr_script_save(const char *root, bool library, const char *stem,
                            const char *source, size_t length);
 // stem is borrowed during the callback only. Return false to stop enumeration.

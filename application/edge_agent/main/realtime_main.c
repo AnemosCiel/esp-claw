@@ -12,6 +12,7 @@
 #include "http_server.h"
 #include "nvs_flash.h"
 #include "qwen_realtime.h"
+#include "realtime_control_platform.h"
 #include "realtime_lua_cli.h"
 #include "wifi_manager.h"
 
@@ -143,5 +144,6 @@ void app_main(void)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Qwen Realtime unavailable: %s", esp_err_to_name(err));
     }
+    s31_control_init();
     realtime_lua_cli_start();
 }

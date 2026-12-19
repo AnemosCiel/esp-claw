@@ -13,6 +13,9 @@ flowchart LR
   NET --> CACHE[PSRAM 问候缓存]
   CACHE --> AUDIO
   LUA --> LED[D7 灯]
+  CLIENT[外部控制器] --> ADAPTER[接入适配器]
+  ADAPTER --> CTRL[控制会话]
+  CTRL --> STORE[脚本仓库 DATA]
 ```
 
 | 层 | 代码和责任 |
@@ -22,6 +25,7 @@ flowchart LR
 | 会话 | `net/qr_net.c` 管理 WSS，`net/qr_protocol.c` 处理入站事件、会话状态和工具，`net/qr_update.c` 生成出站 session.update 与提示词，`net/qr_greeting.c` 采集并验证候选问候。 |
 | 配置 | `config/qr_config*.c` 和 `config/qr_profile*.c` 管理 NVS 配置、手动用户与记忆；`net/qr_persona.c` 管理档案快照、降级与提交，会话背景由 `net/qr_update.c` 构造。 |
 | 技能 | `lua/qr_lua.c`、`lua/qr_skills.c` 与 `lua/skills/` 提供受限、构建时打包的技能。共享脚本和库源码位于 `fatfs_image/storage/scripts/`，访问 DATA 时只补缺文件。USB CLI 可保存用户脚本及库，不自动执行或注册技能。 |
+| 外部控制 | `main/realtime_lua_cli.c` 为 USB 适配器，`main/realtime_control.c` 管理会话，`main/realtime_control_platform.c` 提供共享后端，`lua/qr_script_store.c` 管理脚本仓库。 |
 | 界面 | `components/http_server/http_server_qwen_api.c` 和 `frontend_source/` 承担 HTTPS API 与页面。 |
 
 ## 所有权与关键约束
@@ -35,3 +39,5 @@ flowchart LR
 `qr_update` 独立构造出站 session.update 和提示词，解除协议模块与档案模块之间的相互依赖。网络调度保留对两者的协调，以保证会话和档案提交顺序。
 
 CI 的 Host 工件归入 `.ci/host/`，日志归入 `.ci/logs/`，统一报告为 `.ci/last-report.json`。
+
+外部控制按连接创建独立会话，协议核心与接入层分离；当前仅 USB 适配器接通，UART、BLE、以太网和 Wi-Fi 为预留。共享工作区的命令由 S31 后端互斥锁串行化，每会话由单调用者驱动。协议和授权边界见 [控制协议](S31_control_protocol.md)。

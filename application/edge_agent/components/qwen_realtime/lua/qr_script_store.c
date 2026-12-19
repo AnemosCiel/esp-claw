@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -90,15 +91,22 @@ static bool root_ok(const char *root, bool create)
 
 static bool valid_stem(const char *s)
 {
-    if (!s || *s < 'a' || *s > 'z') return false;
-    for (size_t i = 1; s[i]; ++i) {
+    if (!s || !*s) return false;
+    for (size_t i = 0; s[i]; ++i) {
         if (i >= QR_SCRIPT_NAME_MAX) return false;
-        if (s[i] != '_' && !(s[i] >= 'a' && s[i] <= 'z') && !(s[i] >= '0' && s[i] <= '9')) return false;
+        if (s[i] != '_' && !(s[i] >= 'a' && s[i] <= 'z') && !(s[i] >= 'A' && s[i] <= 'Z') &&
+            !(s[i] >= '0' && s[i] <= '9')) return false;
     }
     // Keep the same namespace on FAT and Windows hosts.
-    return strcmp(s, "con") && strcmp(s, "nul") && strcmp(s, "prn") && strcmp(s, "aux") &&
-           !(strlen(s) == 4 && (!strncmp(s, "com", 3) || !strncmp(s, "lpt", 3)) &&
+    return strcasecmp(s, "con") && strcasecmp(s, "nul") && strcasecmp(s, "prn") && strcasecmp(s, "aux") &&
+           !(strlen(s) == 4 && (!strncasecmp(s, "com", 3) || !strncasecmp(s, "lpt", 3)) &&
              s[3] >= '0' && s[3] <= '9');
+}
+
+const char *qr_script_check_name(const char *stem)
+{
+    if (!valid_stem(stem)) return "invalid_name";
+    return !strncasecmp(stem, "espclaw_", 8) ? "reserved" : NULL;
 }
 
 // Caller has validated root, stem and combined capacity.
@@ -190,7 +198,7 @@ static bool parse_name(const char *entry, bool library, char *stem)
 {
     size_t n = strlen(entry);
     if (!library) {
-        if (n <= 4 || strcmp(entry + n - 4, ".lua")) return false;
+        if (n <= 4 || strcasecmp(entry + n - 4, ".lua")) return false;
         n -= 4;
     }
     if (n > QR_SCRIPT_NAME_MAX) return false;
@@ -228,8 +236,8 @@ const char *qr_script_seed(const char *root)
 const char *qr_script_save(const char *root, bool library, const char *stem,
                            const char *source, size_t length)
 {
-    if (!valid_stem(stem)) return "invalid_name";
-    if (!strncmp(stem, "espclaw_", 8)) return "reserved";
+    const char *error = qr_script_check_name(stem);
+    if (error) return error;
     if (!valid_source(source, length)) return "invalid_source";
     if (!root_ok(root, true)) return "invalid_root";
     char path[PATH_CAP];

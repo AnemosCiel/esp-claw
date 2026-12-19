@@ -99,8 +99,11 @@ def step(name, command=None):
         entry["duration_sec"] = round(time.monotonic() - start, 3)
 
 
-def run(name, cmd, cwd=ROOT, env=None):
+def run(name, cmd, cwd=ROOT, env=None, redact_path=None):
     cmd = list(map(str, cmd))
+    if redact_path:
+        path = Path(redact_path).resolve()
+        hidden = re.compile(re.escape(str(path)) + "|" + re.escape(path.as_posix()), re.I)
     with step(name, subprocess.list2cmdline(cmd)) as entry:
         log = LOGS / (name + ".log")
         entry.update(log=rel(log), cwd=rel(cwd))
@@ -108,6 +111,8 @@ def run(name, cmd, cwd=ROOT, env=None):
                 cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace") as process:
             for line in process.stdout:
+                if redact_path:
+                    line = hidden.sub("<external-cli>", line)
                 stream.write(line)
                 print(line, end="", flush=True)
             code = process.wait()
@@ -322,8 +327,14 @@ def host():
     counts["ack"] = host_tally("ack", ack)
     rendered = run("test_render_ack", [PY, "-B", TEST / "test_render_ack.py"], env=env)
     counts["render_ack"] = host_tally("render_ack", rendered)
-    wire = run("test_lua_cli", [PY, "-B", TEST / "test_lua_cli.py", cc.resolve()], env=env)
-    counts["lua_cli"] = host_tally("lua_cli", wire)
+    external_cli = env.get("ESPCLAW_EDGECRAFT_CLI")
+    cli = run("test_lua_cli", [PY, "-B", TEST / "test_lua_cli.py", cc.resolve()],
+              env=env, redact_path=external_cli)
+    counts["lua_cli"] = host_tally("lua_cli", cli)
+    if external_cli:
+        require(cli.splitlines().count("EdgeCraft CLI interoperability 1025B PASS") == 1,
+                "Missing or ambiguous EdgeCraft CLI interoperability result")
+        REPORT["edgecraft_cli_interop"] = dict(status="PASS", source_bytes=1025, transport="host_bridge")
     REPORT["host_checks_passed"] = sum(counts.values())
 
 
@@ -545,7 +556,8 @@ def verify_runtime():
         extra = lua_objects - {f"{unit}.c.obj" for unit in LUA_UNITS}
         require(not extra, f"Unexpected realtime Lua libraries: {sorted(extra)}")
         require(("main", "realtime_main.c.obj") in objects, "Missing realtime entry point")
-        for obj in ("realtime_lua_wire.c.obj", "realtime_lua_cli.c.obj"):
+        for obj in ("realtime_control.c.obj", "realtime_control_platform.c.obj",
+                    "realtime_lua_commands.c.obj", "realtime_lua_cli.c.obj"):
             require(("main", obj) in objects, f"Missing realtime Lua CLI object: {obj}")
     require("http_server_qwen_api.c.obj" in http_objects, "Missing realtime provisioning")
     for obj in ("qr_protocol.c.obj", "qr_update.c.obj", "qr_persona.c.obj", "qr_profile.c.obj", "qr_profile_nvs.c.obj"):
@@ -577,8 +589,8 @@ def realtime_allocation_sizes():
 
     wanted = {"qr_net.c": {"net_t", "buffers_t", "qr_rx_pool_t"}, "qr_audio.c": {"qr_audio"},
               "qr_cache.c": {"qr_cache_bank_t"}, "qr_greeting.c": {"qr_greeting_capture_t"},
-              "qr_lua.c": {"job_t"}, "realtime_lua_cli.c": {"lua_wire_t"},
-              "realtime_lua_wire.c": {"lua_wire_t"}}
+              "qr_lua.c": {"job_t"}, "realtime_lua_cli.c": {"control_session_t"},
+              "realtime_control.c": {"control_session_t"}}
     expected = set.union(*wanted.values())
     sizes = {}
     with (BUILD / "edge_agent.elf").open("rb") as stream:
@@ -638,10 +650,10 @@ def realtime_allocation_sizes():
                  "task control blocks, queues, network and DSP internals, Lua skills and the USB CLI",
         lua_cli_requests=dict(
             source="realtime_lua_cli.c, resident while the USB CLI task is running. "
-                   "Wire buffer from target ELF DWARF. Separate from voice subtotals.",
-            psram_wire_bytes=sizes["lua_wire_t"], internal_stack_bytes=6144,
+                   "Control session from target ELF DWARF. Separate from voice subtotals.",
+            psram_session_bytes=sizes["control_session_t"], internal_stack_bytes=6144,
             excludes="USB driver, task control block, allocator overhead and dynamic allocations "
-                     "for FAT mounting, wear levelling and file operations"),
+                     "for JSON parsing, FAT mounting, wear levelling and file operations"),
         lua_skill_requests=dict(
             source="qr_lua.c, per invocation, separate from voice subtotals. Excludes allocator overhead.",
             job_copy="Additional PSRAM for job_t including copied arguments, plus actual script length.",

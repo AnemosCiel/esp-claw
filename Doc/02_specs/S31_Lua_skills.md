@@ -39,15 +39,15 @@ print(duration.format(3661))
 在仓库根目录执行。离线模式操作所指定的电脑目录，USB 模式使用设备串口，需要安装 `pyserial`。`COM12` 和源文件路径仅为示例。
 
 ```powershell
-python -B scripts/s31_lua.py --data-root .ci/lua-demo list
-python -B scripts/s31_lua.py --data-root .ci/lua-demo save-script timer_demo path/to/timer_demo.lua
-python -B scripts/s31_lua.py --data-root .ci/lua-demo save-lib helper_demo path/to/helper_demo.lua
-python -B scripts/s31_lua.py --port COM12 list
-python -B scripts/s31_lua.py --port COM12 save-script timer_demo path/to/timer_demo.lua
-python -B scripts/s31_lua.py --port COM12 save-lib helper_demo path/to/helper_demo.lua
+python -B scripts/s31_lua.py --usb COM12 fleet script list
+python -B scripts/s31_lua.py --usb COM12 fleet lib list
+python -B scripts/s31_lua.py --usb COM12 script-upload timer_demo path/to/timer_demo.lua
+python -B scripts/s31_lua.py --usb COM12 lib-upload helper_demo path/to/helper_demo.lua
+python -B scripts/s31_lua.py --data-root .ci/lua-demo fleet script list
+python -B scripts/s31_lua.py --data-root .ci/lua-demo script-upload timer_demo path/to/timer_demo.lua
 ```
 
-列表中的 `S` 是脚本，`L` 是库。脚本保存为 `scripts/<名称>.lua`，库保存为 `scripts/lib/<名称>/init.lua`。名称长度为 1～32 字符，使用小写字母、数字和下划线，以字母开头，`espclaw_` 前缀及 DOS 保留名称不可使用。源文件为 1～4096 字节有效 UTF-8 文本，不带 BOM。同名文件拒绝覆盖。首次有效 CLI 操作挂载已初始化的 storage FAT 并补缺，空卷拒绝且不会格式化。使用 USB 前关闭占用串口的监视器。设备 USB 操作及保存后的行为仍需实板验证。
+脚本保存为 `scripts/<名称>.lua`，库保存为 `scripts/lib/<名称>/init.lua`。名称匹配 `[A-Za-z0-9_]{1,32}`，例如 `1_Custom`；保留前缀 `espclaw_` 和 DOS 保留名称不可使用。文件为 1～12288 字节有效 UTF-8，不带 BOM；同名拒绝覆盖。CLI 读取源文件时会移除 BOM。首次列表或提交时挂载已初始化的 storage FAT 并补缺。未初始化卷被拒绝且不格式化，已格式化的空目录可补齐内置文件。USB 前关闭占用串口的监视器。设备操作尚待实板验证。协议及其他接入方式见 [控制协议](S31_control_protocol.md)。
 
 每次技能调用独立 VM，通过 `args` 获取参数。可用接口为 `device.local_time()`、`device.uptime_s()`、`device.internal_free_kib()`、`device.psram_free_kib()` 和 `device.light(r, g, b)`。仅授权时可暂存一次灯光操作，成功后应用；不提供通用文件、网络或系统接口。
 
