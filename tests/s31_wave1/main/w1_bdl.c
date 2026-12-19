@@ -282,6 +282,7 @@ typedef struct {
     uint8_t *image;
     size_t offset, length, attempted;
     uint8_t original[32];
+    bool digest_ready;
 } fixture_t;
 
 // Copy all affected sectors before the first erase. A failing erase/write
@@ -292,6 +293,7 @@ static esp_err_t inject_fixture(const esp_partition_t *p, uint32_t *page, fault_
     fixture->offset = fault == BAD_CFG ? CFG : (fault == BAD_B ? STATE_B : STATE_A);
     fixture->length = (fault == BOTH || fault == VERSION) ? 2 * SECTOR : SECTOR;
     TRY(esp_partition_get_sha256(p, fixture->original));
+    fixture->digest_ready = true;
     fixture->image = heap_caps_malloc(fixture->length, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!fixture->image) {
         return ESP_ERR_NO_MEM;
@@ -374,7 +376,7 @@ static esp_err_t rejection(const esp_partition_t *p, uint32_t *page, fault_t fau
     uint8_t before[32], after[32];
     fixture_t fixture = {0};
     gate_t g = {.fault = fault, .stage = "partition"};
-    esp_err_t rc, cleanup = ESP_OK;
+    esp_err_t rc, hash_rc, cleanup = ESP_OK;
     unsigned erases, writes;
     bool pass = false, expected = false, media = false, had_wl;
     bool corrupt = fault >= BAD_CFG && fault <= VERSION;
@@ -426,7 +428,7 @@ static esp_err_t rejection(const esp_partition_t *p, uint32_t *page, fault_t fau
     } else if (fault == MUTATORS && expected) {
         rc = ESP_ERR_NOT_ALLOWED;
     }
-    esp_err_t hash_rc = esp_partition_get_sha256(p, after);
+    hash_rc = esp_partition_get_sha256(p, after);
     if (hash_rc != ESP_OK) {
         rc = hash_rc;
         goto restore;
@@ -439,7 +441,7 @@ static esp_err_t rejection(const esp_partition_t *p, uint32_t *page, fault_t fau
            (!corrupt || memcmp(fixture.original, before, sizeof(before)));
 
 restore:
-    if (fixture.attempted) {
+    if (fixture.digest_ready) {
         esp_err_t restored = restore_fixture(p, &fixture);
         if (restored != ESP_OK) {
             cleanup = restored;
