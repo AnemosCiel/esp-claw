@@ -1,5 +1,7 @@
 """Single-run S31 Wave 1 capture. Never store or echo arbitrary console text."""
 import argparse
+import hashlib
+import hmac
 import json
 from pathlib import Path
 import re
@@ -320,26 +322,47 @@ def receive(port, variant, clock=time.monotonic_ns):
     return report("timeout")
 
 
-def wait_device(name, enumerate_ports, clock=time.monotonic_ns, sleep=time.sleep):
+def valid_digest(value):
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
+
+
+def matches_device(ports, name, device_sha256):
+    if name != "COM3" or not valid_digest(device_sha256):
+        return False
+    matches = [p for p in ports if p.device == name]
+    if len(matches) != 1 or (matches[0].vid, matches[0].pid) != (0x303A, 0x1001):
+        return False
+    serial_number = getattr(matches[0], "serial_number", None)
+    if not isinstance(serial_number, str) or not serial_number.strip():
+        return False
+    return hmac.compare_digest(hashlib.sha256(serial_number.encode()).hexdigest(), device_sha256)
+
+
+def wait_device(name, device_sha256, enumerate_ports, clock=time.monotonic_ns, sleep=time.sleep):
+    if name != "COM3" or not valid_digest(device_sha256):
+        return False
     deadline = clock() + 30_000_000_000
     while clock() < deadline:
-        matches = [p for p in enumerate_ports() if p.device == name]
-        if matches:
-            return len(matches) == 1 and (matches[0].vid, matches[0].pid) == (0x303A, 0x1001)
+        ports = list(enumerate_ports())
+        if any(p.device == name for p in ports):
+            return matches_device(ports, name, device_sha256)
         sleep(0.2)
     return False
 
 
-def capture(name, variant):
+def capture(name, variant, device_sha256):
     try:
         import serial
         from serial.tools import list_ports
-        if not wait_device(name, list_ports.comports):
+        if not wait_device(name, device_sha256, list_ports.comports):
             return summarize(variant, [], error="device_not_verified")
         port = serial.Serial(port=None, baudrate=115200, timeout=0.02, write_timeout=0.5)
         port.dtr = port.rts = False
         port.port = name
         with port:
+            # Never wait for a replacement device while holding the original handle.
+            if port.port != name or not matches_device(list_ports.comports(), name, device_sha256):
+                return summarize(variant, [], error="device_changed")
             return receive(port, variant)
     except ImportError:
         return summarize(variant, [], error="pyserial_missing")
@@ -348,12 +371,21 @@ def capture(name, variant):
         return summarize(variant, [], error="transport_error")
 
 
+class PrivateParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's default messages can include a rejected value or raw argv.
+        self.exit(2, "Invalid capture arguments or report path. See --help.\n")
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = PrivateParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--port", choices=["COM3"], required=True)
+    parser.add_argument("--device-sha256", required=True, metavar="SHA256")
     parser.add_argument("--variant", choices=["suspend", "xip"], required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if not valid_digest(args.device_sha256):
+        parser.error("invalid device identity")
     target = args.out.resolve()
     if (target.parent != Path(__file__).resolve().parents[1] / ".ci"
             or not re.fullmatch(r"wave1-[a-zA-Z0-9_.-]+\.json", target.name)):
@@ -361,7 +393,7 @@ def main():
     try:
         target.parent.mkdir(exist_ok=True)
         with target.open("w", encoding="utf-8") as output:
-            report = capture(args.port, args.variant)
+            report = capture(args.port, args.variant, args.device_sha256)
             json.dump(report, output, sort_keys=True, indent=2)
             output.write("\n")
     except OSError:

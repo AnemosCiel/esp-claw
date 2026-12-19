@@ -1,9 +1,12 @@
 """Offline protocol replay. No pyserial, hardware, firmware image or user log required."""
+import hashlib
+import io
 import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import wave1_capture as capture
@@ -167,14 +170,59 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(report["ok"], case in ("blank", "state_a", "state_b", "both", "version"))
 
     def test_usb_identity_and_deadline(self):
-        device = SimpleNamespace(device="COM3", vid=0x303A, pid=0x1001)
-        self.assertTrue(capture.wait_device("COM3", lambda: [device]))
-        device.vid = 1
-        self.assertFalse(capture.wait_device("COM3", lambda: [device]))
+        device = SimpleNamespace(device="COM3", vid=0x303A, pid=0x1001, serial_number="synthetic")
+        digest = hashlib.sha256(device.serial_number.encode()).hexdigest()
+        self.assertTrue(capture.wait_device("COM3", digest, lambda: [device]))
+        for invalid in (None, "", "0" * 64, digest.upper(), digest[:-1]):
+            self.assertFalse(capture.wait_device("COM3", invalid, lambda: [device]))
+        self.assertFalse(capture.wait_device("COM4", digest, lambda: [device]))
+        self.assertFalse(capture.wait_device("COM3", digest, lambda: [device, device]))
+        for changes in ({"vid": 1}, {"pid": 1}, {"serial_number": None},
+                        {"serial_number": ""}, {"serial_number": "swapped"}):
+            wrong = SimpleNamespace(**{**vars(device), **changes})
+            self.assertFalse(capture.wait_device("COM3", digest, lambda: [wrong]))
+        self.assertFalse(capture.wait_device("COM3", hashlib.sha256(b"").hexdigest(),
+                                             lambda: [SimpleNamespace(device="COM3", vid=0x303A,
+                                                                      pid=0x1001, serial_number="")]))
         now = [0]
-        self.assertFalse(capture.wait_device("COM3", list, lambda: now[0],
+        self.assertFalse(capture.wait_device("COM3", digest, list, lambda: now[0],
                                              lambda t: now.__setitem__(0, now[0] + int(t * 1e9))))
         self.assertEqual(now[0], 30_000_000_000)
+
+    def test_recheck_before_hello(self):
+        device = SimpleNamespace(device="COM3", vid=0x303A, pid=0x1001, serial_number="synthetic")
+        digest = hashlib.sha256(device.serial_number.encode()).hexdigest()
+        moved = SimpleNamespace(**{**vars(device), "device": "COM4"})
+        swapped = SimpleNamespace(**{**vars(device), "serial_number": "replacement"})
+        for second in ([], [moved], [swapped], [device]):
+            serial = MagicMock()
+            tools = MagicMock()
+            tools.list_ports.comports.side_effect = [[device], second]
+            with patch.dict(sys.modules, {"serial": serial, "serial.tools": tools}), \
+                    patch.object(capture, "receive", return_value={"ok": True}) as receive:
+                report = capture.capture("COM3", "suspend", digest)
+            self.assertEqual(tools.list_ports.comports.call_count, 2)
+            self.assertEqual(report["ok"], second == [device])
+            if report["ok"]:
+                receive.assert_called_once_with(serial.Serial.return_value, "suspend")
+            else:
+                receive.assert_not_called()
+                serial.Serial.return_value.write.assert_not_called()
+                self.assertEqual(report["error"], "device_changed")
+            self.assertNotIn(device.serial_number, json.dumps(report))
+            self.assertNotIn(digest, json.dumps(report))
+
+    def test_cli_rejects_missing_or_invalid_identity_privately(self):
+        args = ["capture", "--port", "COM3", "--variant", "suspend", "--out", ".ci/wave1-test.json"]
+        for extra in ([], ["--device-sha256", "A" * 64], ["--device-sha256", "invalid-private"]):
+            with patch.object(sys, "argv", args + extra), patch.object(sys, "stderr", io.StringIO()) as err, \
+                    patch.object(capture, "capture") as run:
+                with self.assertRaises(SystemExit) as exit_info:
+                    capture.main()
+                self.assertEqual(exit_info.exception.code, 2)
+                run.assert_not_called()
+                self.assertNotIn("invalid-private", err.getvalue())
+                self.assertNotIn("A" * 64, err.getvalue())
 
 
 if __name__ == "__main__":
