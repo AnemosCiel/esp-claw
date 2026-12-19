@@ -85,7 +85,7 @@ typedef struct {
 } gate_t;
 
 // A refusal is evidence only once the stack has actually inspected the
-// synthesized defect. Match the bytes changed by flip_fixture(), including
+// synthesized defect. Match the bytes changed by inject_fixture(), including
 // either copy when both states carry the same fault.
 static bool reads_fault(fault_t fault, uint64_t off, size_t len)
 {
@@ -278,29 +278,62 @@ static void log_hash(const char *name, const char *phase, const uint8_t hash[32]
     w1_log("W1 bdl case=%s %s=%s", name, phase, buf);
 }
 
-// Applying the same mutation twice restores the original (verified below).
-// Use a real sector replacement so the before/after hashes cover the faulty
-// bytes, not the pristine source of an injected read overlay.
-static esp_err_t flip_fixture(const esp_partition_t *p, uint32_t *page, fault_t fault)
+typedef struct {
+    uint8_t *image;
+    size_t offset, length, attempted;
+    uint8_t original[32];
+} fixture_t;
+
+// Copy all affected sectors before the first erase. A failing erase/write
+// can leave a partial sector, so mark it for recovery before starting it.
+static esp_err_t inject_fixture(const esp_partition_t *p, uint32_t *page, fault_t fault,
+                                fixture_t *fixture)
 {
-    for (size_t off = STATE_A; off <= CFG; off += SECTOR) {
-        bool cfg = off == CFG;
-        if (cfg ? fault != BAD_CFG :
-            !(fault == BOTH || fault == VERSION || (fault == BAD_A && off == STATE_A) ||
-              (fault == BAD_B && off == STATE_B))) {
-            continue;
-        }
-        TRY(esp_partition_read(p, off, page, SECTOR));
+    fixture->offset = fault == BAD_CFG ? CFG : (fault == BAD_B ? STATE_B : STATE_A);
+    fixture->length = (fault == BOTH || fault == VERSION) ? 2 * SECTOR : SECTOR;
+    TRY(esp_partition_get_sha256(p, fixture->original));
+    fixture->image = heap_caps_malloc(fixture->length, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!fixture->image) {
+        return ESP_ERR_NO_MEM;
+    }
+    TRY(esp_partition_read(p, fixture->offset, fixture->image, fixture->length));
+    for (size_t pos = 0; pos < fixture->length; pos += SECTOR) {
+        size_t off = fixture->offset + pos;
+        memcpy(page, fixture->image + pos, SECTOR);
         if (fault == VERSION) {
             page[6] ^= 1;
             page[15] = esp_rom_crc32_le(UINT32_MAX, (uint8_t *)page, 60);
         } else {
-            page[cfg ? 8 : 15] ^= 1;
+            page[fault == BAD_CFG ? 8 : 15] ^= 1;
         }
+        fixture->attempted = pos + SECTOR;
         TRY(esp_partition_erase_range(p, off, SECTOR));
         TRY(esp_partition_write(p, off, page, SECTOR));
     }
     return ESP_OK;
+}
+
+static esp_err_t restore_fixture(const esp_partition_t *p, const fixture_t *fixture)
+{
+    esp_err_t result = ESP_OK;
+    // Even when the first sector cannot be recovered, try the second and
+    // independently check the entire partition against its original digest.
+    for (size_t pos = 0; pos < fixture->attempted; pos += SECTOR) {
+        size_t off = fixture->offset + pos;
+        esp_err_t rc = esp_partition_erase_range(p, off, SECTOR);
+        if (rc == ESP_OK) {
+            rc = esp_partition_write(p, off, fixture->image + pos, SECTOR);
+        }
+        if (rc != ESP_OK) {
+            result = rc;
+        }
+    }
+    uint8_t restored[32];
+    esp_err_t hash_rc = esp_partition_get_sha256(p, restored);
+    if (hash_rc != ESP_OK) {
+        return hash_rc;
+    }
+    return memcmp(fixture->original, restored, sizeof(restored)) ? ESP_ERR_INVALID_CRC : result;
 }
 
 static bool test_denials(gate_t *g)
@@ -338,19 +371,27 @@ static bool media_rejected(const gate_t *g, esp_err_t rc)
 
 static esp_err_t rejection(const esp_partition_t *p, uint32_t *page, fault_t fault, const char *name)
 {
-    uint8_t original[32], before[32], after[32];
+    uint8_t before[32], after[32];
+    fixture_t fixture = {0};
+    gate_t g = {.fault = fault, .stage = "partition"};
+    esp_err_t rc, cleanup = ESP_OK;
+    unsigned erases, writes;
+    bool pass = false, expected = false, media = false, had_wl;
     bool corrupt = fault >= BAD_CFG && fault <= VERSION;
     if (corrupt) {
-        TRY(esp_partition_get_sha256(p, original));
-        TRY(flip_fixture(p, page, fault));
+        rc = inject_fixture(p, page, fault, &fixture);
+        if (rc != ESP_OK) {
+            goto restore;
+        }
     }
-    TRY(esp_partition_get_sha256(p, before));
+    rc = esp_partition_get_sha256(p, before);
+    if (rc != ESP_OK) {
+        goto restore;
+    }
     log_hash(name, "before", before);
-    unsigned erases = s_erases, writes = s_writes;
-    gate_t g = {.fault = fault};
-    esp_err_t rc = probe_mount(&g, p);
-    bool expected = false;
-    bool media = false;
+    erases = s_erases;
+    writes = s_writes;
+    rc = probe_mount(&g, p);
     switch (fault) {
     case BLANK:
     case BAD_A:
@@ -376,8 +417,8 @@ static esp_err_t rejection(const esp_partition_t *p, uint32_t *page, fault_t fau
     case NORMAL:
         break;
     }
-    bool had_wl = g.wl != NULL;
-    esp_err_t cleanup = probe_close(&g);
+    had_wl = g.wl != NULL;
+    cleanup = probe_close(&g);
     // A private probe mounted before a teardown fault is never published.
     if (fault == UNMOUNT) {
         expected = expected && g.unmount_rc == ESP_ERR_INVALID_STATE && g.release_blocked == 1;
@@ -385,17 +426,27 @@ static esp_err_t rejection(const esp_partition_t *p, uint32_t *page, fault_t fau
     } else if (fault == MUTATORS && expected) {
         rc = ESP_ERR_NOT_ALLOWED;
     }
-    TRY(esp_partition_get_sha256(p, after));
-    log_hash(name, "after", after);
-    bool pass = expected && rc != ESP_OK && cleanup == ESP_OK && !g.writable && !s_violations &&
-                !g.unexpected_io && (media || (had_wl ? g.release_blocked == 1 : g.blocked > 0)) &&
-                !g.erased && !g.written && s_erases == erases && s_writes == writes &&
-                !memcmp(before, after, sizeof(before));
-    if (corrupt && pass) {
-        TRY(flip_fixture(p, page, fault));
-        TRY(esp_partition_get_sha256(p, after));
-        pass = memcmp(original, before, sizeof(before)) && !memcmp(original, after, sizeof(after));
+    esp_err_t hash_rc = esp_partition_get_sha256(p, after);
+    if (hash_rc != ESP_OK) {
+        rc = hash_rc;
+        goto restore;
     }
+    log_hash(name, "after", after);
+    pass = expected && rc != ESP_OK && cleanup == ESP_OK && !g.writable && !s_violations &&
+           !g.unexpected_io && (media || (had_wl ? g.release_blocked == 1 : g.blocked > 0)) &&
+           !g.erased && !g.written && s_erases == erases && s_writes == writes &&
+           !memcmp(before, after, sizeof(before)) &&
+           (!corrupt || memcmp(fixture.original, before, sizeof(before)));
+
+restore:
+    if (fixture.attempted) {
+        esp_err_t restored = restore_fixture(p, &fixture);
+        if (restored != ESP_OK) {
+            cleanup = restored;
+            pass = false;
+        }
+    }
+    heap_caps_free(fixture.image);
     w1_log("W1 bdl case=%s stage=%s cleanup=%x release_blocked=%u injected=%d",
            name, g.stage, (unsigned)cleanup, g.release_blocked, g.injected);
     w1_log("W1 bdl case=%s rc=%x blocked=%u writes=%u erases=%u pass=%d",

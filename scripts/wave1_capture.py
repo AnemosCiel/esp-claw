@@ -60,6 +60,7 @@ schema("bdl", "volume pass", "volume")
 schema("bdl", "result rc erases writes violations")
 schema("sync", "path i us e file_us fe")
 schema("sync_summary", "path n e max_us fe file_max_us")
+schema("SCRATCH", "ok")
 schema("DONE", "audio bdl lua kill ok")
 
 
@@ -239,6 +240,7 @@ def summarize(variant, records, host_us=None, error=None):
             and all(summary[k] == sum(s[k] for s in samples) for k in ("e", "fe"))
             and summary["max_us"] == stats[path]["us"]["max"]
             and summary["file_max_us"] == stats[path]["file_us"]["max"])
+    checks["scratch"] = one("SCRATCH").get("ok") == 1
     done = one("DONE")
     for key in ("audio", "bdl", "lua", "kill", "ok"):
         checks["done." + key] = done.get(key) == 1

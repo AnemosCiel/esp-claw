@@ -60,7 +60,8 @@ def fixture(variant="suspend"):
         lines.extend(f"W1 sync path={path} i={i} us={i} e={erases} file_us={i+1} fe=2"
                      for i in range(32))
         lines.append(f"W1 sync_summary path={path} n=32 e={erases*32} max_us=31 fe=64 file_max_us=32")
-    return lines + ["W1 bdl result=PASS rc=0 erases=200 writes=300 violations=0", DONE]
+    return lines + ["W1 bdl result=PASS rc=0 erases=200 writes=300 violations=0",
+                    "W1 SCRATCH ok=1", DONE]
 
 
 class FakePort:
@@ -151,6 +152,17 @@ class CaptureTests(unittest.TestCase):
         lines = "\n".join(fixture("xip")).replace("xip_ro=1", "xip_ro=0").splitlines()
         self.assertEqual(FakePort(lines).run("xip")["failures"], ["proof"])
         self.assertEqual(FakePort(fixture(), 1000000001).run()["failures"], ["kill.host"])
+
+    def test_scratch_requires_one_success_before_done(self):
+        prefix = fixture()[:-2]
+        success = "W1 SCRATCH ok=1"
+        self.assertTrue(FakePort(prefix + [success, DONE]).run()["checks"]["scratch"])
+        for frames in ([], ["W1 SCRATCH ok=0"], ["W1 SCRATCH ok=2"],
+                       [success, success], ["W1 SCRATCH ok=0", success], [DONE, success]):
+            with self.subTest(frames=frames):
+                report = FakePort(prefix + frames + [DONE]).run()
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["failures"], ["scratch"])
 
     def test_partial_results_and_timeout(self):
         report = FakePort(fixture()[:8] + ["W1 AUDIO_START rc=103", DONE]).run()

@@ -299,6 +299,7 @@ static void run_once(const esp_partition_t *p)
     esp_err_t start = w1_audio_start();
     bool audio = start == ESP_OK;
     bool bdl = false;
+    bool scratch_ok;
     if (audio) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         audio &= w1_audio_report("baseline") == ESP_OK;
@@ -308,14 +309,19 @@ static void run_once(const esp_partition_t *p)
         if (clear_test_data(p)) {
             bdl = w1_bdl_run(p) == ESP_OK;
         }
+        // The initial blank check and write guard cover this exact region.
+        // Restore it even after a partial stress write or failed BDL case.
+        scratch_ok = clear_test_data(p);
         vTaskDelay(pdMS_TO_TICKS(300));
         audio &= w1_audio_report("bdl") == ESP_OK;
         audio &= w1_audio_stop() == ESP_OK;
     } else {
         w1_log("W1 AUDIO_START rc=%x", (unsigned)start);
+        scratch_ok = erased(p);
     }
+    w1_log("W1 SCRATCH ok=%u", scratch_ok);
     w1_log("W1 DONE audio=%u bdl=%u lua=%u kill=%u ok=%u", audio, bdl, lua, kill,
-           audio && bdl && lua && kill && !log_failed);
+           audio && bdl && lua && kill && scratch_ok && !log_failed);
 }
 
 void app_main(void)
