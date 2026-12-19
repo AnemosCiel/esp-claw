@@ -49,6 +49,7 @@ IDF_BUILD = [*IDF_CMD, "-B", BUILD, "-D", "CCACHE_ENABLE=OFF", "-D", f"SDKCONFIG
 # 9a4a5151, 16 MiB S31, ESP-IDF v6.1.1. Preserve all partition entries and flags.
 TABLE_SHA256 = "46a6c00b7e1e00a9880e2c0dc458da5f1c33fe62d13ae838dfb8f944fa431024"
 BASELINE = dict(commit="9a4a5151", app_bytes=5133984, diram_bytes=182760, flash_images_bytes=10974304)
+WAVE1_BASE = dict(commit="a28d53ab", app_bytes=3927952, diram_bytes=111760)
 VERSION = sys.argv[2] if len(sys.argv) > 2 else ""
 REPORT = dict(schema="local-ci-report/v1", project="esp-claw", mode=MODE,
               timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -173,9 +174,8 @@ def protect_local_file(path):
         require(generated is None, f"Unexpected board setup output preserved at {generated}")
 
 
-def toolchain():
+def idf_environment():
     require(BUILD.resolve() == BUILD, "CI build directory must not be redirected")
-    local = CI / "bmgr"
     paths = [PY.parent, IDF / "tools", TOOLS / "riscv32-esp-elf/esp-15.2.0_20251204/riscv32-esp-elf/bin",
              TOOLS / "cmake/4.0.3/bin", TOOLS / "ninja/1.12.1", TOOLS / "esp32ulp-elf/2.38_20240113/esp32ulp-elf/bin"]
     os.environ.update(IDF_PATH=IDF.as_posix(), IDF_TARGET=TARGET, IDF_TOOLS_PATH=TOOLS.as_posix(),
@@ -183,6 +183,11 @@ def toolchain():
                       IDF_CCACHE_ENABLE="0", ESP_ROM_ELF_DIR=(TOOLS / "esp-rom-elfs/20241011").as_posix(),
                       PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1", CI="true", COREPACK_ENABLE_DOWNLOAD_PROMPT="0",
                       PATH=os.pathsep.join(map(str, paths)) + os.pathsep + os.environ["PATH"])
+
+
+def toolchain():
+    idf_environment()
+    local = CI / "bmgr"
     if not all((local / folder).exists() for folder in ("esp_bmgr_assist-0.8.4.dist-info",
                                                          "filelock-4.6.1.dist-info", "esp_bmgr_py/idf_injector.py")):
         run("bmgr_install", [PY, "-m", "pip", "install", "--disable-pip-version-check", "--target", local,
@@ -690,8 +695,12 @@ def resource_budget(flash_bytes):
         flash_images_percent=round(100 * total / flash_bytes, 2))
     realtime_allocation_sizes()
     if not COMPAT:
-        REPORT["resource_budget"]["max_app_slot_percent"] = 85
-        require(metrics["app_bytes"] * 100 <= 85 * app["partition_bytes"], "Realtime OTA slot exceeds 85%")
+        REPORT["resource_budget"].update(
+            max_app_slot_percent=81, wave1_reference=WAVE1_BASE,
+            delta_from_wave1={k: metrics[k] - WAVE1_BASE[k] for k in ("app_bytes", "diram_bytes")},
+            room_to_85_bytes=app["partition_bytes"] * 85 // 100 - metrics["app_bytes"])
+        require(metrics["app_bytes"] * 100 <= 81 * app["partition_bytes"], "Realtime OTA slot exceeds 81%")
+        require(metrics["diram_bytes"] <= WAVE1_BASE["diram_bytes"] + 24 * 1024, "Realtime DIRAM over budget")
         require(total < BASELINE["flash_images_bytes"], "No total image saving over full firmware")
         require(metrics["diram_bytes"] <= BASELINE["diram_bytes"], "Static DIRAM exceeds full firmware")
 
@@ -874,16 +883,75 @@ def package(names):
     REPORT["artifacts"].extend([artifact(archive), artifact(folder / "SHA256SUMS.txt")])
 
 
+def wave1_capture_tests():
+    run("wave1_capture_tests", [PY, "-B", ROOT / "tests/s31_wave1/test_capture.py", "-v"])
+
+
+def wave1_bench():
+    """Build only the isolated instrumented image. Never flash or select an OTA slot."""
+    idf_environment()
+    wave1_capture_tests()
+    project = ROOT / "tests/s31_wave1"
+    build = CI / MODE
+    prepare_output_dir(build)
+    require((LUA / "lua.h").is_file() and (APP / "managed_components/espressif__esp_codec_dev").is_dir(),
+            "Prepare the pinned dependencies with -Mode fast first")
+    variant = MODE.removeprefix("wave1-")
+    defaults = [project / "sdkconfig.defaults", project / (variant + ".defaults")]
+    env = dict(os.environ, IDF_COMPONENT_MANAGER="0",
+               SDKCONFIG_DEFAULTS=";".join(p.as_posix() for p in defaults))
+    env.pop("PYTHONPATH", None)
+    config = build / "sdkconfig"
+    signature = hashlib.sha256(b"".join(p.read_bytes() for p in defaults)).hexdigest()
+    stamp = build / "defaults.sha256"
+    if not stamp.is_file() or stamp.read_text(encoding="ascii") != signature:
+        config.unlink(missing_ok=True)
+        stamp.unlink(missing_ok=True)
+    cmd = [*IDF_CMD, "-B", build, "-D", "CCACHE_ENABLE=OFF", "-D", f"SDKCONFIG={config.as_posix()}",
+           "-D", f"SDKCONFIG_DEFAULTS={env['SDKCONFIG_DEFAULTS']}"]
+    run("wave1_build", [*cmd, "build"], project, env)
+    with step("verify_wave1"):
+        desc = read(build / "project_description.json")
+        cfg = read(build / "config/sdkconfig.json")
+        require(desc["target"] == TARGET and desc["git_revision"] == "v6.1.1", "Unexpected IDF or target")
+        require(bool(cfg.get("SPI_FLASH_AUTO_SUSPEND")) == (variant == "suspend") and
+                bool(cfg.get("SPIRAM_XIP_FROM_PSRAM")) == (variant == "xip"), "Wrong flash mode")
+        if variant == "suspend":
+            require(cfg["SPI_FLASH_SUSPEND_TSUS_VAL_US"] == cfg["SPI_FLASH_SUSPEND_TRS_VAL_US"] == 50,
+                    "Unexpected suspend timing")
+        else:
+            require(cfg["SPIRAM_FETCH_INSTRUCTIONS"] and cfg["SPIRAM_RODATA"] and
+                    cfg["SPIRAM_FLASH_LOAD_TO_PSRAM"], "Missing XIP relocation")
+        require(cfg["I2S_ISR_IRAM_SAFE"] and cfg["WL_SECTOR_SIZE"] == 4096 and cfg["FATFS_SECTOR_4096"]
+                and cfg["ESP_CONSOLE_SECONDARY_NONE"] and cfg["FREERTOS_HZ"] == 1000
+                and cfg["ESPTOOLPY_FLASHSIZE"] == "16MB" and cfg["PARTITION_TABLE_OFFSET"] == 0x9000
+                and not cfg.get("SPI_FLASH_FORCE_ENABLE_XMC_C_SUSPEND"), "Probe configuration drift")
+        table = artifact(build / "partition_table/partition-table.bin")
+        require(table["sha256"] == TABLE_SHA256, "Probe partition map changed")
+        app = artifact(build / "s31_wave1.bin")
+        require(app["size_bytes"] <= 5 * 1024 * 1024, "Probe does not fit inactive slot")
+        REPORT["artifacts"].extend([app, table, artifact(build / "s31_wave1.elf")])
+        REPORT["wave1"] = dict(variant=variant, target=TARGET, hardware_run=False, defaults_sha256=signature)
+        require(all(not s.get("warnings") for s in REPORT["steps"]), "Probe build emitted warnings")
+        stamp.write_text(signature, encoding="ascii")
+
+
 def main():
     start = time.monotonic()
     CI.mkdir(exist_ok=True)
     output = CI / "last-report.json"
     save(output, REPORT)
     try:
-        require(MODE in {"fast", "full", "release", "frontend", "compat"}, "Invalid mode")
+        require(MODE in {"fast", "full", "release", "frontend", "compat", "wave1-suspend", "wave1-xip"},
+                "Invalid mode")
         require(MODE == "release" or not VERSION, "-Version only applies to release")
         prepare_output_dir(LOGS)
         git_state()
+        if MODE.startswith("wave1-"):
+            wave1_bench()
+            git_state("_end")
+            REPORT["status"] = "PASS"
+            return 0
         if MODE == "frontend":
             frontend()
             git_state("_end")
@@ -894,6 +962,7 @@ def main():
             with step("verify_board_defaults"):
                 verify_board_defaults(read(BUILD / "config/sdkconfig.json"))
         if not COMPAT:
+            wave1_capture_tests()
             host()
         frontend()
         run("idf_build", [*IDF_BUILD, "build"], APP)

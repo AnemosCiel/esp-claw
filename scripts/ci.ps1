@@ -1,6 +1,6 @@
 # Local S31 gates. No hardware, repository configuration or user environment changes.
 param(
-    [ValidateSet('fast', 'full', 'release', 'frontend', 'compat')][string]$Mode = 'fast',
+    [ValidateSet('fast', 'full', 'release', 'frontend', 'compat', 'wave1-suspend', 'wave1-xip')][string]$Mode = 'fast',
     [string]$Version = ''
 )
 $ErrorActionPreference = 'Stop'
