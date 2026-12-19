@@ -240,6 +240,8 @@ def host_tally(name, result):
         "light": r"light: {} checks PASS",
         "lua": r"lua: {} checks PASS",
         "skills": r"skills: {} checks PASS",
+        "script_store": r"script_store: {} checks PASS",
+        "lua_cli": r"lua_cli: {} checks PASS",
     }
     pattern = re.compile(formats[name].format(r"([1-9][0-9]*)/([1-9][0-9]*)"))
     require(not re.search(r"\bFAIL(?:ED|URE)?\b", result, re.I), f"Failure in {name} log")
@@ -284,6 +286,7 @@ def host():
         "light": ["-pedantic", "-I", QR],
         "lua": lua,
         "skills": ["-DQR_SCRIPT_SKILLS=1", "-I", HOST, *updates, QR / "lua/qr_skills.c", *lua],
+        "script_store": ["-pedantic", "-I", HOST, "-I", QR / "lua", QR / "lua/qr_script_store.c"],
         "config": ["-pedantic", "-I", config, config / "qr_config.c"],
         "profile": ["-I", TEST / "profile_mocks", *dialogue, config / "qr_profile_nvs.c"],
         "app_config": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME_ONLY=1", "-I", TEST / "app_config_mocks",
@@ -314,6 +317,8 @@ def host():
     counts["ack"] = host_tally("ack", ack)
     rendered = run("test_render_ack", [PY, "-B", TEST / "test_render_ack.py"], env=env)
     counts["render_ack"] = host_tally("render_ack", rendered)
+    wire = run("test_lua_cli", [PY, "-B", TEST / "test_lua_cli.py", cc.resolve()], env=env)
+    counts["lua_cli"] = host_tally("lua_cli", wire)
     REPORT["host_checks_passed"] = sum(counts.values())
 
 
@@ -518,7 +523,8 @@ def verify_runtime():
         r"http_server_(capabilities|config_api|files|lua|wechat|webim)", obj))
     REPORT["runtime"] = dict(profile=PROFILE, linked_components=linked,
                              http_objects=http_objects, legacy_code=legacy)
-    skill_objects = {("qwen_realtime", name) for name in ("qr_lua.c.obj", "qr_skills.c.obj")}
+    skill_objects = {("qwen_realtime", name) for name in
+                     ("qr_lua.c.obj", "qr_skills.c.obj", "qr_script_store.c.obj")}
     if COMPAT:
         require(skill_objects.isdisjoint(objects), "Realtime Lua in generic runtime")
         require({"app_claw", "claw_core", "espressif__lua", "claw_skill", "cap_llm_config"} <= set(linked),
@@ -534,6 +540,8 @@ def verify_runtime():
         extra = lua_objects - {f"{unit}.c.obj" for unit in LUA_UNITS}
         require(not extra, f"Unexpected realtime Lua libraries: {sorted(extra)}")
         require(("main", "realtime_main.c.obj") in objects, "Missing realtime entry point")
+        for obj in ("realtime_lua_wire.c.obj", "realtime_lua_cli.c.obj"):
+            require(("main", obj) in objects, f"Missing realtime Lua CLI object: {obj}")
     require("http_server_qwen_api.c.obj" in http_objects, "Missing realtime provisioning")
     for obj in ("qr_protocol.c.obj", "qr_update.c.obj", "qr_persona.c.obj", "qr_profile.c.obj", "qr_profile_nvs.c.obj"):
         require(("qwen_realtime", obj) in objects, f"Missing realtime dialogue object: {obj}")
@@ -564,7 +572,8 @@ def realtime_allocation_sizes():
 
     wanted = {"qr_net.c": {"net_t", "buffers_t", "qr_rx_pool_t"}, "qr_audio.c": {"qr_audio"},
               "qr_cache.c": {"qr_cache_bank_t"}, "qr_greeting.c": {"qr_greeting_capture_t"},
-              "qr_lua.c": {"job_t"}}
+              "qr_lua.c": {"job_t"}, "realtime_lua_cli.c": {"lua_wire_t"},
+              "realtime_lua_wire.c": {"lua_wire_t"}}
     expected = set.union(*wanted.values())
     sizes = {}
     with (BUILD / "edge_agent.elf").open("rb") as stream:
@@ -621,7 +630,13 @@ def realtime_allocation_sizes():
         assumptions=dict(aec_feed_N_samples=n, wake_W_samples=w, uplink_allocated_frames=wake_frames, playback_seconds=16,
                          playback_fallback_seconds=12, delay_ms=delay_ms),
         excludes="Voice subtotals exclude static sections, portal stacks, DMA, allocator overhead, "
-                 "task control blocks, queues, network and DSP internals and Lua skill requests",
+                 "task control blocks, queues, network and DSP internals, Lua skills and the USB CLI",
+        lua_cli_requests=dict(
+            source="realtime_lua_cli.c, resident while the USB CLI task is running. "
+                   "Wire buffer from target ELF DWARF. Separate from voice subtotals.",
+            psram_wire_bytes=sizes["lua_wire_t"], internal_stack_bytes=6144,
+            excludes="USB driver, task control block, allocator overhead and dynamic allocations "
+                     "for FAT mounting, wear levelling and file operations"),
         lua_skill_requests=dict(
             source="qr_lua.c, per invocation, separate from voice subtotals. Excludes allocator overhead.",
             job_copy="Additional PSRAM for job_t including copied arguments, plus actual script length.",

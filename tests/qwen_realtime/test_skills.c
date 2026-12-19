@@ -132,7 +132,8 @@ static void check_tools(const cJSON *catalog)
     cJSON *update = cJSON_ParseWithOpts(scratch, NULL, true);
     cJSON *tools = GET(GET(update, "session"), "tools");
     const char *names[] = {"set_light", "end_conversation", "list_skills", "skill_light_scene",
-                           "skill_device_status", "skill_local_time"};
+                           "skill_device_status", "skill_local_time", "skill_duration",
+                           "skill_unit_convert", "skill_percentage"};
     CHECK(cJSON_IsArray(catalog) && cJSON_IsArray(tools));
     // Only set_light, end_conversation and list_skills live outside the catalog.
     CHECK(cJSON_GetArraySize(tools) == cJSON_GetArraySize(catalog) + 3);
@@ -148,8 +149,30 @@ static void check_tools(const cJSON *catalog)
     cJSON_Delete(update);
 }
 
+static void calculator(const char *name, const char *arguments, const char *expected)
+{
+    qr_skill_call_t call;
+    CHECK(qr_skill_parse(name, arguments, &call) == (expected != NULL));
+    if (!expected) return;
+    CHECK(qr_skill_invoke(&call, NULL, scratch, sizeof(scratch)));
+    cJSON *reply = cJSON_ParseWithOpts(scratch, NULL, true);
+    const char *result = cJSON_GetStringValue(GET(reply, "result"));
+    CHECK(result && !strcmp(result, expected));
+    cJSON_Delete(reply);
+}
+
 int main(void)
 {
+    calculator("skill_duration", "{\"seconds\":2147483647}", "596523小时14分钟7秒");
+    calculator("skill_duration", "{\"seconds\":-1}", NULL);
+    calculator("skill_unit_convert", "{\"value\":25,\"mode\":\"c_to_f\"}", "77.00华氏度");
+    calculator("skill_unit_convert", "{\"value\":-1,\"mode\":\"f_to_c\"}", "-18.33摄氏度");
+    calculator("skill_unit_convert", "{\"value\":100000,\"mode\":\"mi_to_km\"}", "160934.40公里");
+    calculator("skill_unit_convert", "{\"value\":1,\"mode\":\"km_to_mi\"}", "0.62英里");
+    calculator("skill_percentage", "{\"amount\":199,\"percent\":20,\"mode\":\"discount\"}", "折后金额159.20");
+    calculator("skill_percentage", "{\"amount\":10000000,\"percent\":100,\"mode\":\"portion\"}", "所占数值10000000.00");
+    calculator("skill_percentage", "{\"amount\":1,\"percent\":101,\"mode\":\"portion\"}", NULL);
+
     qr_session_reset(&session);
     session.phase = QR_READY;
     session.tool_scratch = scratch;

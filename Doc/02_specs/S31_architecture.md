@@ -21,7 +21,7 @@ flowchart LR
 | 音频 | `audio/qr_audio*.c` 管理板级 I2S、采集和播放，`audio/qr_wake.c` 执行本地唤醒。S31 音频独占 I2C0、I2S0、ES8311 与 PA，时钟须保持。 |
 | 会话 | `net/qr_net.c` 管理 WSS，`net/qr_protocol.c` 处理入站事件、会话状态和工具，`net/qr_update.c` 生成出站 session.update 与提示词，`net/qr_greeting.c` 采集并验证候选问候。 |
 | 配置 | `config/qr_config*.c` 和 `config/qr_profile*.c` 管理 NVS 配置、手动用户与记忆；`net/qr_persona.c` 管理档案快照、降级与提交，会话背景由 `net/qr_update.c` 构造。 |
-| 技能 | `lua/qr_lua.c`、`lua/qr_skills.c` 与 `lua/skills/` 提供受限、构建时打包的技能。 |
+| 技能 | `lua/qr_lua.c`、`lua/qr_skills.c` 与 `lua/skills/` 提供受限、构建时打包的技能。共享脚本和库源码位于 `fatfs_image/storage/scripts/`，访问 DATA 时只补缺文件。USB CLI 可保存用户脚本及库，不自动执行或注册技能。 |
 | 界面 | `components/http_server/http_server_qwen_api.c` 和 `frontend_source/` 承担 HTTPS API 与页面。 |
 
 ## 所有权与关键约束

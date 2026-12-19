@@ -8,6 +8,16 @@ import stat
 from pathlib import Path
 
 
+# Only these repository files may be bound to skills. Never scan an uploaded
+# script directory or resolve module names from a model or a runtime file.
+DEFAULT_SCRIPTS = {
+    "duration": "espclaw_duration",
+    "unit_convert": "espclaw_units",
+    "percentage": "espclaw_percent",
+}
+SCRIPTS_ROOT = Path(__file__).resolve().parents[3] / "fatfs_image" / "storage" / "scripts"
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -27,6 +37,36 @@ def read_text(path, limit):
         data = stream.read(limit + 1)
     require(0 < len(data) <= limit and b"\0" not in data, f"invalid size or NUL: {path}")
     return data.decode("utf-8").replace("\r\n", "\n")
+
+
+def lua_text(path):
+    source = read_text(path, 4096)
+    require(source.strip() and not source.startswith(("\x1b", "\ufeff")), "expected Lua text")
+    return source
+
+
+def default_files():
+    files = {}
+    for directory in (SCRIPTS_ROOT.parent.parent, SCRIPTS_ROOT.parent, SCRIPTS_ROOT, SCRIPTS_ROOT / "lib"):
+        check_path(directory, directory=True)
+    for module in DEFAULT_SCRIPTS.values():
+        check_path(SCRIPTS_ROOT / "lib" / module, directory=True)
+        for name in (f"lib/{module}/init.lua", f"{module}.lua"):
+            files[name] = lua_text(SCRIPTS_ROOT / name)
+    return files
+
+
+def inline_default(module, files):
+    # Bind one exact, statically declared module without enabling require in
+    # the device VM. Its hook and memory limits cover both library and script.
+    entry, _, body = files[f"{module}.lua"].partition("\n")
+    symbol = module.removeprefix("espclaw_")
+    require(entry == f'local {symbol} = require("lib.{module}")', "unexpected library declaration")
+    library = files[f"lib/{module}/init.lua"]
+    require(not re.search(r"\brequire\b", body + "\n" + library), "unexpected nested dependency")
+    source = f"local {symbol} = (function()\n{library}\nend)()\n{body}"
+    require(len(source.encode()) <= 4096, "script with library exceeds Lua source budget")
+    return source
 
 
 def unique_object(pairs):
@@ -82,19 +122,29 @@ def parameter(name, spec, required):
     return f"{{{literal(name)}, {tag}, {compact(required)}, {low}, {high}, {choices}}}"
 
 
-def package(path):
+def package(path, files):
     check_path(path, directory=True)
     require(identifier(path.name), "invalid package id")
-    require({p.name for p in path.iterdir()} == {"SKILL.md", "scripts"}, "invalid package layout")
-    scripts = path / "scripts"
-    check_path(scripts, directory=True)
-    require([p.name for p in scripts.iterdir()] == ["main.lua"], "expected only main.lua")
+    module = DEFAULT_SCRIPTS.get(path.name)
+    expected = {"SKILL.md"} if module else {"SKILL.md", "scripts"}
+    require({p.name for p in path.iterdir()} == expected, "invalid package layout")
+    if module:
+        # Resolve the skill's logical entry point at build time from the same
+        # source as the CLI default. No second copy lives under the skill.
+        reference = "{CUR_SKILL_DIR}/scripts/" + module + ".lua"
+        source = inline_default(module, files)
+    else:
+        scripts = path / "scripts"
+        check_path(scripts, directory=True)
+        require([p.name for p in scripts.iterdir()] == ["main.lua"], "expected only main.lua")
+        reference = "{CUR_SKILL_DIR}/scripts/main.lua"
+        source = lua_text(scripts / "main.lua")
     doc = read_text(path / "SKILL.md", 8192)
     header, separator, body = doc.partition("\n---\n")
     references = re.findall(r"\{CUR_SKILL_DIR\}[/\\A-Za-z0-9_.-]*", body)
     require(header.startswith("---\n") and separator and
             len(re.findall(r"^ {0,3}#[ \t]+\S.*$", body, re.M)) == 1
-            and set(references) == {"{CUR_SKILL_DIR}/scripts/main.lua"} and ".." not in body,
+            and set(references) == {reference} and ".." not in body,
             "expected JSON frontmatter, one title and local script reference")
     meta = json.loads(header[4:], object_pairs_hook=unique_object)
     require(isinstance(meta, dict) and set(meta) == {"name", "description", "realtime"}
@@ -113,8 +163,7 @@ def package(path):
             and all(isinstance(key, str) and key in props for key in required)
             and len(required) == len(set(required)), "invalid properties or required keys")
     params = [parameter(k, v, k in required) for k, v in props.items()]
-    source = read_text(scripts / "main.lua", 4096)
-    require(source.strip() and not source.startswith(("\x1b", "\ufeff")), "expected Lua text")
+    require(not module or not rt.get("allow_light"), "calculator cannot control lights")
     item = {"name": "skill_" + path.name, "description": meta["description"]}
     row = (f'    {{.name = {literal(item["name"])}, .source = {literal(source)}, '
            f'.allow_light = {compact(rt.get("allow_light", False))}, .count = {len(props)}')
@@ -123,9 +172,14 @@ def package(path):
     return item, schema, row + "},"
 
 
-def generate(root):
+def generate(root, files=None):
     check_path(root, directory=True)
+    if files is None:
+        files = default_files()
     paths = sorted(root.iterdir())
+    if root.resolve() == Path(__file__).resolve().with_name("skills"):
+        missing = DEFAULT_SCRIPTS.keys() - {path.name for path in paths}
+        require(not missing, f"missing default skills: {sorted(missing)}")
     require(1 <= len(paths) <= 16, "expected 1..16 skills")
     functions = [{
         "name": "list_skills",
@@ -136,7 +190,7 @@ def generate(root):
     catalog, rows = [], ['    {.name = "list_skills"},']
     for path in paths:
         try:
-            item, schema, row = package(path)
+            item, schema, row = package(path, files)
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
         functions.append(dict(item, parameters=schema))
@@ -154,19 +208,37 @@ def generate(root):
     ])
 
 
+def defaults_header(files):
+    rows = [f"    {{{literal(name)}, {literal(text)}}}," for name, text in files.items()]
+    return "\n".join([
+        "// Generated by pack_skills.py. Do not edit.",
+        "#ifndef QR_LUA_DEFAULTS_H",
+        "#define QR_LUA_DEFAULTS_H",
+        "typedef struct { const char *path; const char *source; } qr_default_file_t;",
+        "static const qr_default_file_t qr_lua_defaults[] = {", *rows, "};",
+        "#endif", "",
+    ])
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_dir", type=Path)
     parser.add_argument("output_header", type=Path)
     cli = parser.parse_args()
     try:
-        bundle = generate(cli.input_dir)
+        files = default_files()
+        bundle = generate(cli.input_dir, files)
         output = cli.output_header
-        require(cli.input_dir.resolve() not in output.resolve().parents,
-                "output must be outside skills")
+        defaults = output.with_name("qr_lua_defaults.h")
+        require(output.resolve() != defaults.resolve(), "duplicate output paths")
+        for header in (output, defaults):
+            require(cli.input_dir.resolve() not in header.resolve().parents
+                    and SCRIPTS_ROOT.resolve() not in header.resolve().parents,
+                    "output must be outside skills and scripts")
+            if header.exists() or header.is_symlink():
+                check_path(header)
         output.parent.mkdir(parents=True, exist_ok=True)
-        if output.exists() or output.is_symlink():
-            check_path(output)
+        defaults.write_bytes(defaults_header(files).encode("ascii"))
         output.write_bytes(bundle.encode("ascii"))
     except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))

@@ -18,15 +18,20 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
         set(skill_dir "${CMAKE_CURRENT_SOURCE_DIR}/lua/skills")
         set(skill_packer "${CMAKE_CURRENT_SOURCE_DIR}/lua/pack_skills.py")
         set(skill_header "${CMAKE_CURRENT_BINARY_DIR}/qr_skill_bundle.h")
+        set(default_header "${CMAKE_CURRENT_BINARY_DIR}/qr_lua_defaults.h")
+        set(default_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../fatfs_image/storage/scripts")
         file(GLOB_RECURSE skill_files CONFIGURE_DEPENDS "${skill_dir}/*")
+        file(GLOB default_files CONFIGURE_DEPENDS
+             "${default_dir}/espclaw_*.lua" "${default_dir}/lib/espclaw_*/init.lua")
         # Removing a file must invalidate the bundle even with no newer inputs.
         set(skill_list "${CMAKE_CURRENT_BINARY_DIR}/qr_skill_inputs.txt")
-        file(GENERATE OUTPUT "${skill_list}" CONTENT "${skill_files}")
-        add_custom_command(OUTPUT "${skill_header}"
+        file(GENERATE OUTPUT "${skill_list}" CONTENT "${skill_files};${default_files}")
+        add_custom_command(OUTPUT "${skill_header}" "${default_header}"
             COMMAND "${python}" -B "${skill_packer}" "${skill_dir}" "${skill_header}"
-            DEPENDS "${skill_packer}" "${skill_list}" ${skill_files}
+            DEPENDS "${skill_packer}" "${skill_list}" ${skill_files} ${default_files}
             VERBATIM)
-        target_sources(${COMPONENT_LIB} PRIVATE "lua/qr_lua.c" "lua/qr_skills.c" "${skill_header}")
+        target_sources(${COMPONENT_LIB} PRIVATE "lua/qr_lua.c" "lua/qr_skills.c" "lua/qr_script_store.c"
+                       "${skill_header}" "${default_header}")
         target_compile_definitions(${COMPONENT_LIB} PRIVATE QR_SCRIPT_SKILLS=1)
         target_include_directories(${COMPONENT_LIB} PRIVATE "lua" "${CMAKE_CURRENT_BINARY_DIR}")
     endif()

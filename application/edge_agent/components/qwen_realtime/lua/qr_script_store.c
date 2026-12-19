@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: Apache-2.0
+#if !defined(_WIN32) && !defined(ESP_PLATFORM) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "qr_script_store.h"
+#include "qr_lua_defaults.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#endif
+
+#ifdef ESP_PLATFORM
+enum { PATH_CAP = 128 }; // claw_paths root <= 31, scripts, lib, stem, init.lua, staging suffix.
+#else
+enum { PATH_CAP = 512 };
+#endif
+typedef enum { ABSENT, DIRECTORY, REGULAR, OTHER } kind_t;
+
+static kind_t kind(const char *path)
+{
+#ifdef _WIN32
+    DWORD flags = GetFileAttributesA(path);
+    if (flags == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? ABSENT : OTHER;
+    }
+    if (flags & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) return OTHER;
+    return flags & FILE_ATTRIBUTE_DIRECTORY ? DIRECTORY : REGULAR;
+#else
+    struct stat st;
+#ifdef ESP_PLATFORM
+    // The S31 FAT backend has no symbolic links or lstat.
+    int rc = stat(path, &st);
+#else
+    int rc = lstat(path, &st);
+#endif
+    if (rc != 0) return errno == ENOENT ? ABSENT : OTHER;
+    return S_ISDIR(st.st_mode) ? DIRECTORY : S_ISREG(st.st_mode) ? REGULAR : OTHER;
+#endif
+}
+
+static bool directory(const char *path, bool create)
+{
+    kind_t k = kind(path);
+    if (!create || k != ABSENT) return k == DIRECTORY;
+#ifdef _WIN32
+    return _mkdir(path) == 0;
+#else
+    return mkdir(path, 0700) == 0;
+#endif
+}
+
+static bool root_ok(const char *root, bool create)
+{
+    if (!root || !*root || strlen(root) + QR_SCRIPT_NAME_MAX + 24 >= PATH_CAP) return false;
+#ifdef _WIN32
+    if (root[1] != ':' || (root[2] != '\\' && root[2] != '/')) return false;
+    size_t start = 3;
+#else
+    if (root[0] != '/') return false;
+    size_t start = 1;
+#endif
+    // Check ancestors as well as the leaf on hosts supporting links.
+    char path[PATH_CAP];
+    strcpy(path, root);
+    for (size_t i = start;; ++i) {
+        if (path[i] && path[i] != '/' && path[i] != '\\') continue;
+        char sep = path[i];
+        path[i] = 0;
+        if (start == i || !strcmp(path + start, ".") || !strcmp(path + start, "..")) return false;
+        if (!sep) return directory(path, create);
+#ifndef ESP_PLATFORM
+        if (!directory(path, false)) return false;
+#endif
+        path[i] = sep;
+        start = i + 1;
+    }
+}
+
+static bool valid_stem(const char *s)
+{
+    if (!s || *s < 'a' || *s > 'z') return false;
+    for (size_t i = 1; s[i]; ++i) {
+        if (i >= QR_SCRIPT_NAME_MAX) return false;
+        if (s[i] != '_' && !(s[i] >= 'a' && s[i] <= 'z') && !(s[i] >= '0' && s[i] <= '9')) return false;
+    }
+    // Keep the same namespace on FAT and Windows hosts.
+    return strcmp(s, "con") && strcmp(s, "nul") && strcmp(s, "prn") && strcmp(s, "aux") &&
+           !(strlen(s) == 4 && (!strncmp(s, "com", 3) || !strncmp(s, "lpt", 3)) &&
+             s[3] >= '0' && s[3] <= '9');
+}
+
+// Caller has validated root, stem and combined capacity.
+static bool resolve(char *path, const char *root, bool library, const char *stem, bool create)
+{
+    strcpy(path, root);
+    if (library) {
+        strcat(path, "/lib");
+        if (!directory(path, create)) return false;
+        strcat(path, "/");
+        strcat(path, stem);
+        if (!directory(path, create)) return false;
+        strcat(path, "/init.lua");
+    } else {
+        strcat(path, "/");
+        strcat(path, stem);
+        strcat(path, ".lua");
+    }
+    return true;
+}
+
+// UTF-8 text only. Reject binary chunks, C0 controls except whitespace and blank sources.
+static bool valid_source(const char *source, size_t n)
+{
+    if (!source || !n || n > QR_SCRIPT_MAX) return false;
+    const unsigned char *s = (const unsigned char *)source;
+    bool content = false;
+    for (size_t i = 0; i < n;) {
+        unsigned c = s[i++];
+        if (c == '\t' || c == '\r' || c == '\n' || c == ' ') continue;
+        if (c < 32 || c == 127) return false;
+        if (c >= 128) {
+            if (c < 0xc2 || c > 0xf4) return false;
+            unsigned tail = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+            if (n - i < tail) return false;
+            c &= 0x3f >> tail;
+            for (unsigned j = 0; j < tail; ++j) {
+                if ((s[i] & 0xc0) != 0x80) return false;
+                c = (c << 6) | (s[i++] & 0x3f);
+            }
+            if ((tail == 2 && c < 0x800) || (tail == 3 && c < 0x10000) ||
+                (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff || c == 0xfeff) return false;
+        }
+        content = true;
+    }
+    return content;
+}
+
+static const char *publish(const char *path, const char *source, size_t length)
+{
+    char tmp[PATH_CAP];
+    int fd = -1;
+    // Never reuse or remove an existing staging file left by an interrupted write.
+    for (unsigned i = 0; i < 16; ++i) {
+        int n = snprintf(tmp, sizeof(tmp), "%s.tmp%u", path, i);
+        if (n < 0 || (size_t)n >= sizeof(tmp)) return "invalid_path";
+#ifdef _WIN32
+        fd = _open(tmp, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+#endif
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) return "write_failed";
+#ifdef _WIN32
+    bool ok = _write(fd, source, (unsigned)length) == (int)length && _commit(fd) == 0;
+    if (_close(fd)) ok = false;
+#else
+    bool ok = write(fd, source, length) == (ssize_t)length && fsync(fd) == 0;
+    if (close(fd)) ok = false;
+#endif
+#ifdef _WIN32
+    if (ok && MoveFileA(tmp, path)) return NULL;
+#elif defined(ESP_PLATFORM)
+    // FatFs f_rename refuses to replace an existing destination.
+    if (ok && rename(tmp, path) == 0) return NULL;
+#else
+    // POSIX rename replaces the destination. Publish with a non-replacing link.
+    if (ok && link(tmp, path) == 0) {
+        unlink(tmp);
+        return NULL;
+    }
+#endif
+    remove(tmp);
+    return "write_failed";
+}
+
+static bool parse_name(const char *entry, bool library, char *stem)
+{
+    size_t n = strlen(entry);
+    if (!library) {
+        if (n <= 4 || strcmp(entry + n - 4, ".lua")) return false;
+        n -= 4;
+    }
+    if (n > QR_SCRIPT_NAME_MAX) return false;
+    memcpy(stem, entry, n);
+    stem[n] = 0;
+    return valid_stem(stem);
+}
+
+const char *qr_script_seed(const char *root)
+{
+    if (!root_ok(root, true)) return "invalid_root";
+    for (size_t i = 0; i < sizeof(qr_lua_defaults) / sizeof(qr_lua_defaults[0]); ++i) {
+        const qr_default_file_t *f = &qr_lua_defaults[i];
+        bool library = !strncmp(f->path, "lib/", 4);
+        char stem[QR_SCRIPT_NAME_MAX + 1], path[PATH_CAP];
+        if (library) {
+            const char *start = f->path + 4, *slash = strchr(start, '/');
+            if (!slash || strcmp(slash, "/init.lua") || slash - start > QR_SCRIPT_NAME_MAX) return "invalid_default";
+            memcpy(stem, start, (size_t)(slash - start));
+            stem[slash - start] = 0;
+            if (!valid_stem(stem)) return "invalid_default";
+        } else if (!parse_name(f->path, false, stem)) return "invalid_default";
+        if (!resolve(path, root, library, stem, true)) return "invalid_path";
+        kind_t k = kind(path);
+        if (k == REGULAR) continue;
+        if (k != ABSENT) return "invalid_path";
+        size_t n = strlen(f->source);
+        if (!valid_source(f->source, n)) return "invalid_default";
+        const char *err = publish(path, f->source, n);
+        if (err) return err;
+    }
+    return NULL;
+}
+
+const char *qr_script_save(const char *root, bool library, const char *stem,
+                           const char *source, size_t length)
+{
+    if (!valid_stem(stem)) return "invalid_name";
+    if (!strncmp(stem, "espclaw_", 8)) return "reserved";
+    if (!valid_source(source, length)) return "invalid_source";
+    if (!root_ok(root, true)) return "invalid_root";
+    char path[PATH_CAP];
+    if (!resolve(path, root, library, stem, true)) return "invalid_path";
+    if (kind(path) != ABSENT) return "exists";
+    return publish(path, source, length);
+}
+
+const char *qr_script_list(const char *root, qr_script_visit_t visit, void *ctx)
+{
+    if (!visit) return "invalid_args";
+    if (!root_ok(root, false)) return "invalid_root";
+    for (int library = 0; library <= 1; ++library) {
+        char path[PATH_CAP], stem[QR_SCRIPT_NAME_MAX + 1];
+        strcpy(path, root);
+        if (library) strcat(path, "/lib");
+        if (library && kind(path) == ABSENT) continue;
+        if (!directory(path, false)) return "invalid_path";
+        DIR *dir = opendir(path);
+        if (!dir) return "read_failed";
+        const char *err = NULL;
+        for (;;) {
+            errno = 0;
+            struct dirent *entry = readdir(dir);
+            if (!entry) {
+#ifdef _WIN32
+                // MinGW _findnext uses ENOENT at the end of the search.
+                if (errno && errno != ENOENT) err = "read_failed";
+#else
+                if (errno) err = "read_failed";
+#endif
+                break;
+            }
+            if (!parse_name(entry->d_name, library, stem) ||
+                !resolve(path, root, library, stem, false) || kind(path) != REGULAR) continue;
+            if (!visit(library, stem, ctx)) {
+                err = "cancelled";
+                break;
+            }
+        }
+        if (closedir(dir) && !err) err = "read_failed";
+        if (err) return err;
+    }
+    return NULL;
+}
