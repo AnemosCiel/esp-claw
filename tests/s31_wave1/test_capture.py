@@ -151,7 +151,19 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(FakePort(lines).run()["failures"], [failed])
         lines = "\n".join(fixture("xip")).replace("xip_ro=1", "xip_ro=0").splitlines()
         self.assertEqual(FakePort(lines).run("xip")["failures"], ["proof"])
-        self.assertEqual(FakePort(fixture(), 1000000001).run()["failures"], ["kill.host"])
+
+    def test_kill_host_includes_board_time(self):
+        for board_us, elapsed_ns, expected in [
+            (1161, 0, False), (0, 0, False), (1161, 1160000, False),
+            (1161, 1161000, True), (1161, 1900000, True),
+            (1161, 1000000000, True), (1161, 1000000001, False),
+        ]:
+            with self.subTest(board_us=board_us, elapsed_ns=elapsed_ns):
+                lines = [line.replace("board_us=200000", f"board_us={board_us}") for line in fixture()]
+                report = FakePort(lines, elapsed_ns).run()
+                self.assertTrue(report["checks"]["kill.board"])
+                self.assertEqual(report["failures"], [] if expected else ["kill.host"])
+                self.assertEqual(report["ok"], expected)
 
     def test_scratch_requires_one_success_before_done(self):
         prefix = fixture()[:-2]

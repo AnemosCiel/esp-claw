@@ -187,7 +187,8 @@ def summarize(variant, records, host_us=None, error=None):
     kill = one("KILL")
     checks["kill.board"] = bool(kill and kill["ok"] and 0 <= kill["board_us"] <= 200000
                                 and kill["closed"] == 5 and not kill["queued"] and not kill["timers"])
-    checks["kill.host"] = bool(one("KILL_READY") and host_us is not None and 0 <= host_us <= 1000000)
+    checks["kill.host"] = bool(one("KILL_READY") and kill and host_us is not None
+                               and 0 < host_us <= 1000000 and 0 <= kill["board_us"] <= host_us)
     cfg = one("AUDIO_CFG")
     checks["audio.config"] = bool(cfg and not rows("AUDIO_START") and
         [cfg[k] for k in "rate frames desc queue ref_ms tx_lag_blk ref_lag_blk pa".split()]
@@ -249,7 +250,7 @@ def summarize(variant, records, host_us=None, error=None):
             "ok": all(checks.values())}
 
 
-def receive(port, variant, clock=time.monotonic_ns):
+def receive(port, variant, clock=time.perf_counter_ns):
     """The only permitted transmissions are HELLO, one nonce-bound RUN and one kill-all."""
     records = []
     host_us = None
