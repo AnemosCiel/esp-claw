@@ -44,7 +44,7 @@ endif()
 
 set(http_server_private_requires qwen_realtime)
 if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME)
-    list(APPEND http_server_private_requires esp_https_server mbedtls nvs_flash wifi_manager)
+    list(APPEND http_server_private_requires esp_https_server mbedtls nvs_flash wifi_manager s31_json)
 endif()
 if(CONFIG_QWEN_REALTIME)
     list(APPEND http_server_srcs "http_server_qwen_api.c" "http_server_qwen_tls.c")

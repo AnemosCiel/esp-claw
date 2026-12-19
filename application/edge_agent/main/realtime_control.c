@@ -3,45 +3,12 @@
 
 #include <stdio.h>
 #include <string.h>
-#include "cJSON.h"
+#include "s31_json.h"
 
 static bool identifier(const char *value)
 {
     static const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:";
     return value && *value && strlen(value) <= 48 && !value[strspn(value, allowed)];
-}
-
-// Bound cJSON recursion and allocation before parsing. The v1 envelope has
-// exactly one number (the integer version), all other values are ASCII strings,
-// objects or the parts array. Reject escaped NUL before C string conversion.
-static bool envelope(const char *line)
-{
-    int depth = 0, separators = 0;
-    bool quoted = false;
-    for (const char *p = line; *p; ++p) {
-        if (*p == '"') quoted = !quoted;
-        else if (quoted) {
-            if ((unsigned char)*p < 32 || (unsigned char)*p >= 127) return false;
-            if (*p == '\\') {
-                if (!*++p) return false;
-                if (*p == 'u') {
-                    if (strspn(p + 1, "0123456789abcdefABCDEF") < 4 ||
-                        !strncmp(p + 1, "0000", 4)) return false;
-                    p += 4;
-                }
-            }
-        } else if (*p == '{' || *p == '[') {
-            if (++depth > 3) return false;
-        } else if (*p == '}' || *p == ']') {
-            if (--depth < 0) return false;
-        } else if (*p == ',') {
-            if (++separators > 32) return false;
-        } else if (*p >= '0' && *p <= '9') {
-            if (*p == '0' && p[1] >= '0' && p[1] <= '9') return false;
-            p += strspn(p, "0123456789") - 1;
-        } else if (!strchr(" \t:\r", *p)) return false;
-    }
-    return !quoted && !depth;
 }
 
 static bool valid_utf8(const unsigned char *p)
@@ -115,6 +82,8 @@ static const char *dispatch(control_session_t *s, const cJSON *request, const ch
     if (cJSON_GetArraySize(params) != 1 ||
         !decode_parts(cJSON_GetObjectItemCaseSensitive(params, "parts"), s->input))
         return "INVALID_PARAMS";
+    if (s->transport == CONTROL_USB && s->ops.runtime &&
+        s->ops.runtime(s->input, result, cap)) return NULL;
     if (s->ops.lock && !s->ops.lock()) return "BUSY";
     const char *err = lua_command(&s->upload, s->input, s->ops.workspace, result, cap);
     if (s->ops.unlock) s->ops.unlock();
@@ -125,8 +94,9 @@ static const char *dispatch(control_session_t *s, const cJSON *request, const ch
 static bool respond(control_session_t *s)
 {
     s->input[s->used] = 0;
-    cJSON *request = !s->discard && envelope(s->input) ?
-                     cJSON_ParseWithOpts(s->input, NULL, true) : NULL;
+    bool duplicate = false;
+    cJSON *request = s->discard ? NULL :
+                     s31_json_parse_uint(s->input, s->used, CONTROL_REQUEST_MAX, 3, 36, &duplicate);
     const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(request, "request_id"));
     if (!identifier(id)) id = NULL;
     char *out = s->output;
@@ -135,7 +105,7 @@ static bool respond(control_session_t *s)
     static const char ok[] = "\"ok\":true,\"result\":";
     strcpy(out + start, ok);
     size_t prefix = start + sizeof(ok) - 1;
-    const char *error = s->discard ? s->discard :
+    const char *error = s->discard ? s->discard : duplicate ? "INVALID_REQUEST" :
         dispatch(s, request, id, out + prefix, CONTROL_RESPONSE_MAX - prefix);
     cJSON_Delete(request);
     if (error) {

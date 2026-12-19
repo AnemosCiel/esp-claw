@@ -12,13 +12,8 @@
 #define QR_OUTPUT_HZ 24000u
 enum { QR_MESSAGE_MAX = 64 * 1024, QR_CALL_LIMIT = 4, QR_ID_CAP = 96 };
 
-// RX reuses the outbound update buffer for tool replies after setup.
-// Budget for the double-encoded profile, instructions and optional tools.
-#ifdef QR_SCRIPT_SKILLS
-enum { QR_UPDATE_CAP = 8192 + 4096 + 512 }; // Tool schemas and persona guidance.
-#else
-enum { QR_UPDATE_CAP = 8192 };
-#endif
+// PSRAM scratch for the double-encoded profile, guidance and tool schemas.
+enum { QR_UPDATE_CAP = 24 * 1024 };
 
 // Owned by RX across WSS reconnects. Nothing except a local wake can reopen it.
 typedef struct {
@@ -72,6 +67,7 @@ typedef struct {
     unsigned output_hz;
     bool updated;
     bool awaiting_reply;
+    bool voice_pending; // A consumed tool batch has not requested its continuation yet.
     bool wake_response; // Manual response.create while the real mic is still gated.
     bool silent_wake; // Pending or active cache refresh, never a foreground reply.
     bool retired_create; // Cancel crossed an unacknowledged manual request.
@@ -96,7 +92,9 @@ typedef struct {
     bool tools_allowed;
 #ifdef QR_SCRIPT_SKILLS
     bool skill_authorized; // Fresh, identified VAD pair, independent of ASR timing.
-    char *tool_scratch; // RX-owned QR_UPDATE_CAP bytes, reused after session setup.
+#ifndef ESP_PLATFORM
+    char *tool_scratch; // Legacy source compatibility for the synchronous harness.
+#endif
 #endif
     char response_id[QR_ID_CAP];
     char recent_responses[8][QR_ID_CAP];
@@ -104,7 +102,8 @@ typedef struct {
     qr_call_t calls[QR_CALL_LIMIT];
     unsigned call_count;
     // Preserve IDs across turns but never across a new authenticated session.
-    char seen[32][QR_ID_CAP];
+    char seen[16][QR_ID_CAP];
+    uint32_t call_history[256];
     unsigned next_id;
 } qr_session_t;
 
@@ -117,6 +116,7 @@ typedef enum {
 typedef struct {
     enum { QR_STOP_NONE, QR_STOP_CANCELLED, QR_STOP_INCOMPLETE } server_stop;
     const char *stop_reason; // Fixed local label, never a server string.
+    bool revoke_tools; // The server withdrew this input or completed response.
     bool greeting; // QR_BEGIN sourced by the one manual wake request.
     bool silent; // This response event belongs to the refresh, including its terminal event.
     void *root;
@@ -137,6 +137,27 @@ void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool listening, int64_t n
 /* Invalidate a reply and its staged commands. True authorizes one cancel request. */
 bool qr_session_interrupt(qr_session_t *s);
 
-/* Consume a QR_TOOLS batch exactly once. A QR_SLEEP never waits for a network reply. */
+// Immutable, pointer-free snapshot handed to the voice worker.
+typedef struct {
+    qr_call_t calls[QR_CALL_LIMIT];
+    unsigned count;
+    bool authorized;
+} qr_tool_batch_t;
+
+#ifdef QR_SCRIPT_SKILLS
+enum { QR_RESULT_CAP = QR_SKILL_OUTPUT_CAP };
+#else
+enum { QR_RESULT_CAP = 96 };
+#endif
+enum { QR_REPLY_CAP = 6 * QR_RESULT_CAP + QR_ID_CAP + 128 };
+bool qr_tools_take(qr_session_t *s, qr_tool_batch_t *batch);
+// The return value means a successful built-in light, for follow-up timing only.
+bool qr_tool_run(const qr_call_t *call, bool authorized, bool (*light)(uint8_t, uint8_t, uint8_t),
+                 char result[QR_RESULT_CAP]);
+size_t qr_tool_encode(const qr_call_t *call, const char *result, char *reply, size_t cap);
+
+#ifndef ESP_PLATFORM
+// Synchronous regression harness. Production uses the voice and TX workers.
 bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t),
                        bool (*send)(void *, const char *, size_t), void *ctx);
+#endif

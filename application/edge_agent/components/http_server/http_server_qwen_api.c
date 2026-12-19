@@ -4,8 +4,11 @@
 #include "qr_diag.h"
 #include "qr_profile.h"
 #include "qwen_realtime.h"
+#include "s31_json.h"
 #include "wifi_manager.h"
 
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,40 +138,6 @@ static bool is_json_type(char *type)
     return strcasecmp(type, "charset=utf-8") == 0 || strcasecmp(type, "charset=\"utf-8\"") == 0;
 }
 
-/* Only profile saves can have a second object (styles). Count all opening
- * braces before cJSON parsing, ignoring brackets inside quoted values. */
-static bool bounded_settings(const char *buf, unsigned max_objects)
-{
-    bool quoted = false;
-    unsigned objects = 0;
-    for (const char *p = buf; *p; ++p) {
-        if (*p == '"') {
-            quoted = !quoted;
-        } else if (quoted && *p == '\\') {
-            ++p;
-            /* cJSON can also decode malformed hex escapes to NUL. */
-            if (!*p || (*p == 'u' && (strspn(p + 1, "0123456789abcdefABCDEF") < 4 ||
-                                      !strncmp(p + 1, "0000", 4)))) {
-                return false;
-            }
-        } else if (quoted && (unsigned char)*p < 0x20) {
-            return false;
-        } else if (!quoted && *p >= '0' && *p <= '9') {
-            /* Only slot/revision are numeric. Reject noncanonical values
-             * before cJSON can round a fraction or underflow it to zero. */
-            size_t digits = strspn(p, "0123456789");
-            if (digits > 10 || (digits > 1 && *p == '0') || !strchr(" \t\r\n,}", p[digits])) return false;
-            p += digits - 1;
-        } else if (!quoted && (*p == '-' || ((unsigned char)*p < 0x20 && !strchr("\t\r\n", *p)))) {
-            return false;
-        } else if (!quoted && (*p == '[' || *p == '{')) {
-            if (*p == '[' || ++objects > max_objects) {
-                return false;
-            }
-        }
-    }
-    return objects && !quoted;
-}
 
 static void wipe_values(cJSON *root)
 {
@@ -187,7 +156,7 @@ static void free_settings(cJSON *root)
     cJSON_Delete(root);
 }
 
-static cJSON *receive_settings(httpd_req_t *req, size_t max_size, unsigned max_objects)
+static cJSON *receive_settings(httpd_req_t *req, size_t max_size, unsigned max_depth)
 {
     char type[40];
     if (req->content_len == 0 || req->content_len > max_size ||
@@ -207,11 +176,10 @@ static cJSON *receive_settings(httpd_req_t *req, size_t max_size, unsigned max_o
         }
         offset += (size_t)n;
     }
-    /* Reject NULs (raw or escaped) that would silently truncate a field. */
-    cJSON *root = NULL;
-    if (offset == req->content_len && strlen(buf) == offset && bounded_settings(buf, max_objects)) {
-        root = cJSON_ParseWithOpts(buf, NULL, true);
-    }
+    /* Only slot and revision use JSON numbers. Reject rounded fractions
+     * and exponents before conversion. Field types are checked by the route. */
+    cJSON *root = offset == req->content_len ?
+                  s31_json_parse_uint(buf, offset, max_size, max_depth, 24, NULL) : NULL;
     wipe(buf, req->content_len);
     free(buf);
     return root;
@@ -435,7 +403,11 @@ static bool scan_allowed(void)
            (status.ap_active || status.wifi_connected) && service_idle();
 }
 
-static const char *const memory_keys[QR_MEMORY_COUNT] = {"memory1", "memory2", "memory3", "memory4"};
+/* The shipped page edits four fields. Overlay them on the loaded revision
+ * so a legacy save cannot clear or disclose the other six DATA entries. */
+enum { PAGE_MEMORIES = 4 };
+_Static_assert(PAGE_MEMORIES <= QR_MEMORY_COUNT, "Legacy form requires four memories");
+static const char *const memory_keys[PAGE_MEMORIES] = {"memory1", "memory2", "memory3", "memory4"};
 
 static bool unsigned_field(const cJSON *item, uint32_t max)
 {
@@ -447,7 +419,10 @@ static bool unsigned_field(const cJSON *item, uint32_t max)
  * to the previously selected person, including during an activation. */
 static bool person_field(cJSON *body, const char *key, char *field, size_t size)
 {
-    if (field) return read_field(body, key, field, size);
+    if (field) {
+        memset(field, 0, size);
+        return read_field(body, key, field, size);
+    }
     const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, key));
     return value && !*value;
 }
@@ -456,8 +431,20 @@ static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned
 {
     const cJSON *revision = cJSON_GetObjectItemCaseSensitive(body, "revision");
     const cJSON *activate = cJSON_GetObjectItemCaseSensitive(body, "activate");
-    if (!unsigned_field(revision, UINT32_MAX) || !cJSON_IsBool(activate)) return QR_PROFILE_INVALID;
-    if ((uint32_t)revision->valuedouble != p->revision) return QR_PROFILE_CONFLICT;
+    if (!cJSON_IsBool(activate)) return QR_PROFILE_INVALID;
+    if (unsigned_field(revision, UINT32_MAX)) {
+        if ((uint32_t)revision->valuedouble != p->revision) return QR_PROFILE_CONFLICT;
+    } else {
+        /* QRP1 revisions fit in uint32_t. Never round a DATA revision
+         * through a JSON double or accept a prefix of its decimal string. */
+        const char *rev = cJSON_GetStringValue(revision);
+        if (!rev || *rev < '1' || *rev > '9' || strlen(rev) > 20 ||
+            rev[strspn(rev, "0123456789")]) return QR_PROFILE_INVALID;
+        uint64_t stored = p->revision;
+        char current[21];
+        snprintf(current, sizeof(current), "%" PRIu64, stored);
+        if (stored <= UINT32_MAX || strcmp(rev, current)) return QR_PROFILE_CONFLICT;
+    }
     /* Older clients submit only soul and person fields. The optional object
      * replaces all three supplements together, including explicit clears. */
     cJSON *styles = cJSON_GetObjectItemCaseSensitive(body, "styles");
@@ -472,13 +459,12 @@ static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned
     }
     qr_person_t *person = slot ? &p->people[slot - 1] : NULL;
     memset(p->soul, 0, sizeof(p->soul));
-    if (person) memset(person, 0, sizeof(*person));
     if (!read_field(body, "soul", p->soul, sizeof(p->soul)) ||
         !person_field(body, "relation", person ? person->relation : NULL, sizeof(person->relation)) ||
         !person_field(body, "care", person ? person->care : NULL, sizeof(person->care))) {
         return QR_PROFILE_INVALID;
     }
-    for (unsigned i = 0; i < QR_MEMORY_COUNT; ++i) {
+    for (unsigned i = 0; i < PAGE_MEMORIES; ++i) {
         if (!person_field(body, memory_keys[i], person ? person->memories[i] : NULL, sizeof(person->memories[i]))) {
             return QR_PROFILE_INVALID;
         }
@@ -495,9 +481,13 @@ static cJSON *profile_reply(const qr_profile_t *p, unsigned slot)
 {
     const qr_person_t *person = slot ? &p->people[slot - 1] : NULL;
     cJSON *reply = cJSON_CreateObject();
+    uint64_t stored = p->revision;
+    char revision[21];
+    snprintf(revision, sizeof(revision), "%" PRIu64, stored);
     bool ok = reply && cJSON_AddNumberToObject(reply, "slot", slot) &&
               cJSON_AddNumberToObject(reply, "active", p->active) &&
-              cJSON_AddNumberToObject(reply, "revision", p->revision) &&
+              (stored <= UINT32_MAX ? cJSON_AddNumberToObject(reply, "revision", stored) :
+                                      cJSON_AddStringToObject(reply, "revision", revision)) &&
               cJSON_AddStringToObject(reply, "soul", p->soul) &&
               cJSON_AddStringToObject(reply, "relation", person ? person->relation : "") &&
               cJSON_AddStringToObject(reply, "care", person ? person->care : "");
@@ -506,7 +496,7 @@ static cJSON *profile_reply(const qr_profile_t *p, unsigned slot)
     for (unsigned i = 0; ok && i < QR_STYLE_COUNT; ++i) {
         ok = cJSON_AddStringToObject(styles, qr_style_voices[i], p->styles[i]) != NULL;
     }
-    for (unsigned i = 0; ok && i < QR_MEMORY_COUNT; ++i) {
+    for (unsigned i = 0; ok && i < PAGE_MEMORIES; ++i) {
         ok = cJSON_AddStringToObject(reply, memory_keys[i], person ? person->memories[i] : "") != NULL;
     }
     if (ok) return reply;
@@ -516,9 +506,9 @@ static cJSON *profile_reply(const qr_profile_t *p, unsigned slot)
 
 static esp_err_t profile_handler(httpd_req_t *req)
 {
-    /* Compact JSON with a 10-digit revision and all 1128 text bytes escaped
-     * as quotes or backslashes occupies at most 2444 bytes. */
-    cJSON *body = receive_settings(req, 2560, 2);
+    /* Accommodate all four 128-byte values, doubled visible escapes,
+     * and a decimal uint64 revision with its enclosing quotes. */
+    cJSON *body = receive_settings(req, 2816, 2);
     if (!cJSON_IsObject(body)) {
         free_settings(body);
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid profile request");
@@ -530,7 +520,7 @@ static esp_err_t profile_handler(httpd_req_t *req)
     /* Requiring every field and the exact count also rejects duplicate keys. */
     if (!op || (!save && strcmp(op, "read")) ||
         ((save || index) && !unsigned_field(index, QR_PROFILE_COUNT)) ||
-        cJSON_GetArraySize(body) != (save ? 7 + QR_MEMORY_COUNT + !!styles : (index ? 2 : 1))) {
+        cJSON_GetArraySize(body) != (save ? 7 + PAGE_MEMORIES + !!styles : (index ? 2 : 1))) {
         free_settings(body);
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid profile request");
     }

@@ -12,7 +12,9 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "realtime_control_platform.h"
+#include "s31_runtime.h"
 
 static int usb_fd;
 
@@ -41,7 +43,10 @@ static void cli_worker(void *arg)
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
-        if (!active) active = s31_control_open(session, CONTROL_USB, true, send_line, NULL);
+        if (!active) {
+            active = s31_control_open(session, CONTROL_USB, true, send_line, NULL);
+            if (active) session->ops.runtime = s31_runtime_command;
+        }
         if (active) active = control_feed(session, &c, 1, now);
     }
 }
@@ -53,9 +58,10 @@ void realtime_lua_cli_start(void)
     // reads poll the FIFO directly and return EWOULDBLOCK when empty.
     usb_fd = open("/dev/secondary", O_RDWR);
     control_session_t *session = heap_caps_calloc(1, sizeof(*session), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    // FAT writes require an internal stack. No storage access before a request.
+    // Registration compiles on this stack. DATA writes run on store's internal stack.
     if (usb_fd >= 0 && session &&
-        xTaskCreate(cli_worker, "control_usb", 6144, session, 1, NULL) == pdPASS) return;
+        xTaskCreatePinnedToCoreWithCaps(cli_worker, "ctrl_cmd", 32768, session, 3, NULL, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) return;
     free(session);
     if (usb_fd >= 0) close(usb_fd);
     ESP_LOGW("lua_files", "Local USB file commands unavailable");

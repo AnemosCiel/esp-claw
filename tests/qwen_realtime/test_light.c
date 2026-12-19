@@ -3,6 +3,11 @@
 #include <stdio.h>
 #include <string.h>
 #include "qr_light.h"
+#include "include/qr_output.h"
+#include "../../application/edge_agent/components/board_profile/include/board_profile.h"
+#include "../../application/edge_agent/components/engine/include/engine.h"
+
+#define CONFIG_QWEN_REALTIME_ONLY 1
 
 #ifdef NDEBUG
 #error "Light tests require assertions"
@@ -35,10 +40,34 @@ static periph_rmt_handle_t handle;
 static unsigned checks, refs, encoders, disables, waits;
 static bool conflict, no_mem, occupied, tx_error, timeout, stop_error;
 static rmt_symbol_word_t frame_copy[25];
+static uint32_t phase = 2, voice, attempted;
+static unsigned begins, ends, config_reads;
+static bool active, kill_on_tx, kill_on_setup;
+
+uint32_t engine_voice_epoch(void) { return voice; }
+uint32_t engine_epoch(void) { return phase; }
+bool engine_epoch_valid(uint32_t epoch) { return epoch && epoch == phase && !(epoch & 1u); }
+
+bool engine_output_begin(uint32_t epoch)
+{
+    attempted = epoch;
+    if (!engine_epoch_valid(epoch) || active) return false;
+    ++begins;
+    active = true;
+    return true;
+}
+
+void engine_output_end(void)
+{
+    assert(active);
+    ++ends;
+    active = false;
+}
 
 static int esp_board_manager_get_periph_config(const char *name, void **out)
 {
     assert(!strcmp(name, "rmt_tx"));
+    ++config_reads;
     *out = &board;
     return ESP_OK;
 }
@@ -65,6 +94,7 @@ static int rmt_new_copy_encoder(const rmt_copy_encoder_config_t *cfg, rmt_encode
     if (no_mem) return -1;
     ++encoders;
     *out = &encoder;
+    if (kill_on_setup) ++phase;
     return ESP_OK;
 }
 
@@ -79,6 +109,12 @@ static int rmt_transmit(rmt_channel_handle_t channel, rmt_encoder_handle_t enc,
 {
     assert(channel == &hw && enc == &encoder && size == sizeof(frame_copy));
     assert(tx->flags.queue_nonblocking);
+    if (kill_on_tx) {
+        assert(active);
+        ++phase;
+        kill_on_tx = false;
+    }
+    CHECK(!qr_light_safe_off()); // Never wait on an in-flight transfer.
     CHECK(!qr_light_set(0, 0, 0)); /* Concurrent request must not overwrite data. */
     memcpy(frame_copy, data, size);
     return tx_error ? -1 : ESP_OK;
@@ -116,6 +152,13 @@ static void check_frame(unsigned expected_grb)
 
 int main(void)
 {
+    CHECK(qr_light_safe_off() && !config_reads && !encoders && !refs);
+    phase = 0;
+    CHECK(!qr_light_set(1, 2, 3) && !config_reads);
+    phase = 4;
+    voice = 2;
+    CHECK(!qr_light_set(1, 2, 3) && attempted == 2 && !config_reads);
+    voice = 0;
     board.channel_config.tx.gpio_num = 57;
     CHECK(!qr_light_set(1, 2, 3) && !refs);
     board.channel_config.tx.gpio_num = 60;
@@ -126,7 +169,13 @@ int main(void)
     handle.channel = &hw;
     no_mem = true;
     CHECK(!qr_light_set(1, 2, 3));
+    CHECK(qr_light_safe_off() && !encoders && !waits && !disables);
     no_mem = false;
+    kill_on_setup = true;
+    CHECK(!qr_light_set(1, 2, 3) && phase == 5 && !waits && !disables && !active);
+    CHECK(qr_light_safe_off() && !waits && !disables);
+    kill_on_setup = false;
+    phase = 6;
     occupied = true;
     CHECK(!qr_light_set(1, 2, 3) && !disables);
     occupied = false;
@@ -138,6 +187,7 @@ int main(void)
     timeout = false;
     stop_error = true;
     CHECK(!qr_light_set(1, 2, 3) && disables == 3);
+    CHECK(!qr_light_safe_off() && disables == 4 && waits == 2);
     stop_error = false;
     CHECK(qr_light_set(1, 2, 3));
     check_frame(0x020103);
@@ -146,6 +196,35 @@ int main(void)
     CHECK(qr_light_set(255, 255, 255));
     check_frame(0x404040);
     CHECK(qr_light_set(0, 0, 0));
+    check_frame(0);
+    voice = phase;
+    kill_on_tx = true;
+    CHECK(qr_light_set(1, 2, 3) && !active && phase == 7);
+    CHECK(!qr_light_set(4, 5, 6));
+    check_frame(0x020103);
+    unsigned old_begins = begins;
+    occupied = true;
+    CHECK(!qr_light_safe_off());
+    occupied = false;
+    tx_error = true;
+    CHECK(!qr_light_safe_off());
+    tx_error = false;
+    timeout = true;
+    CHECK(!qr_light_safe_off());
+    timeout = false;
+    stop_error = true;
+    CHECK(!qr_light_safe_off());
+    stop_error = false;
+    CHECK(qr_light_safe_off());
+    check_frame(0);
+    unsigned completed = waits;
+    CHECK(qr_light_safe_off() && waits == completed);
+    CHECK(begins == old_begins && begins == ends && !active);
+    phase = 8;
+    CHECK(!qr_light_set(1, 2, 3) && attempted == 6 && waits == completed);
+    voice = 0;
+    CHECK(qr_light_set(1, 2, 3) && begins == ends && !active);
+    CHECK(qr_light_safe_off());
     check_frame(0);
     CHECK(refs == 1 && encoders == 1);
     printf("light: %u/%u checks PASS\n", checks, checks);

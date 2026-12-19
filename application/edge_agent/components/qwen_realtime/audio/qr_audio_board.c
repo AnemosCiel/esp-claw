@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_audio_board.h"
 
+#include <stdatomic.h>
 #include "driver/gpio.h"
 #include "esp_check.h"
 #include "es8311_codec.h"
@@ -9,6 +10,13 @@
 #include "qr_board.h"
 
 static const char *TAG = "qr_es8311";
+_Static_assert(BOARD_I2C_PORT == I2C_NUM_0 && BOARD_I2S_PORT == I2S_NUM_0,
+               "S31 audio owns I2C0 and I2S0");
+
+// Keep exclusive ownership through partial startup and reverse cleanup.
+// A rejected second client's close must never touch the active clocks.
+static atomic_flag audio_claim = ATOMIC_FLAG_INIT;
+static _Atomic(qr_audio_board_t *) audio_owner;
 
 esp_err_t qr_audio_board_amp(qr_audio_board_t *board, bool enabled)
 {
@@ -52,7 +60,7 @@ static esp_err_t open_control(qr_audio_board_t *board)
     ESP_RETURN_ON_ERROR(gpio_config(&pa), TAG, "PA pin");
     board->pa_configured = true;
     const i2c_master_bus_config_t config = {
-        .i2c_port = I2C_NUM_0,
+        .i2c_port = BOARD_I2C_PORT,
         .sda_io_num = QR_BOARD_I2C_SDA,
         .scl_io_num = QR_BOARD_I2C_SCL,
         .clk_source = I2C_CLK_SRC_DEFAULT,
@@ -61,7 +69,7 @@ static esp_err_t open_control(qr_audio_board_t *board)
     };
     ESP_RETURN_ON_ERROR(i2c_new_master_bus(&config, &board->bus), TAG, "I2C0");
     audio_codec_i2c_cfg_t ctrl = {
-        .port = I2C_NUM_0,
+        .port = BOARD_I2C_PORT,
         .addr = QR_BOARD_ES8311_ADDR << 1,
         .bus_handle = board->bus,
         .clock_speed_hz = 50000,
@@ -78,7 +86,7 @@ static esp_err_t open_control(qr_audio_board_t *board)
 static esp_err_t open_clocks(qr_audio_board_t *board)
 {
     // Both directions use one 16 kHz BCLK/WS pair. The cloud's 24 kHz stream is converted in software.
-    i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(BOARD_I2S_PORT, I2S_ROLE_MASTER);
     channel.dma_desc_num = QR_DMA_DESCRIPTORS;
     channel.dma_frame_num = QR_DMA_FRAMES;
     channel.auto_clear_after_cb = true;
@@ -103,7 +111,7 @@ static esp_err_t open_clocks(qr_audio_board_t *board)
     return ESP_OK;
 }
 
-esp_err_t qr_audio_board_open(qr_audio_board_t *board, int16_t *scratch)
+static esp_err_t start_board(qr_audio_board_t *board, int16_t *scratch)
 {
     ESP_RETURN_ON_ERROR(open_control(board), TAG, "control");
     ESP_RETURN_ON_ERROR(open_clocks(board), TAG, "clocks");
@@ -146,8 +154,20 @@ esp_err_t qr_audio_board_open(qr_audio_board_t *board, int16_t *scratch)
     return ESP_OK;
 }
 
+esp_err_t qr_audio_board_open(qr_audio_board_t *board, int16_t *scratch)
+{
+    if (!board || !scratch) return ESP_ERR_INVALID_ARG;
+    if (atomic_flag_test_and_set(&audio_claim)) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = start_board(board, scratch);
+    atomic_store(&audio_owner, board);
+    return err;
+}
+
 void qr_audio_board_close(qr_audio_board_t *board)
 {
+    qr_audio_board_t *expected = board;
+    if (!board || !atomic_compare_exchange_strong(&audio_owner, &expected, NULL)) return;
+    bool released = true;
     if (board->pa_configured) {
         qr_audio_board_amp(board, false);
     }
@@ -157,6 +177,7 @@ void qr_audio_board_close(qr_audio_board_t *board)
     }
     if (board->codec && audio_codec_delete_codec_if(board->codec) != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "codec cleanup failed");
+        released = false;
     }
     if (board->rx_enabled) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(i2s_channel_disable(board->rx));
@@ -165,15 +186,25 @@ void qr_audio_board_close(qr_audio_board_t *board)
         ESP_ERROR_CHECK_WITHOUT_ABORT(i2s_channel_disable(board->tx));
     }
     if (board->rx) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(i2s_del_channel(board->rx));
+        esp_err_t err = i2s_del_channel(board->rx);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(err);
+        if (err != ESP_OK) released = false;
     }
     if (board->tx) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(i2s_del_channel(board->tx));
+        esp_err_t err = i2s_del_channel(board->tx);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(err);
+        if (err != ESP_OK) released = false;
     }
     if (board->ctrl && audio_codec_delete_ctrl_if(board->ctrl) != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "I2C control cleanup failed");
+        released = false;
     }
     if (board->bus) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(i2c_del_master_bus(board->bus));
+        esp_err_t err = i2c_del_master_bus(board->bus);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(err);
+        if (err != ESP_OK) released = false;
     }
+    *board = (qr_audio_board_t){0};
+    // A leaked driver may still own its peripheral. Fail closed until reboot.
+    if (released) atomic_flag_clear(&audio_claim);
 }

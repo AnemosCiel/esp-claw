@@ -32,6 +32,11 @@ FRONTEND = COMPONENTS / "http_server/frontend_source"
 RT_UI = FRONTEND / "dist-realtime/index.html.gz"
 FULL_UI = FRONTEND / "dist/index.html.gz"
 QR = COMPONENTS / "qwen_realtime"
+ENGINE = COMPONENTS / "engine"
+STORE = COMPONENTS / "data_store"
+S31_JSON = COMPONENTS / "s31_json"
+WAVE2 = ROOT / "tests/s31_wave2"
+ENGINE_DIRS = ("vm", "fleet", "oneshot", "caps", "safety")
 TEST = ROOT / "tests/qwen_realtime"
 CJSON = APP / "managed_components/espressif__cjson/cJSON"
 LUA = APP / "managed_components/espressif__lua/lua"
@@ -50,6 +55,8 @@ IDF_BUILD = [*IDF_CMD, "-B", BUILD, "-D", "CCACHE_ENABLE=OFF", "-D", f"SDKCONFIG
 TABLE_SHA256 = "46a6c00b7e1e00a9880e2c0dc458da5f1c33fe62d13ae838dfb8f944fa431024"
 BASELINE = dict(commit="9a4a5151", app_bytes=5133984, diram_bytes=182760, flash_images_bytes=10974304)
 WAVE1_BASE = dict(commit="a28d53ab", app_bytes=3927952, diram_bytes=111760)
+INSTALL_IMAGES = {"0x2000": "bootloader/bootloader.bin", "0x9000": "partition_table/partition-table.bin",
+                  "0x10000": "ota_data_initial.bin", "0x20000": "edge_agent.bin"}
 VERSION = sys.argv[2] if len(sys.argv) > 2 else ""
 REPORT = dict(schema="local-ci-report/v1", project="esp-claw", mode=MODE,
               timestamp=datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -218,8 +225,11 @@ def toolchain():
     # after a failed profile switch, but not just because build outputs are absent.
     active = CI / "configured-profile"
     # IDF expands SRC_DIRS only when configuring. A fast build must also pick
-    # up newly added or removed Qwen sources in an existing build tree.
-    sources = sorted(path.relative_to(QR).as_posix() for path in QR.rglob("*.c"))
+    # up new and removed components, source directories and translation units.
+    roots = (APP / "main", QR, ENGINE, COMPONENTS / "board_profile", STORE, S31_JSON)
+    sources = sorted(rel(path) for root in roots for path in (root, *root.rglob("*"))
+                     if "__pycache__" not in path.parts
+                     and (path.is_dir() or path.suffix == ".c" or path.name == "CMakeLists.txt"))
     signature = json.dumps([PROFILE, sources])
     if (refresh or not SDKCONFIG.exists() or common.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
             or defaults.stat().st_mtime_ns > SDKCONFIG.stat().st_mtime_ns
@@ -253,10 +263,12 @@ def host_tally(name, result):
         "skills": r"skills: {} checks PASS",
         "script_store": r"script_store: {} checks PASS",
         "lua_cli": r"lua_cli: {} checks PASS",
+        "engine_no_twdt": r"engine startup fault: {} checks PASS",
     }
-    pattern = re.compile(formats[name].format(r"([1-9][0-9]*)/([1-9][0-9]*)"))
+    fmt = formats.get(name, re.escape(name) + ": {} checks PASS")
+    pattern = re.compile(fmt.format(r"([1-9][0-9]*)/([1-9][0-9]*)"))
     require(not re.search(r"\bFAIL(?:ED|URE)?\b", result, re.I), f"Failure in {name} log")
-    prefix = formats[name].split(":", 1)[0] + ":"
+    prefix = fmt.split(":", 1)[0] + ":"
     lines = [line for line in result.splitlines() if line.startswith(prefix)]
     match = pattern.fullmatch(lines[0]) if len(lines) == 1 else None
     require(match and match[1] == match[2],
@@ -271,49 +283,56 @@ def host_lua(cc, env):
     stack = read(BUILD / "config/sdkconfig.json")["LUA_MAXSTACK"]
     flags = ["-DLUA_32BITS=1", "-I", LUA]
     run("compile_lua_core", [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-function",
-                             *flags, f"-DLUAI_MAXSTACK={stack}", "-c",
+                             *flags, f"-DLUAI_MAXSTACK={stack}", "-DLUAI_MAXCCALLS=32", "-c",
                              *(LUA / f"{unit}.c" for unit in LUA_UNITS)], cwd=output, env=env)
-    return ["-pedantic", *flags, "-I", QR / "lua", QR / "lua/qr_lua.c",
+    return ["-pedantic", *flags, "-I", ENGINE / "include", "-I", QR / "lua", QR / "lua/qr_lua.c",
             *(output / f"{unit}.o" for unit in LUA_UNITS), "-lm"]
 
 
 def host():
     prepare_output_dir(HOST)
-    cc = Path(os.getenv("HOST_CC") or "D:/msys64/ucrt64/bin/gcc.exe")
-    env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ["PATH"])
+    compiler = os.getenv("HOST_CC") or "D:/msys64/ucrt64/bin/gcc.exe"
+    cc = Path(shutil.which(compiler) or compiler).resolve(strict=True)
+    env = dict(os.environ, HOST_CC=str(cc.resolve()), IDF_PATH=str(IDF.resolve()),
+               PATH=str(cc.parent) + os.pathsep + os.environ["PATH"])
     common = [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
     run("pack_skills", [PY, "-B", QR / "lua/pack_skills.py", QR / "lua/skills", HOST / "qr_skill_bundle.h"])
     lua = host_lua(cc, env)
     config = QR / "config"
     # Keep the packet parser and outbound encoder independent of persona storage.
-    protocol = ["-pedantic", "-I", QR / "net", "-I", config, "-I", CJSON,
-                QR / "net/qr_protocol.c", CJSON / "cJSON.c"]
+    json_args = ["-pthread", "-I", CJSON, "-I", S31_JSON / "include",
+                 S31_JSON / "s31_json.c", CJSON / "cJSON.c"]
+    protocol = ["-pedantic", "-I", QR / "net", "-I", config, "-I", ENGINE / "include",
+                QR / "net/qr_protocol.c", *json_args]
     updates = [*protocol, QR / "net/qr_update.c", config / "qr_profile.c"]
     dialogue = [*updates, QR / "net/qr_persona.c", config / "qr_config.c"]
     suites = {
         "audio": ["-pedantic", "-I", QR / "audio", QR / "audio/qr_audio_dsp.c"],
         "cache": ["-pedantic", "-I", QR / "audio", "-I", config,
-                  QR / "audio/qr_cache.c", QR / "audio/qr_adpcm.c", config / "qr_profile.c"],
-        "light": ["-pedantic", "-I", QR],
+                  QR / "audio/qr_cache.c", QR / "audio/qr_adpcm.c", config / "qr_profile.c", *json_args],
+        "light": ["-pedantic", "-I", QR, "-I", COMPONENTS / "board_profile/include"],
         "lua": lua,
         "skills": ["-DQR_SCRIPT_SKILLS=1", "-I", HOST, *updates, QR / "lua/qr_skills.c", *lua],
-        "script_store": ["-pedantic", "-I", HOST, "-I", QR / "lua", QR / "lua/qr_script_store.c"],
+        "script_store": ["-pedantic", "-I", HOST, "-I", QR / "lua", "-I", STORE / "include",
+                         QR / "lua/qr_script_store.c"],
         "config": ["-pedantic", "-I", config, config / "qr_config.c"],
-        "profile": ["-I", TEST / "profile_mocks", *dialogue, config / "qr_profile_nvs.c"],
+        "profile": ["-I", TEST / "profile_mocks", "-I", STORE / "include",
+                    *dialogue, config / "qr_profile_nvs.c"],
         "app_config": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME_ONLY=1", "-I", TEST / "app_config_mocks",
                        "-I", COMPONENTS / "app_config/include", COMPONENTS / "app_config/app_config.c"],
         "service": ["-pedantic", "-DESP_PLATFORM",
                     "-I", TEST / "service_mocks", "-I", QR / "include",
                     "-I", QR / "audio", "-I", QR / "net", "-I", config,
                     QR / "qwen_realtime.c", config / "qr_config.c"],
-        "net": dialogue,
+        # test_net includes qr_transport.c with socket mocks in its own translation unit.
+        "net": ["-I", QR, *dialogue],
         "greeting": ["-I", QR / "audio", *protocol, QR / "net/qr_greeting.c",
                      QR / "audio/qr_cache.c", QR / "audio/qr_adpcm.c", config / "qr_profile.c"],
         "config_api": ["-DESP_PLATFORM", "-DCONFIG_QWEN_REALTIME=1", "-DCONFIG_QWEN_REALTIME_ONLY=1",
                        "-I", TEST / "config_mocks", "-I", COMPONENTS / "app_config/include",
-                       "-I", QR / "include", "-I", config, "-I", CJSON,
+                       "-I", QR / "include", "-I", config, "-I", STORE / "include",
                        config / "qr_config.c", config / "qr_config_nvs.c", config / "qr_profile.c",
-                       CJSON / "cJSON.c",
+                       *json_args,
                        COMPONENTS / "http_server/http_server_qwen_api.c",
                        COMPONENTS / "http_server/http_server_core.c",
                        COMPONENTS / "http_server/http_server_status_api.c"],
@@ -340,7 +359,125 @@ def host():
         require(cli.splitlines().count("EdgeCraft CLI interoperability 1025B PASS") == 1,
                 "Missing or ambiguous EdgeCraft CLI interoperability result")
         REPORT["edgecraft_cli_interop"] = dict(status="PASS", source_bytes=1025, transport="host_bridge")
+    engine_sources = [src for directory in ENGINE_DIRS for src in sorted((ENGINE / directory).glob("*.c"))]
+    heap = IDF / "components/heap"
+    run("compile_engine_heap", [cc, "-std=gnu11", "-O2", "-DMIN(a,b)=((a)<(b)?(a):(b))",
+                                "-I", heap / "include", "-I", heap / "tlsf/include", "-I", heap / "tlsf",
+                                "-c", heap / "multi_heap.c", heap / "tlsf/tlsf.c"], cwd=HOST, env=env)
+    exe = HOST / "test_engine.exe"
+    run("compile_engine", [*common, "-DENGINE_HOST_TEST=1", "-DENGINE_HOST_MULTI_HEAP=1", "-pthread",
+                           "-I", heap / "include", "-I", ENGINE / "include", "-I", ENGINE,
+                           WAVE2 / "engine/test_engine.c", *engine_sources, HOST / "multi_heap.o",
+                           HOST / "tlsf.o", *lua, "-o", exe], env=env)
+    counts["engine"] = host_tally("engine", run("test_engine", [exe], env=env))
+    startup = run("test_engine_no_twdt", [exe, "--no-twdt"], env=env)
+    counts["engine_no_twdt"] = host_tally("engine_no_twdt", startup)
+    require(counts["engine_no_twdt"] >= 5, "Incomplete engine TWDT startup fault coverage")
+    wave2_host(cc, env, counts)
     REPORT["host_checks_passed"] = sum(counts.values())
+
+
+def wave2_host(cc, env, counts):
+    board = WAVE2 / "board"
+    exe = HOST / "test_board.exe"
+    run("compile_board", [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                          "-I", board, "-I", QR / "audio", "-I", APP / "boards/espressif" / BOARD,
+                          board / "test_board.c", "-o", exe], env=env)
+    counts["board"] = host_tally("board", run("test_board", [exe], env=env))
+    profile = WAVE2 / "profile"
+    config = QR / "config"
+    exe = HOST / "test_profile_compat.exe"
+    run("compile_profile_compat", [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                                   "-DCONFIG_QWEN_REALTIME_ONLY=0", "-I", profile, "-I", config,
+                                   profile / "test_compat.c", config / "qr_profile.c",
+                                   config / "qr_profile_nvs.c", "-o", exe], env=env)
+    counts["profile_compat"] = host_tally("profile_compat", run("test_profile_compat", [exe], env=env))
+    runners = {name: WAVE2 / name / "run.py" for name in ("store", "mount", "json", "runtime", "voice")}
+    runners["seed"] = WAVE2 / "seed/test_seed.py"
+    if (WAVE2 / "profile/run.py").is_file():
+        runners["profile"] = WAVE2 / "profile/run.py"
+    output = CI / "wave2-mount"
+    for name, runner in runners.items():
+        key = "wave2_" + name
+        args = [cc.resolve()] if name == "store" else []
+        if name == "mount":
+            prepare_output_dir(output)
+            for filename in ("report.json", "storage_factory.bin"):
+                (output / filename).unlink(missing_ok=True)
+        result = run("test_" + key, [PY, "-B", runner, *args], env=env)
+        with step("verify_" + key) as entry:
+            counts[key] = verify_mount(result, output) if name == "mount" else host_tally(name, result)
+            entry["checks_passed"] = counts[key]
+
+
+def verify_mount(result, output):
+    image = artifact(output / "storage_factory.bin")
+    report_path = output / "report.json"
+    evidence = read(report_path)
+    cases = evidence["cases"]
+    # Four control cases exercise the factory, normal writes, rollover and
+    # migration. All fault cases must preserve every byte of the NOR image.
+    controls = {"factory", "writable", "wrap", "legacy"}
+    faults = set(cases) - controls
+    required = {"blank", "cfg", "state_a", "state_b", "both", "version", "first_read", "fat_read",
+                "unmount", "close_unmount", "mutators", "bad_fat", "bad_bpb", "geometry", "bad_record",
+                "mismatched_record", "publish", "runtime_read", "logical_read"}
+    require(controls <= cases.keys() and required <= faults, f"Missing NOR cases: {(controls | required) - cases.keys()}")
+    chain = evidence["transactions"]
+    # Expected prepare sequence, commit sequence and fsync count from txn_cases.h.
+    phases = {"txn_factory": (0, 0, 0), "txn_edit": (3, 3, 9), "txn_cut": (4, 3, 2),
+              "txn_recover": (4, 4, 1), "txn_delete": (5, 5, 3), "txn_final": (5, 5, 0)}
+    logged = [line.split()[0] for line in result.splitlines() if line.startswith("txn_")]
+    require(list(chain) == logged == list(phases) and cases.keys().isdisjoint(chain),
+            f"Invalid store boot order: report={list(chain)}, log={logged}")
+    summaries = [line for line in result.splitlines() if line.startswith("PASS ")]
+    require(summaries == [f"PASS {len(faults)} fault cases, 3 MiB NOR simulation, IDF WL + FatFs + BDL",
+                          f"PASS {len(chain)} store boots including after_backup error recovery"]
+            and not re.search(r"\bFAIL(?:ED|URE)?\b", result, re.I), "Invalid NOR simulation tally")
+    require(evidence["sector_bytes"] == 4096 and evidence["samples"] == 32, "Unexpected NOR measurement geometry")
+    require(image["size_bytes"] == 3 * 1024 * 1024
+            and image["sha256"] == evidence["factory"] == cases["factory"]["before"],
+            "Factory image size or SHA-256 mismatch")
+    logical = cases["logical_read"]
+    require(logical["reason"] == "storage_io_failed" and logical["injected"] == 1
+            and logical["before"] == logical["after"] == image["sha256"],
+            "Expected injected WL read failure on an unchanged factory image")
+    require(cases["bad_bpb"]["reason"] == "storage_mount_failed",
+            "Invalid BPB must report a mount failure")
+    previous = image["sha256"]
+    clusters = (chain["txn_factory"]["j0_cluster"], chain["txn_factory"]["j1_cluster"])
+    require(min(clusters) >= 2 and clusters[0] != clusters[1], f"Invalid journal clusters: {clusters}")
+    for name, item in (cases | chain).items():
+        unchanged = name in faults or name in ("factory", "txn_factory", "txn_final")
+        lines = [line for line in result.splitlines() if line.startswith(name + " ")]
+        metrics = {k: str(v) for k, v in item.items() if k not in ("before", "after")}
+        require(len(lines) == 1 and lines[0].endswith(f" unchanged={unchanged}")
+                and len(lines[0].split()) == len(metrics) + 2
+                and dict(pair.split("=", 1) for pair in lines[0].split()[1:-1]) == metrics
+                and all(re.fullmatch("[0-9a-f]{64}", item[key]) for key in ("before", "after"))
+                and (item["before"] == item["after"]) == unchanged, f"Invalid NOR evidence: {name}")
+        if unchanged:
+            require(item["erases"] == item["writes"] == 0, f"Unexpected NOR write: {name}")
+        if name in chain:
+            require(item["before"] == previous, f"Broken NOR image chain at {name}")
+            previous = item["after"]
+            require((item["j0_cluster"], item["j1_cluster"]) == clusters
+                    and (item["j0_seq"], item["j1_seq"], item["fsyncs"]) == phases[name],
+                    f"Unexpected journal allocation, sequence or sync count: {name}")
+            cut = name == "txn_cut"
+            require(item["injected"] == int(cut) and item["reason"] == "storage_closed"
+                    and item["store_reason"] == ("transaction_pending" if cut else "ok"),
+                    f"Invalid transaction failure or recovery state: {name}")
+            require(item["seed"] == 1 and item["qrp1"] == int(name != "txn_factory")
+                    and item["tombstone"] == int(name in ("txn_delete", "txn_final")),
+                    f"Invalid migration or deletion markers: {name}")
+            require(all(item[key] == 0 if unchanged else item[key] > 0
+                        for key in ("programmed", "erases", "writes")), f"Invalid NOR activity: {name}")
+    total = len(cases) + len(chain)
+    REPORT["wave2_mount"] = dict(**evidence, factory_only=image, evidence=artifact(report_path),
+                                 fault_cases=len(faults), mount_cases=len(cases),
+                                 transaction_boots=len(chain), total_cases=total)
+    return total
 
 
 def frontend():
@@ -385,6 +522,8 @@ def verify_board_defaults(config):
                 "FREERTOS_TASK_CREATE_ALLOW_EXT_MEM")
     generic = ("BT_ENABLED", "ESP_WIFI_NVS_ENABLED")
     realtime = ("QWEN_REALTIME_ONLY", "SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY")
+    if not COMPAT:
+        required += ("SPI_FLASH_AUTO_SUSPEND", "FATFS_SECTOR_4096", "ESP_TASK_WDT_EN", "ESP_TASK_WDT_INIT")
     required += generic if COMPAT else realtime
     disabled = ("SPIRAM_XIP_FROM_PSRAM", "ESP_TLS_SERVER_SESSION_TICKETS",
                 "ESP_TLS_INSECURE", "ESP_TLS_SKIP_SERVER_CERT_VERIFY") + (realtime if COMPAT else generic)
@@ -402,6 +541,9 @@ def verify_board_defaults(config):
         "LWIP_TCP_SND_BUF_DEFAULT": 17280,
         "LWIP_TCP_RECVMBOX_SIZE": 14,
     }
+    if not COMPAT:
+        settings.update(SPI_FLASH_SUSPEND_TSUS_VAL_US=50, SPI_FLASH_SUSPEND_TRS_VAL_US=50,
+                        WL_SECTOR_SIZE=4096)
     missing.extend(f"CONFIG_{key}={value} (got {config.get(key)})"
                    for key, value in settings.items() if config.get(key) != value)
     if config.get("ESP_BOARD_NAME") != BOARD:
@@ -522,6 +664,38 @@ def verify_embedded_wake(app_path):
                                    uncompressed_sha256=hashlib.sha256(raw).hexdigest(), files=hashes)
 
 
+def verify_compile_commands():
+    # The managed library exports LUA_32BITS publicly. Check each consumer,
+    # including sources added after this list of mandatory units was written.
+    database = BUILD / "compile_commands.json"
+    expected = {LUA / f"{unit}.c" for unit in LUA_UNITS} | {QR / "lua/qr_lua.c"}
+    expected.update(src for directory in ENGINE_DIRS for src in (ENGINE / directory).glob("*.c"))
+    checked, invalid, board = set(), [], set()
+    for entry in read(database):
+        source = Path(entry["directory"]) / entry["file"]
+        if source.suffix != ".c":
+            continue
+        command = entry["command"].replace("\\", "/")
+        if source.is_relative_to(QR) and "/board_profile/include" in command:
+            board.add(source.name)
+        if source in expected or "/espressif__lua/lua" in command:
+            checked.add(source)
+            defines = ["LUA_32BITS=1"]
+            if source.is_relative_to(LUA):
+                defines.append("LUAI_MAXCCALLS=32")
+            for define in defines:
+                key = define.split("=")[0]
+                flags = re.findall(rf'(?<!\S)(-[DU]\s*{key}(?:=[^\s"]*)?)(?=\s|"|$)', command)
+                if flags != ["-D" + define]:
+                    invalid.append(dict(source=str(source), expected=define, flags=flags))
+    missing = sorted(str(src) for src in expected - checked)
+    REPORT["runtime"].update(lua_abi=dict(lua_32bits=1, luai_maxccalls=32, checked_units=len(checked),
+                                          missing=missing, invalid=invalid, database=artifact(database)),
+                             board_profile_consumers=sorted(board))
+    require(not missing and not invalid, f"Inconsistent Lua ABI: missing={missing}, invalid={invalid}")
+    require("qr_light.c" in board, "Missing board_profile include path for qr_light.c")
+
+
 def verify_runtime():
     # LOAD lines include every archive seen by ld. Only count allocated, nonempty
     # input sections from the memory map, excluding discarded and debug sections.
@@ -561,9 +735,14 @@ def verify_runtime():
         extra = lua_objects - {f"{unit}.c.obj" for unit in LUA_UNITS}
         require(not extra, f"Unexpected realtime Lua libraries: {sorted(extra)}")
         require(("main", "realtime_main.c.obj") in objects, "Missing realtime entry point")
-        for obj in ("realtime_control.c.obj", "realtime_control_platform.c.obj",
+        for obj in ("s31_runtime.c.obj", "realtime_control.c.obj", "realtime_control_platform.c.obj",
                     "realtime_lua_commands.c.obj", "realtime_lua_cli.c.obj"):
             require(("main", obj) in objects, f"Missing realtime Lua CLI object: {obj}")
+        missing = {"engine", "data_store", "s31_json"} - set(linked)
+        require(not missing, f"Missing Wave 2 components in link map: {sorted(missing)}")
+        for obj in ("qr_transport.c.obj", "qr_voice_job.c.obj"):
+            require(("qwen_realtime", obj) in objects, f"Missing realtime network object: {obj}")
+        verify_compile_commands()
     require("http_server_qwen_api.c.obj" in http_objects, "Missing realtime provisioning")
     for obj in ("qr_protocol.c.obj", "qr_update.c.obj", "qr_persona.c.obj", "qr_profile.c.obj", "qr_profile_nvs.c.obj"):
         require(("qwen_realtime", obj) in objects, f"Missing realtime dialogue object: {obj}")
@@ -594,10 +773,11 @@ def realtime_allocation_sizes():
 
     wanted = {"qr_net.c": {"net_t", "buffers_t", "qr_rx_pool_t"}, "qr_audio.c": {"qr_audio"},
               "qr_cache.c": {"qr_cache_bank_t"}, "qr_greeting.c": {"qr_greeting_capture_t"},
-              "qr_lua.c": {"job_t"}, "realtime_lua_cli.c": {"control_session_t"},
+              "qr_lua.c": {"run_t"}, "realtime_lua_cli.c": {"control_session_t"},
               "realtime_control.c": {"control_session_t"}}
     expected = set.union(*wanted.values())
     sizes = {}
+    update_bytes = None
     with (BUILD / "edge_agent.elf").open("rb") as stream:
         elf = ELFFile(stream)
         static_psram(elf)
@@ -623,9 +803,21 @@ def realtime_allocation_sizes():
                 size = definition.attributes.get("DW_AT_byte_size")
                 if size:
                     sizes[key] = size.value
+                if key == "buffers_t":
+                    for field in definition.iter_children():
+                        name = field.attributes.get("DW_AT_name")
+                        if not name or name.value != b"update":
+                            continue
+                        array = field.get_DIE_from_attribute("DW_AT_type")
+                        require(array.tag == "DW_TAG_array_type", "buffers_t.update must be an array")
+                        element = array.get_DIE_from_attribute("DW_AT_type")
+                        dimension, = array.iter_children()
+                        update_bytes = (dimension.attributes["DW_AT_upper_bound"].value + 1) * (
+                            element.attributes["DW_AT_byte_size"].value)
             if sizes.keys() == expected:
                 break
     require(sizes.keys() == expected, f"Incomplete target allocation types: {sizes}")
+    require(update_bytes == 24 * 1024, f"Expected 24 KiB buffers_t.update, got {update_bytes} B")
     # Keep the voice path subtotals comparable when provisioning is unavailable.
     # N and W are obtained from DSP libraries at runtime, not from the linker.
     n, w = 512, 512
@@ -653,16 +845,17 @@ def realtime_allocation_sizes():
                          playback_fallback_seconds=12, delay_ms=delay_ms),
         excludes="Voice subtotals exclude static sections, portal stacks, DMA, allocator overhead, "
                  "task control blocks, queues, network and DSP internals, Lua skills and the USB CLI",
+        psram_update_bytes_included_in_buffers_t=update_bytes,
         lua_cli_requests=dict(
             source="realtime_lua_cli.c, resident while the USB CLI task is running. "
                    "Control session from target ELF DWARF. Separate from voice subtotals.",
-            psram_session_bytes=sizes["control_session_t"], internal_stack_bytes=6144,
+            psram_session_bytes=sizes["control_session_t"], task="ctrl_cmd", psram_stack_bytes=32768,
             excludes="USB driver, task control block, allocator overhead and dynamic allocations "
                      "for JSON parsing, FAT mounting, wear levelling and file operations"),
         lua_skill_requests=dict(
-            source="qr_lua.c, per invocation, separate from voice subtotals. Excludes allocator overhead.",
-            job_copy="Additional PSRAM for job_t including copied arguments, plus actual script length.",
-            psram_job_bytes=sizes["job_t"], psram_script_copy_limit_bytes=4096,
+            source="qr_lua.c run_t on the permanent engine voice stack. Source and arguments are borrowed. "
+                   "Separate from voice subtotals. Excludes allocator overhead.",
+            run_context_bytes=sizes["run_t"], source_limit_bytes=12 * 1024,
             psram_stack_bytes=32 * 1024, psram_heap_limit_bytes=128 * 1024),
         portal_stack_requests=dict(
             source="http_server_core.c and http_server_qwen_tls.c, separate from voice subtotals",
@@ -695,12 +888,18 @@ def resource_budget(flash_bytes):
         flash_images_percent=round(100 * total / flash_bytes, 2))
     realtime_allocation_sizes()
     if not COMPAT:
+        warning = metrics["app_bytes"] * 100 >= 80 * app["partition_bytes"]
+        limit = WAVE1_BASE["diram_bytes"] + 24 * 1024
         REPORT["resource_budget"].update(
+            partition=app["partition"], warning_app_slot_percent=80, app_slot_warning=warning,
+            max_diram_bytes=limit, room_to_81_bytes=app["partition_bytes"] * 81 // 100 - metrics["app_bytes"],
             max_app_slot_percent=81, wave1_reference=WAVE1_BASE,
             delta_from_wave1={k: metrics[k] - WAVE1_BASE[k] for k in ("app_bytes", "diram_bytes")},
             room_to_85_bytes=app["partition_bytes"] * 85 // 100 - metrics["app_bytes"])
+        if warning:
+            print(f"WARNING: ota_0 at {REPORT['resource_budget']['app_slot_percent']}% (threshold 80%)")
         require(metrics["app_bytes"] * 100 <= 81 * app["partition_bytes"], "Realtime OTA slot exceeds 81%")
-        require(metrics["diram_bytes"] <= WAVE1_BASE["diram_bytes"] + 24 * 1024, "Realtime DIRAM over budget")
+        require(metrics["diram_bytes"] <= limit, f"Realtime DIRAM {metrics['diram_bytes']} exceeds {limit} B")
         require(total < BASELINE["flash_images_bytes"], "No total image saving over full firmware")
         require(metrics["diram_bytes"] <= BASELINE["diram_bytes"], "Static DIRAM exceeds full firmware")
 
@@ -724,8 +923,7 @@ def inspect_build():
     require(args["extra_esptool_args"]["chip"] == TARGET, "Wrong flash target")
     require(args["extra_esptool_args"]["stub"] is False, "Expected no-stub flash mode")
     files = args["flash_files"]
-    expected = {"0x2000": "bootloader/bootloader.bin", "0x9000": "partition_table/partition-table.bin",
-                "0x10000": "ota_data_initial.bin", "0x20000": "edge_agent.bin"}
+    expected = INSTALL_IMAGES.copy()
     if COMPAT:
         expected.update({"0xa20000": "system.bin", "0xcaa000": "storage.bin"})
     require(files == expected, f"Unexpected {PROFILE} flash list: {files}")
@@ -756,6 +954,7 @@ def inspect_build():
         parts.append(dict(label=label.rstrip(b"\0").decode(), offset=offset, size_bytes=size,
                           type=kind, subtype=subtype))
     app = next(p for p in parts if p["type"] == 0 and p["offset"] == int(args["app"]["offset"], 0))
+    require(app["label"] == "ota_0" and app["size_bytes"] == 5 * 1024 * 1024, "Expected 5 MiB ota_0")
     app_path = BUILD / args["app"]["file"]
     binary = artifact(app_path)
     with step("verify_embedded_wake"):
@@ -787,12 +986,26 @@ def inspect_build():
                     f"Partition missing or too small: {path}")
         REPORT["artifacts"].append(item)
         images.append(dict(offset=base, path=path, sha256=item["sha256"], size_bytes=item["size_bytes"]))
-    with step("resource_budget"):
+    if not COMPAT:
+        # No fixed address for an in-service device. The active slot must
+        # be established on that device before choosing the upgrade target.
+        upgrade = [dict(path=item["path"], size_bytes=item["size_bytes"], sha256=item["sha256"])
+                   for item in images if item["path"] == "edge_agent.bin"]
+        require(len(upgrade) == 1 and upgrade[0]["sha256"] == binary["sha256"], "Invalid app-only upgrade")
+        REPORT["upgrade_images"] = upgrade
+    with step("resource_budget") as entry:
         resource_budget(flash_bytes)
+        if not COMPAT:
+            budget = REPORT["resource_budget"]
+            entry.update(warnings=int(budget["app_slot_warning"]),
+                         summary=f"ota_0 {budget['app_slot_percent']}%, DIRAM {budget['current']['diram_bytes']} B")
     return [*files.values(), "flash_args", "flasher_args.json"]
 
 
 def package(names):
+    require(sorted(names) == sorted([*INSTALL_IMAGES.values(), "flash_args", "flasher_args.json"])
+            and [item["path"] for item in REPORT["upgrade_images"]] == ["edge_agent.bin"],
+            "Unexpected package input (DATA and factory images are forbidden)")
     stem = f"esp-claw-{TARGET}-{VERSION or REPORT['git_head'][:10]}-{time.time_ns()}"
     folder = CI / "packages" / stem
     folder.mkdir(parents=True)
@@ -806,7 +1019,7 @@ def package(names):
     manifest = {k: REPORT[k] for k in ("project", "target", "board", "idf_version", "git_head",
                                       "git_dirty", "timestamp", "flash_images", "embedded_wake", "embedded_ack",
                                       "embedded_models", "embedded_frontend", "resource_budget",
-                                      "static_psram", "realtime_allocations")}
+                                      "static_psram", "realtime_allocations", "upgrade_images")}
     manifest.update(profile=REPORT["runtime"]["profile"],
                     app_partition={key: REPORT["app"][key] for key in
                                    ("partition", "partition_bytes", "size_bytes", "free_bytes")})
@@ -815,6 +1028,8 @@ def package(names):
         "ESP32-S31-Function-CoreBoard-1 (ES8311), ESP-IDF v6.1.1\n"
         "First install only. This writes the bootloader, partition table, OTA selection and ota_0.\n"
         "Back up first. No SYSTEM, DATA or NVS images are included.\n"
+        "For upgrades use only RELEASE.json upgrade_images after backing up and identifying the inactive OTA slot.\n"
+        "Never use the first-install flash_args or storage_factory.bin on an existing device.\n"
         "RELEASE.json reports linked static memory and selected allocation estimates, not measured runtime heap usage.\n"
         "Extract all files. From this directory in the IDF shell, replace COMx with your port:\n"
         'python -m esptool --chip esp32s31 --port COMx --no-stub write-flash "@flash_args"\n'

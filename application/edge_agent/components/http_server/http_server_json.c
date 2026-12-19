@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "http_server_priv.h"
+#if CONFIG_QWEN_REALTIME_ONLY
+#include "s31_json.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +75,11 @@ esp_err_t http_server_parse_json_body(httpd_req_t *req, cJSON **out_root)
         received += ret;
     }
 
+#if CONFIG_QWEN_REALTIME_ONLY
+    cJSON *root = s31_json_parse(body, received, 8192, 8, 256);
+#else
     cJSON *root = cJSON_Parse(body);
+#endif
     free(body);
     if (!root) {
         return ESP_ERR_INVALID_RESPONSE;

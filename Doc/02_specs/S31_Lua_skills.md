@@ -32,7 +32,7 @@ local duration = require("lib.espclaw_duration")
 print(duration.format(3661))
 ```
 
-技能描述中的 `{CUR_SKILL_DIR}/scripts/espclaw_duration.lua` 等路径为构建时逻辑引用，`pack_skills.py` 将其映射到共享脚本和库源码并打包成受限技能。访问脚本目录时，缺少的内置文件会补齐，已有文件不会覆盖。保存脚本和库只增加文件，不会自动执行或注册为模型技能。设备使用已有 DATA 分区，挂载失败不会自动格式化。技能运行不依赖 DATA 分区。
+技能描述中的 `{CUR_SKILL_DIR}/scripts/espclaw_duration.lua` 等路径为构建时逻辑引用，`pack_skills.py` 将其映射到共享脚本和库源码并打包成受限技能。Wave 2 专用版启动时检查 DATA 种子标记，未完成时以仅创建方式补齐默认文件并写入标记，已有文件和删除墓碑不会被覆盖；标记完成后访问目录不会再次补种。保存脚本和库只增加文件，不会自动执行或注册为模型技能。设备使用已有 DATA 分区，挂载失败不会自动格式化。技能运行不依赖 DATA 分区。
 
 ## 本地 CLI
 
@@ -47,8 +47,8 @@ python -B scripts/s31_lua.py --data-root .ci/lua-demo fleet script list
 python -B scripts/s31_lua.py --data-root .ci/lua-demo script-upload timer_demo path/to/timer_demo.lua
 ```
 
-脚本保存为 `scripts/<名称>.lua`，库保存为 `scripts/lib/<名称>/init.lua`。名称匹配 `[A-Za-z0-9_]{1,32}`，例如 `1_Custom`；保留前缀 `espclaw_` 和 DOS 保留名称不可使用。文件为 1～12288 字节有效 UTF-8，不带 BOM；同名拒绝覆盖。CLI 读取源文件时会移除 BOM。首次列表或提交时挂载已初始化的 storage FAT 并补缺。未初始化卷被拒绝且不格式化，已格式化的空目录可补齐内置文件。USB 前关闭占用串口的监视器。设备操作尚待实板验证。协议及其他接入方式见 [控制协议](S31_control_protocol.md)。
+脚本保存为 `scripts/<名称>.lua`，库保存为 `scripts/lib/<名称>/init.lua`。名称匹配 `[A-Za-z0-9_]{1,32}`，例如 `1_Custom`；保留前缀 `espclaw_` 和 DOS 保留名称不可使用。文件为 1～12288 字节有效 UTF-8，不带 BOM；同名拒绝覆盖。CLI 读取源文件时会移除 BOM。专用版在启动阶段挂载并恢复已初始化 DATA，再按标记完成补种；未初始化或故障卷被拒绝且不自动格式化。USB 前关闭占用串口的监视器。当前设备控制仅经 Host 注入验证，USB 实板操作待验证。协议及其他接入方式见 [控制协议](S31_control_protocol.md) 和 [Wave 2 规格](S31_wave2.md)。
 
-每次技能调用独立 VM，通过 `args` 获取参数。可用接口为 `device.local_time()`、`device.uptime_s()`、`device.internal_free_kib()`、`device.psram_free_kib()` 和 `device.light(r, g, b)`。仅授权时可暂存一次灯光操作，成功后应用；不提供通用文件、网络或系统接口。
+Wave 2 引擎配置四个后台 VM 和一个独立串行语音执行位。每次技能调用使用独立 VM，通过 `args` 获取参数。可用接口为 `device.local_time()`、`device.uptime_s()`、`device.internal_free_kib()`、`device.psram_free_kib()` 和 `device.light(r, g, b)`。仅授权时可暂存一次灯光操作，成功后应用；不提供通用文件、网络或系统接口。调度和取消的 Host 证据及实板边界见 [Wave 2 验证记录](../03_qa/bench/S31_wave2.md)。
 
-技能源码最多 4096 字节，堆上限 128 KiB、50000 条指令、100 ms 预算，返回 UTF-8 字符串最多 192 字节。参数为封闭对象，最多四项，支持有界整数、布尔及字符串枚举。不要在参数中放凭据。`qwen_skill` 峰值仅代表 Lua VM 分配，不是系统总峰值。修改模型技能需重新构建并验证。
+内置技能构建打包时源码最多 4096 字节，运行时源码准入上限为 12 KiB。语音执行位堆上限 128 KiB、50000 条指令、100 ms 预算，返回 UTF-8 字符串最多 192 字节。参数为封闭对象，最多四项，支持有界整数、布尔及字符串枚举。不要在参数中放凭据。`qwen_skill` 峰值仅代表 Lua VM 分配，不是系统总峰值。修改模型技能需重新构建并验证。

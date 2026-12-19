@@ -5,6 +5,16 @@
 #include "qr_script_store.h"
 #include "qr_lua_defaults.h"
 
+#if defined(ESP_PLATFORM) || defined(QR_SCRIPT_DATA_STORE)
+#define STORE_OWNER 1
+// The dedicated app links claw_paths.c directly. Its include path is private to main.
+#include "../../../../../components/claw_modules/claw_core/include/claw_paths.h"
+#include "data_store.h"
+#else
+// Standalone host fixtures have no mounted volume or owner task.
+#define STORE_OWNER 0
+#endif
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -54,17 +64,37 @@ static kind_t kind(const char *path)
 static bool directory(const char *path, bool create)
 {
     kind_t k = kind(path);
+#if STORE_OWNER
+    (void)create;
+    return k == DIRECTORY;
+#else
     if (!create || k != ABSENT) return k == DIRECTORY;
 #ifdef _WIN32
     return _mkdir(path) == 0;
 #else
     return mkdir(path, 0700) == 0;
 #endif
+#endif
 }
 
+#if STORE_OWNER
+static const char *check_workspace(const char *root, bool *done)
+{
+    if (!data_store_ready()) return "storage_unavailable";
+    char expected[PATH_CAP];
+    if (!root || claw_paths_join(CLAW_PATH_DATA, "scripts", expected, sizeof(expected)) != ESP_OK ||
+        strcmp(root, expected) || strlen(root) + QR_SCRIPT_NAME_MAX + 24 >= PATH_CAP)
+        return "invalid_root";
+    data_status_t status = data_marked(DATA_SEED_DONE, done);
+    return status == DATA_OK ? NULL : data_status_name(status);
+}
+#else
 static bool root_ok(const char *root, bool create)
 {
     if (!root || !*root || strlen(root) + QR_SCRIPT_NAME_MAX + 24 >= PATH_CAP) return false;
+    size_t n = strlen(root);
+    if (n < 8 || strcmp(root + n - 7, "scripts") ||
+        (root[n - 8] != '/' && root[n - 8] != '\\')) return false;
 #ifdef _WIN32
     if (root[1] != ':' || (root[2] != '\\' && root[2] != '/')) return false;
     size_t start = 3;
@@ -81,13 +111,12 @@ static bool root_ok(const char *root, bool create)
         path[i] = 0;
         if (start == i || !strcmp(path + start, ".") || !strcmp(path + start, "..")) return false;
         if (!sep) return directory(path, create);
-#ifndef ESP_PLATFORM
         if (!directory(path, false)) return false;
-#endif
         path[i] = sep;
         start = i + 1;
     }
 }
+#endif
 
 static bool valid_stem(const char *s)
 {
@@ -155,6 +184,7 @@ static bool valid_source(const char *source, size_t n)
     return content;
 }
 
+#if !STORE_OWNER
 static const char *publish(const char *path, const char *source, size_t length)
 {
     char tmp[PATH_CAP];
@@ -180,9 +210,6 @@ static const char *publish(const char *path, const char *source, size_t length)
 #endif
 #ifdef _WIN32
     if (ok && MoveFileA(tmp, path)) return NULL;
-#elif defined(ESP_PLATFORM)
-    // FatFs f_rename refuses to replace an existing destination.
-    if (ok && rename(tmp, path) == 0) return NULL;
 #else
     // POSIX rename replaces the destination. Publish with a non-replacing link.
     if (ok && link(tmp, path) == 0) {
@@ -193,6 +220,7 @@ static const char *publish(const char *path, const char *source, size_t length)
     remove(tmp);
     return "write_failed";
 }
+#endif
 
 static bool parse_name(const char *entry, bool library, char *stem)
 {
@@ -209,6 +237,22 @@ static bool parse_name(const char *entry, bool library, char *stem)
 
 const char *qr_script_seed(const char *root)
 {
+#if STORE_OWNER
+    bool done = false;
+    const char *error = check_workspace(root, &done);
+    if (error || done) return error;
+    // A reset before the final marker retries create-only transactions. Keep
+    // pre-existing edits, including files supplied by the factory image.
+    for (size_t i = 0; i < sizeof(qr_lua_defaults) / sizeof(qr_lua_defaults[0]); ++i) {
+        const qr_default_file_t *f = &qr_lua_defaults[i];
+        data_status_t status = data_write(f->path, f->source, strlen(f->source), 1, true);
+        // The owner distinguishes a regular file or tombstone (EXISTS) from
+        // a directory conflict (I/O error). Never bypass it to probe a path.
+        if (status != DATA_OK && status != DATA_EXISTS) return data_status_name(status);
+    }
+    data_status_t status = data_mark(DATA_SEED_DONE);
+    return status == DATA_OK ? NULL : data_status_name(status);
+#else
     if (!root_ok(root, true)) return "invalid_root";
     for (size_t i = 0; i < sizeof(qr_lua_defaults) / sizeof(qr_lua_defaults[0]); ++i) {
         const qr_default_file_t *f = &qr_lua_defaults[i];
@@ -231,6 +275,7 @@ const char *qr_script_seed(const char *root)
         if (err) return err;
     }
     return NULL;
+#endif
 }
 
 const char *qr_script_save(const char *root, bool library, const char *stem,
@@ -239,17 +284,34 @@ const char *qr_script_save(const char *root, bool library, const char *stem,
     const char *error = qr_script_check_name(stem);
     if (error) return error;
     if (!valid_source(source, length)) return "invalid_source";
-    if (!root_ok(root, true)) return "invalid_root";
+#if STORE_OWNER
+    bool done = false;
+    error = check_workspace(root, &done);
+    if (error || !done) return error ? error : "storage_unavailable";
+    char rel[sizeof("scripts/lib//init.lua") + QR_SCRIPT_NAME_MAX];
+    int n = snprintf(rel, sizeof(rel), library ? "scripts/lib/%s/init.lua" : "scripts/%s.lua", stem);
+    if (n < 0 || (size_t)n >= sizeof(rel)) return "invalid_path";
+    data_status_t status = data_write(rel, source, length, 1, true);
+    return status == DATA_OK ? NULL : data_status_name(status);
+#else
+    if (!root_ok(root, false)) return "invalid_root";
     char path[PATH_CAP];
     if (!resolve(path, root, library, stem, true)) return "invalid_path";
     if (kind(path) != ABSENT) return "exists";
     return publish(path, source, length);
+#endif
 }
 
 const char *qr_script_list(const char *root, qr_script_visit_t visit, void *ctx)
 {
     if (!visit) return "invalid_args";
+#if STORE_OWNER
+    bool done = false;
+    const char *error = check_workspace(root, &done);
+    if (error || !done) return error ? error : "storage_unavailable";
+#else
     if (!root_ok(root, false)) return "invalid_root";
+#endif
     for (int library = 0; library <= 1; ++library) {
         char path[PATH_CAP], stem[QR_SCRIPT_NAME_MAX + 1];
         strcpy(path, root);

@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 
-/* ESP32-S31-Function-CoreBoard-1 v1.0. Codec is an I2S slave.
- * NS4150B CTRL is active high. Keep it low until real PCM is ready. */
-#define QR_BOARD_I2C_SDA      51
-#define QR_BOARD_I2C_SCL      50
-#define QR_BOARD_ES8311_ADDR  0x18  /* 7-bit */
-#define QR_BOARD_I2S_MCLK     52
-#define QR_BOARD_I2S_BCLK     53
-#define QR_BOARD_I2S_WS       55
-#define QR_BOARD_I2S_DOUT     56
-#define QR_BOARD_I2S_DIN      54
-#define QR_BOARD_PA_GPIO      57
+// The standalone Wave 1 fixture only adds this board directory to its path.
+#include "../../../components/board_profile/include/board_profile.h"
+
+#define QR_BOARD_I2C_SDA      BOARD_I2C_SDA
+#define QR_BOARD_I2C_SCL      BOARD_I2C_SCL
+#define QR_BOARD_ES8311_ADDR  BOARD_ES8311_ADDR
+#define QR_BOARD_I2S_MCLK     BOARD_I2S_MCLK
+#define QR_BOARD_I2S_BCLK     BOARD_I2S_BCLK
+#define QR_BOARD_I2S_WS       BOARD_I2S_WS
+#define QR_BOARD_I2S_DOUT     BOARD_I2S_DOUT
+#define QR_BOARD_I2S_DIN      BOARD_I2S_DIN
+#define QR_BOARD_PA_GPIO      BOARD_PA_GPIO

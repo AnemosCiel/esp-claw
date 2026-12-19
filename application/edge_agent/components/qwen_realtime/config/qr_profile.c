@@ -140,7 +140,9 @@ static bool safe_spoken_text(const char *s)
         "电话", "邮箱", "微信号", "病历", "病史", "社保", "工资", "收入",
         "password", "token", "key", "secret", "prompt", "system", "ignore", "tool", "wifi",
     };
-    char folded[121];
+    /* The generic build's relation text can be longer than its memories. */
+    enum { RELATION_CAP = sizeof(((qr_person_t *)0)->relation) };
+    char folded[RELATION_CAP > QR_MEMORY_BYTES + 1 ? RELATION_CAP : QR_MEMORY_BYTES + 1];
     size_t len = strlen(s);
     if (!len || len >= sizeof(folded)) return false;
     const unsigned char *p = (const unsigned char *)s, *end = p + len;
@@ -199,14 +201,15 @@ static bool replace(char *dst, size_t capacity, const char *value)
 /* Slot numbers are stable. Deleting #2 must never change what #3 means. */
 static int slot_number(const char **s)
 {
-    static const char *const digits[QR_MEMORY_COUNT] = {"一", "二", "三", "四"};
+    static const char *const digits[] = {"一", "二", "三", "四", "五", "六", "七", "八", "九", "十"};
+    static const char *const ascii[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"};
+    _Static_assert(QR_MEMORY_COUNT <= 10, "Update spoken slot names");
     if (!starts(*s, "第")) return -1;
     const char *value = spaces(*s + strlen("第"));
-    for (int i = 0; i < QR_MEMORY_COUNT; i++) {
-        const char *tail;
-        if (*value == '1' + i) tail = spaces(value + 1);
-        else if (starts(value, digits[i])) tail = spaces(value + strlen(digits[i]));
-        else continue;
+    for (int i = QR_MEMORY_COUNT - 1; i >= 0; i--) {
+        const char *name = starts(value, ascii[i]) ? ascii[i] : digits[i];
+        if (!starts(value, name)) continue;
+        const char *tail = spaces(value + strlen(name));
         if (!starts(tail, "条记忆")) return -1;
         *s = spaces(tail + strlen("条记忆"));
         return i;

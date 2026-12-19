@@ -19,7 +19,8 @@ typedef struct {
     size_t peak_bytes;
 } qr_lua_result_t;
 
-// Trusted embedded source only. Pass up to four validated scalar arguments.
-// NULL means success. Only the caller may commit the staged light change.
+// Called on the serial voice worker with up to four validated scalar arguments.
+// NULL means success. Commit a staged light change only under the engine
+// output barrier for the job's original epoch.
 const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *args,
                        size_t count, bool allow_light, qr_lua_result_t *out);

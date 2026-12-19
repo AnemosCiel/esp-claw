@@ -544,7 +544,7 @@ static void test_profiles(void)
     strcpy(profile.people[0].relation, "first-relation");
     strcpy(profile.people[0].memories[3], "first-secret");
     request(PROFILE_POST, READ_ACTIVE, "text/plain", 400);
-    char oversized[2562];
+    char oversized[2818];
     memset(oversized, ' ', sizeof(oversized) - 1);
     oversized[sizeof(oversized) - 1] = 0;
     PROFILE(oversized, 400);
@@ -607,7 +607,12 @@ static void test_profiles(void)
     PROFILE(EDIT_SECOND, 500);
     save_result = QR_PROFILE_OK;
     assert(!profile.revision && profile.active == 1 && !profile.people[1].relation[0]);
+    strcpy(profile.people[1].memories[4], "retained-five");
+    strcpy(profile.people[1].memories[9], "retained-ten");
     PROFILE(EDIT_SECOND, 200);
+    assert(!strcmp(profile.people[1].memories[4], "retained-five") &&
+           !strcmp(profile.people[1].memories[9], "retained-ten") &&
+           !strstr(req.reply, "retained-"));
     assert(profile.revision == 1 && profile.active == 1 && strstr(req.reply, "second-relation"));
     assert(strstr(req.reply, "\"memory1\":\"tea\"") && !strstr(req.reply, "first-"));
     assert(strstr(req.reply, "\"care\":\"listen-first\"") && !strcmp(profile.people[1].care, "listen-first"));
@@ -642,7 +647,7 @@ static void test_profiles(void)
     assert(full && cJSON_AddStringToObject(full, "op", "save") && cJSON_AddNumberToObject(full, "slot", 3) &&
            cJSON_AddNumberToObject(full, "revision", profile.revision) && cJSON_AddBoolToObject(full, "activate", false));
     const char *keys[] = {"relation", "care", "soul", "memory1", "memory2", "memory3", "memory4"};
-    const size_t limits[] = {120, 96, 240, 96, 96, 96, 96};
+    const size_t limits[] = {120, 96, 240, 128, 128, 128, 128};
     for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
         char value[241];
         memset(value, '"', limits[i]);
@@ -660,22 +665,30 @@ static void test_profiles(void)
         assert(cJSON_AddStringToObject(styles, qr_style_voices[i], value));
     }
     char *payload = cJSON_PrintUnformatted(full);
-    assert(payload && strlen(payload) == 2450);
+    assert(payload && strlen(payload) == 2706);
     PROFILE(payload, 400);
     free(payload);
     for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
         cJSON_GetObjectItemCaseSensitive(styles, qr_style_voices[i])->valuestring[96] = 0;
     }
     payload = cJSON_PrintUnformatted(full);
-    assert(payload && strlen(payload) == 2444);
+    assert(payload && strlen(payload) == 2700);
     PROFILE(payload, 200);
     assert(strlen(profile.people[2].care) == 96 && strlen(profile.soul) == 240 && profile.active == 2);
-    assert(strlen(req.reply) == 2426 && profile.revision == UINT32_MAX);
+    assert(strlen(req.reply) == 2682 && profile.revision == UINT32_MAX);
+    for (unsigned i = 0; i < 4; ++i) assert(strlen(profile.people[2].memories[i]) == 128);
     for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
         assert(strlen(profile.styles[i]) == 96 && profile.styles[i][i] == '"');
     }
     cJSON_Delete(full);
     free(payload);
+    profile.revision = UINT64_C(9007199254740993);
+    PROFILE(READ_ACTIVE, 200);
+    assert(strstr(req.reply, "\"revision\":\"9007199254740993\""));
+    PROFILE(PROFILE_EDIT("2", "\"9007199254740992\"", "true", "", ""), 409);
+    PROFILE(PROFILE_EDIT("2", "\"9007199254740993\"", "true", "", ""), 200);
+    assert(profile.revision == UINT64_C(9007199254740994));
+    assert(!strcmp(profile.people[1].memories[9], "retained-ten"));
     voice_state = "standby";
 }
 

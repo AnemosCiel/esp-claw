@@ -9,24 +9,36 @@
 #include <time.h>
 #include "lua.h"
 #include "lauxlib.h"
+#include "engine_caps.h"
+#if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
+#include "engine.h"
+#include "engine_arena.h"
+#endif
+#ifdef ENGINE_HOST_TEST
+#include "engine_internal.h"
+#endif
 #ifdef ESP_PLATFORM
-#include <stdatomic.h>
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
-#include "qr_worker.h"
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
 
-_Static_assert(sizeof(lua_Integer) == 4, "Lua ABI requires LUA_32BITS");
+_Static_assert(LUA_32BITS == 1 && sizeof(lua_Integer) == 4 && sizeof(lua_Number) == 4,
+               "Lua ABI requires LUA_32BITS");
 enum {
-    MAX_SOURCE = 4096, MAX_ARGS = 4, MAX_NAME = 64, MAX_TEXT = 192,
+    MAX_SOURCE = 12 * 1024, MAX_ARGS = 4, MAX_NAME = 64, MAX_TEXT = 192,
     HEAP_LIMIT = 128 * 1024, HOOK_STEP = 100, INSTRUCTIONS = 50000, TIME_US = 100000
 };
 
 typedef struct {
+#if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
+    engine_arena_t arena;
+#endif
     const char *source;
-    size_t length, count;
+    size_t length, count, offset;
+    uint32_t epoch;
     const qr_lua_arg_t *args;
     bool allow_light;
     int64_t deadline;
@@ -38,7 +50,9 @@ typedef struct {
 
 static int64_t now_us(void)
 {
-#ifdef ESP_PLATFORM
+#ifdef ENGINE_HOST_TEST
+    return (int64_t)e_now_us();
+#elif defined(ESP_PLATFORM)
     return esp_timer_get_time();
 #elif defined(_WIN32)
     return (int64_t)GetTickCount64() * 1000;
@@ -55,13 +69,17 @@ static void *allocate(void *ud, void *ptr, size_t old, size_t size)
     // For new objects Lua passes a type tag in place of the old size.
     size_t base = r->used - (ptr ? old : 0);
     if (!size) {
+#if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
+        engine_arena_free(&r->arena, ptr);
+#else
         free(ptr);
+#endif
         r->used = base;
         return NULL;
     }
     if (size > HEAP_LIMIT - base) return NULL;
-#ifdef ESP_PLATFORM
-    void *p = heap_caps_realloc(ptr, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
+    void *p = engine_arena_resize(&r->arena, ptr, size);
 #else
     void *p = realloc(ptr, size);
 #endif
@@ -86,10 +104,45 @@ static int fail(lua_State *L, const char *reason)
     return lua_error(L);
 }
 
+static bool cancelled(const run_t *r)
+{
+#if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
+    return !engine_epoch_valid(r->epoch);
+#else
+    (void)r;
+    return false;
+#endif
+}
+
+static const char *read_source(lua_State *L, void *ud, size_t *size)
+{
+    (void)L;
+    run_t *r = ud;
+    *size = 0;
+#ifdef ENGINE_HOST_TEST
+    E_PROBE(E_VOICE_CHUNK);
+#endif
+    if (cancelled(r)) r->error = "cancelled";
+    else if (now_us() >= r->deadline) r->error = "budget";
+    if (r->error || r->offset == r->length) return NULL;
+    size_t remaining = r->length - r->offset;
+    *size = remaining > 256 ? 256 : remaining;
+    const char *chunk = r->source + r->offset;
+    r->offset += *size;
+    return chunk;
+}
+
 static void budget(lua_State *L, lua_Debug *ar)
 {
     (void)ar;
     run_t *r = context(L);
+#ifdef ENGINE_HOST_TEST
+    E_PROBE(E_VOICE_HOOK);
+#endif
+    if (cancelled(r)) {
+        fail(L, "cancelled");
+        return;
+    }
     if (r->remaining <= HOOK_STEP || now_us() >= r->deadline) {
         fail(L, "budget");
         return;
@@ -173,16 +226,24 @@ static int scalar_string(lua_State *L)
     return 1;
 }
 
+static int deny_light(lua_State *L)
+{
+    return fail(L, "light_denied");
+}
+
 static int execute(lua_State *L)
 {
     run_t *r = context(L);
-    static const luaL_Reg methods[] = {
-        {"light", light}, {"uptime_s", uptime}, {"internal_free_kib", internal_free},
-        {"psram_free_kib", psram_free}, {"local_time", local_time}, {NULL, NULL}
+    static const engine_capability_t caps[] = {
+        {ENGINE_VOICE, ENGINE_PURE, NULL, "tostring", scalar_string, NULL},
+        {ENGINE_VOICE, ENGINE_LIGHT, "device", "light", light, deny_light},
+        {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "uptime_s", uptime, NULL},
+        {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "internal_free_kib", internal_free, NULL},
+        {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "psram_free_kib", psram_free, NULL},
+        {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "local_time", local_time, NULL},
     };
-    luaL_newlib(L, methods);
-    lua_setglobal(L, "device");
-    lua_register(L, "tostring", scalar_string);
+    unsigned grants = ENGINE_DIAGNOSTICS | (r->allow_light ? ENGINE_LIGHT : 0);
+    engine_bind_caps(L, ENGINE_VOICE, grants, caps, sizeof(caps) / sizeof(caps[0]));
     lua_createtable(L, 0, (int)r->count);
     for (size_t i = 0; i < r->count; ++i) {
         const qr_lua_arg_t *a = &r->args[i];
@@ -195,8 +256,10 @@ static int execute(lua_State *L)
         lua_setfield(L, -2, a->name);
     }
     lua_setglobal(L, "args");
-    int status = luaL_loadbufferx(L, r->source, r->length, "=skill", "t");
+    int status = lua_load(L, read_source, r, "=skill", "t");
+    if (r->error) return fail(L, r->error);
     if (status != LUA_OK) return fail(L, status == LUA_ERRMEM ? "memory" : "syntax");
+    if (cancelled(r)) return fail(L, "cancelled");
     if (now_us() >= r->deadline) return fail(L, "budget");
     lua_sethook(L, budget, LUA_MASKCOUNT, HOOK_STEP);
     lua_call(L, 0, LUA_MULTRET);
@@ -254,75 +317,9 @@ static void run_vm(run_t *r)
         r->error = status == LUA_ERRMEM ? "memory" : "runtime";
     }
     lua_close(L);
-    if (now_us() >= r->deadline) r->error = "budget";
+    if (cancelled(r)) r->error = "cancelled";
+    else if (now_us() >= r->deadline) r->error = "budget";
 }
-
-#ifdef ESP_PLATFORM
-// Own every input until teardown. A late worker can only modify this job,
-// never the RX stack. At most one parked task can await the next call.
-typedef struct {
-    run_t run;
-    qr_lua_arg_t args[MAX_ARGS];
-    char names[MAX_ARGS][MAX_NAME + 1], texts[MAX_ARGS][MAX_TEXT + 1];
-    atomic_bool done;
-    char source[];
-} job_t;
-
-static void worker(void *arg)
-{
-    job_t *job = arg;
-    run_vm(&job->run);
-    atomic_store(&job->done, true);
-    for (;;) vTaskSuspend(NULL);
-}
-
-static bool parked(job_t *job, TaskHandle_t task)
-{
-    return atomic_load(&job->done) && eTaskGetState(task) == eSuspended;
-}
-
-static const char *dispatch(run_t *run)
-{
-    static job_t *job;
-    static TaskHandle_t task;
-    if (job) {
-        if (!parked(job, task)) return "busy";
-        qr_worker_delete(task);
-        free(job);
-    }
-    job = heap_caps_calloc(1, sizeof(*job) + run->length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!job) return "memory";
-    atomic_init(&job->done, false);
-    job->run = *run;
-    memcpy(job->source, run->source, run->length);
-    job->run.source = job->source;
-    job->run.args = job->args;
-    for (size_t i = 0; i < run->count; ++i) {
-        const qr_lua_arg_t *a = &run->args[i];
-        job->args[i] = (qr_lua_arg_t){
-            .name = strcpy(job->names[i], a->name), .type = a->type, .number = a->number
-        };
-        if (a->type == QR_LUA_STRING) job->args[i].text = strcpy(job->texts[i], a->text);
-    }
-    if (!qr_worker_start(worker, "qr_lua", 32768, job, 4, &task)) {
-        free(job);
-        job = NULL;
-        return "memory";
-    }
-    // Bound caller latency even if the scheduler delays teardown. Never kill
-    // a running VM or delete a WithCaps task still running on another core.
-    while (!parked(job, task)) {
-        if (now_us() >= run->deadline + 50000) return "budget";
-        vTaskDelay(1);
-    }
-    run->result = job->run.result;
-    const char *error = job->run.error;
-    qr_worker_delete(task);
-    free(job);
-    job = NULL;
-    return error;
-}
-#endif
 
 const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *args,
                        size_t count, bool allow_light, qr_lua_result_t *out)
@@ -344,15 +341,18 @@ const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *ar
         .source = source, .length = length, .count = count, .args = args, .allow_light = allow_light,
         .deadline = now_us() + TIME_US, .remaining = INSTRUCTIONS
     };
-#ifdef ESP_PLATFORM
-    static atomic_flag busy = ATOMIC_FLAG_INIT;
-    if (atomic_flag_test_and_set(&busy)) return "busy";
-    const char *error = dispatch(&run);
-    atomic_flag_clear(&busy);
-#else
-    run_vm(&run);
-    const char *error = run.error;
+#if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
+    // Engine owns the permanent 32 KiB voice stack. Never execute on WS RX,
+    // on another worker, or using a new epoch after a delayed job was killed.
+    run.epoch = engine_voice_epoch();
+    if (cancelled(&run)) return "cancelled";
+    if (!engine_arena_open(&run.arena, HEAP_LIMIT)) return "memory";
 #endif
+    run_vm(&run);
+#if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
+    engine_arena_close(&run.arena);
+#endif
+    const char *error = run.error;
     if (!error) *out = run.result;
     else out->peak_bytes = run.result.peak_bytes;
     return error;

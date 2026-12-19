@@ -48,19 +48,26 @@ typedef atomic_bool *SemaphoreHandle_t;
 #define ESP_TLS_ERR_SSL_WANT_READ (-0x6900)
 #define ESP_TLS_ERR_SSL_WANT_WRITE (-0x6880)
 #define ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME 0x8001
-typedef struct esp_mock_tls_error { int last_error; } *esp_tls_error_handle_t;
+#define CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS 1
+#define CONFIG_MBEDTLS_SSL_PROTO_TLS1_2 1
+#define ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED 0x8002
+enum { ESP_TRANSPORT_SESSION_TICKET_SAVE, ESP_TRANSPORT_SESSION_TICKET_USE };
+typedef struct esp_mock_tls_error { int last_error, esp_tls_flags; } *esp_tls_error_handle_t;
 #define pdMS_TO_TICKS(ms) (ms)
 #define portMAX_DELAY UINT_MAX
 
 static struct socket_mock tls, gate;
 static atomic_int session_fault;
 static int connect_error;
-static bool missing_error;
+static bool missing_error, fail_ticket, verify_error;
+static unsigned saved, reused, tls_created;
+static int last_timeout;
 static esp_tls_error_handle_t esp_transport_get_error_handle(esp_transport_handle_t t)
 {
     static struct esp_mock_tls_error error;
     CHECK(t == &tls);
     error.last_error = connect_error;
+    error.esp_tls_flags = verify_error;
     return missing_error ? NULL : &error;
 }
 static int native_context;
@@ -112,6 +119,12 @@ static int esp_transport_set_context_data(esp_transport_handle_t t, void *ctx)
 static int esp_transport_connect(esp_transport_handle_t t, const char *host, int port, int ms)
 {
     ++connects;
+    last_timeout = ms;
+    if (fail_ticket) {
+        fail_ticket = false;
+        now_us += 25000;
+        return -1;
+    }
     if (connect_error) {
         return -1;
     }
@@ -154,7 +167,23 @@ static int esp_transport_write(esp_transport_handle_t t, const char *buf, int le
     return len;
 }
 
-#include "qr_transport.h"
+// White-box gate tests inject the socket implementation in this translation unit.
+static SemaphoreHandle_t xSemaphoreCreateMutex(void) { return &io; }
+static void vSemaphoreDelete(SemaphoreHandle_t lock) { CHECK(lock == &io); }
+static esp_transport_handle_t qr_new_tls(void) { ++tls_created; return &tls; }
+static int esp_transport_ssl_session_ticket_operation(esp_transport_handle_t t, int operation)
+{
+    CHECK(t == &tls);
+    if (operation == ESP_TRANSPORT_SESSION_TICKET_SAVE) ++saved;
+    else if (operation == ESP_TRANSPORT_SESSION_TICKET_USE) ++reused;
+    else return -1;
+    return ESP_OK;
+}
+static int esp_transport_close(esp_transport_handle_t t) { return t == &tls ? 0 : -1; }
+static esp_transport_handle_t esp_transport_init(void) { return &gate; }
+static void esp_transport_destroy(esp_transport_handle_t t) { CHECK(t == &tls || t == &gate); }
+#include "qr_transport.c"
+static qr_transport_t *mock_link;
 
 typedef enum { WIFI_PS_NONE, WIFI_PS_MIN_MODEM, WIFI_PS_MAX_MODEM } wifi_ps_type_t;
 static wifi_ps_type_t wifi_policy;
@@ -225,7 +254,7 @@ static int qr_wait_socket(int fd, int ms, bool write)
     if (tx.base) {
         CHECK(fd == 7 && !atomic_load(&io) && ms > 0);
         int delay = tx.poll_ms;
-        if (atomic_load(&qr_link.tx_pending)) {
+        if (atomic_load(&mock_link->tx_pending)) {
             CHECK(tx.calls > 0 && write == (tx.result[tx.calls - 1] != ESP_TLS_ERR_SSL_WANT_READ));
             ++tx.waits;
             tx.read_waits += !write;
@@ -236,7 +265,7 @@ static int qr_wait_socket(int fd, int ms, bool write)
                 available = 1;
                 CHECK(gate.poll_read(&gate, 0) == 0);
                 CHECK(gate.read(&gate, message, 1, 2) < 0 && available == 1);
-                qr_link.deadline_us = 0;
+                mock_link->deadline_us = 0;
                 available = 0;
             }
             if (tx.cancel) {
@@ -280,38 +309,38 @@ static void transport(void)
     CHECK(!qr_ticket_valid("wss://a/model", "wss://a/model", 300000000, 300000000));
     CHECK(!qr_ticket_valid("wss://a/model", "wss://b/model", 300000000, 1));
     CHECK(!qr_ticket_valid("wss://a/model", "wss://a/other", 300000000, 1));
-    qr_link.io = &io;
-    qr_link.tls = &tls;
-    qr_link.gate = &gate;
-    CHECK(!qr_tls_bind(&session_fault));
+    mock_link = qr_transport_create();
+    CHECK(mock_link && !qr_transport_create());
+    CHECK(!qr_transport_open(mock_link, &session_fault, "wss://a/model", false));
+    qr_transport_close(mock_link, NULL);
     tls.context = &native_context;
-    CHECK(qr_tls_bind(&session_fault));
+    CHECK(qr_transport_open(mock_link, &session_fault, "wss://a/model", false) == &gate);
     CHECK(gate.context == tls.context);
     CHECK(gate.connect(&gate, "workspace", 443, 8000) == 0);
-    CHECK(qr_link.nodelay);
+    CHECK(mock_link->nodelay);
     CHECK(gate.connect(&gate, "redirect", 443, 8000) < 0);
-    CHECK(qr_link.redirected && connects == 1 && writes == 0);
+    CHECK(mock_link->redirected && connects == 1 && writes == 0);
     CHECK(gate.close(&gate) == 0);
     CHECK(gate.context == &native_context && gate.write(&gate, "x", 1, 1500) < 0);
 
-    CHECK(qr_tls_bind(&session_fault));
+    CHECK(qr_tls_bind(mock_link, &session_fault));
     no_nodelay = true;
-    CHECK(!qr_link.redirected && gate.connect(&gate, "workspace", 443, 8000) == 0);
-    CHECK(!qr_link.nodelay);
+    CHECK(!mock_link->redirected && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(!mock_link->nodelay);
     no_nodelay = false;
     CHECK(gate.poll_read(&gate, 1000) == 0); // healthy idle
-    CHECK(!atomic_load(&qr_link.rx_timeout));
-    CHECK(!qr_link.deadline_us);
+    CHECK(!atomic_load(&mock_link->rx_timeout));
+    CHECK(!mock_link->deadline_us);
     available = 4096;
     int64_t start = now_us;
     CHECK(gate.read(&gate, message, 4096, 8000) == 4096);
     CHECK(gate.read(&gate, message, 4096, 8000) < 0); // stalled payload, never zero
     CHECK(now_us - start == 8000000);
-    CHECK(atomic_load(&qr_link.rx_timeout));
+    CHECK(atomic_load(&mock_link->rx_timeout));
     CHECK(gate.close(&gate) == 0 && gate.read(&gate, message, 1, 8000) < 0);
 
-    CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
-    CHECK(!atomic_load(&qr_link.rx_timeout));
+    CHECK(qr_tls_bind(mock_link, &session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(!atomic_load(&mock_link->rx_timeout));
     next_chunk_ms = 200;
     start = now_us;
     qr_fragment_t f = {0};
@@ -321,17 +350,17 @@ static void transport(void)
         }
         int n = gate.read(&gate, source, 4096, 8000);
         CHECK(n == 4096);
-        qr_tls_frame_progress(offset, 61440, n);
+        qr_transport_frame_progress(mock_link, offset, 61440, n);
         CHECK(qr_fragment_push(&f, message, 1, true, offset, 61440, source, n) ==
               (offset + n == 61440 ? QR_COMPLETE : QR_MORE));
     }
     CHECK(now_us - start == 3000000 && writes == 1 && f.used == 61440);
-    CHECK(!qr_link.deadline_us && gate.write(&gate, "mic", 3, 1500) == 3);
+    CHECK(!mock_link->deadline_us && gate.write(&gate, "mic", 3, 1500) == 3);
     // An unfinished frame cannot extend the deadline by trickling bytes.
     start = now_us;
     next_chunk_ms = 3000;
     CHECK(gate.read(&gate, source, 4096, 8000) == 4096);
-    qr_tls_frame_progress(0, 61440, 4096);
+    qr_transport_frame_progress(mock_link, 0, 61440, 4096);
     next_chunk_ms = 5100;
     CHECK(gate.read(&gate, source, 4096, 8000) < 0);
     CHECK(now_us - start == 8000000 && connects == 3);
@@ -341,28 +370,28 @@ static void transport(void)
 static void dns_recovery(void)
 {
     connect_error = ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME;
-    CHECK(qr_tls_bind(&session_fault));
+    CHECK(qr_tls_bind(mock_link, &session_fault));
     CHECK(gate.connect(&gate, "workspace", 443, 8000) < 0);
     qr_first_fault(&session_fault, NET_LINK); // subsequent generic WS event
     CHECK(atomic_load(&session_fault) == NET_DNS);
     atomic_store(&session_fault, NET_HANDSHAKE); // deadline won the race
-    CHECK(qr_tls_bind(&session_fault));
+    CHECK(qr_tls_bind(mock_link, &session_fault));
     CHECK(gate.connect(&gate, "workspace", 443, 8000) < 0);
     CHECK(atomic_load(&session_fault) == NET_HANDSHAKE);
     atomic_store(&session_fault, NET_OK);
     missing_error = true;
-    CHECK(qr_tls_bind(&session_fault));
+    CHECK(qr_tls_bind(mock_link, &session_fault));
     CHECK(gate.connect(&gate, "workspace", 443, 8000) < 0);
     CHECK(atomic_load(&session_fault) == NET_OK);
     missing_error = false;
     connect_error = 42;
-    CHECK(qr_tls_bind(&session_fault));
+    CHECK(qr_tls_bind(mock_link, &session_fault));
     CHECK(gate.connect(&gate, "workspace", 443, 8000) < 0);
     qr_first_fault(&session_fault, NET_LINK);
     CHECK(atomic_load(&session_fault) == NET_LINK);
     atomic_store(&session_fault, NET_OK);
     connect_error = 0;
-    CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(qr_tls_bind(mock_link, &session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
     CHECK(atomic_load(&session_fault) == NET_OK);
 
     qr_retry_t retry = {0};
@@ -385,7 +414,7 @@ static void dns_recovery(void)
 
 static void begin_write(const char *text)
 {
-    CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(qr_tls_bind(mock_link, &session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
     memset(&tx, 0, sizeof(tx));
     tx.base = text;
     tx.length = (int)strlen(text);
@@ -404,7 +433,7 @@ static void write_retries(void)
     tx.probe_rx = true;
     CHECK(gate.write(&gate, tx.base, tx.length, 8000) == 7);
     CHECK(tx.calls == 5 && tx.accepted == 7 && tx.waits == 4 && tx.read_waits == 1);
-    CHECK(!atomic_load(&qr_link.tx_pending) && !atomic_load(&qr_link.stopped));
+    CHECK(!atomic_load(&mock_link->tx_pending) && !atomic_load(&mock_link->stopped));
 
     // The poll, WS header and payload share one deadline. No second header.
     begin_write("header");
@@ -421,11 +450,11 @@ static void write_retries(void)
     tx.accepted = 0;
     CHECK(gate.write(&gate, tx.base, 7, 1500) < 0);
     CHECK(tx.calls == 2 && tx.accepted == 1 && now_us - start == 1500000);
-    CHECK(atomic_load(&qr_link.tx_timeout));
-    CHECK(atomic_load(&qr_link.stopped) && !atomic_load(&qr_link.tx_pending));
+    CHECK(atomic_load(&mock_link->tx_timeout));
+    CHECK(atomic_load(&mock_link->stopped) && !atomic_load(&mock_link->tx_pending));
 
     begin_write("ping");
-    CHECK(!atomic_load(&qr_link.tx_timeout));
+    CHECK(!atomic_load(&mock_link->tx_timeout));
     tx.result[0] = 4;
     CHECK(gate.poll_write(&gate, 1500) == 1);
     CHECK(gate.write(&gate, tx.base, 4, 1500) == 4);
@@ -440,24 +469,24 @@ static void write_retries(void)
     start = now_us;
     tx.wait_ms = 400;
     CHECK(gate.write(&gate, tx.base, tx.length, 1500) < 0);
-    CHECK(tx.calls == 4 && now_us - start == 1500000 && !atomic_load(&qr_link.tx_pending));
+    CHECK(tx.calls == 4 && now_us - start == 1500000 && !atomic_load(&mock_link->tx_pending));
 
     begin_write("spurious readiness");
     start = now_us;
     CHECK(gate.write(&gate, tx.base, tx.length, 3) < 0);
-    CHECK(tx.calls == 3 && now_us - start == 3000 && !atomic_load(&qr_link.tx_pending));
+    CHECK(tx.calls == 3 && now_us - start == 3000 && !atomic_load(&mock_link->tx_pending));
 
     begin_write("stopped");
     tx.cancel = true;
     tx.result[0] = ESP_TLS_ERR_SSL_WANT_WRITE;
     CHECK(gate.write(&gate, tx.base, tx.length, 1500) < 0);
-    CHECK(tx.calls == 1 && !atomic_load(&qr_link.tx_pending) && !atomic_load(&io));
+    CHECK(tx.calls == 1 && !atomic_load(&mock_link->tx_pending) && !atomic_load(&io));
 
     begin_write("fatal");
     tx.result[0] = -123;
     CHECK(gate.write(&gate, tx.base, tx.length, 1500) < 0);
-    CHECK(tx.calls == 1 && !tx.waits && !atomic_load(&qr_link.tx_pending));
-    CHECK(!atomic_load(&qr_link.tx_timeout));
+    CHECK(tx.calls == 1 && !tx.waits && !atomic_load(&mock_link->tx_pending));
+    CHECK(!atomic_load(&mock_link->tx_timeout));
     begin_write("late");
     tx.result[0] = 4;
     tx.cost_ms = 1501;
@@ -475,11 +504,11 @@ static void slow_reconnect(void)
     available = next_chunk_ms = 0;
     for (unsigned i = 0; i < 3; ++i) {
         CHECK(qr_dialog_poll(&dialog, now_us, false, false));
-        CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
-        CHECK(!qr_link.deadline_us && !qr_link.tx_deadline_us);
-        CHECK(!atomic_load(&qr_link.rx_timeout) && !atomic_load(&qr_link.tx_timeout));
+        CHECK(qr_tls_bind(mock_link, &session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
+        CHECK(!mock_link->deadline_us && !mock_link->tx_deadline_us);
+        CHECK(!atomic_load(&mock_link->rx_timeout) && !atomic_load(&mock_link->tx_timeout));
         CHECK(gate.read(&gate, message, 4096, 8000) < 0);
-        CHECK(atomic_load(&qr_link.rx_timeout) && gate.close(&gate) == 0);
+        CHECK(atomic_load(&mock_link->rx_timeout) && gate.close(&gate) == 0);
         if (i < 2) {
             now_us += qr_retry_delay(&retry, NET_LINK, false) * 1000000LL;
         }
@@ -489,13 +518,66 @@ static void slow_reconnect(void)
     CHECK(qr_receive_deadline(&dialog, now_us, false, false, 0, now_us - 1) == NET_SLEEP);
     CHECK(!qr_dialog_poll(&dialog, now_us + 1, true, true));
     qr_dialog_wake(&dialog, now_us);
-    CHECK(qr_tls_bind(&session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
-    CHECK(!atomic_load(&qr_link.rx_timeout) && !qr_link.deadline_us);
+    CHECK(qr_tls_bind(mock_link, &session_fault) && gate.connect(&gate, "workspace", 443, 8000) == 0);
+    CHECK(!atomic_load(&mock_link->rx_timeout) && !mock_link->deadline_us);
     int64_t deadline = now_us + 20000000;
     CHECK(qr_receive_deadline(&dialog, deadline - 1, false, false, deadline, 0) == NET_OK);
     CHECK(qr_receive_deadline(&dialog, deadline, false, false, deadline, deadline - 1) == NET_HANDSHAKE);
     CHECK(qr_receive_deadline(&dialog, deadline, false, false, 0, 0) == NET_OK);
     CHECK(gate.close(&gate) == 0);
+}
+
+static void ticket_lifecycle(void)
+{
+    const char *url = "wss://a/model";
+    qr_transport_close(mock_link, NULL);
+    available = next_chunk_ms = 0;
+    memset(&tx, 0, sizeof(tx));
+    CHECK(qr_transport_open(mock_link, &session_fault, url, true) == &gate);
+    CHECK(!gate.connect(&gate, "workspace", 443, 1200));
+    int64_t start = now_us;
+    CHECK(!gate.poll_read(&gate, 1000) && now_us - start == 50000);
+    qr_transport_stop(mock_link);
+    CHECK(gate.poll_read(&gate, 1000) < 0);
+    qr_transport_close(mock_link, url);
+    CHECK(saved == 1 && reused == 1);
+
+    unsigned created = tls_created;
+    CHECK(qr_transport_open(mock_link, &session_fault, url, false) == &gate);
+    CHECK(tls_created == created);
+    fail_ticket = true;
+    CHECK(!gate.connect(&gate, "workspace", 443, 1200));
+    qr_connect_stats_t stats = qr_transport_connected(mock_link);
+    CHECK(stats.ticket_attempt && stats.cold_retry && stats.tls_ms == 25);
+    CHECK(last_timeout == 1175 && tls_created == created + 1);
+    qr_transport_close(mock_link, url);
+    CHECK(saved == 1); // The ticket object is never re-armed.
+
+    CHECK(qr_transport_open(mock_link, &session_fault, url, false) == &gate);
+    CHECK(!gate.connect(&gate, "workspace", 443, 1200));
+    qr_transport_close(mock_link, url);
+    CHECK(saved == 2);
+    CHECK(qr_transport_open(mock_link, &session_fault, url, false) == &gate);
+    verify_error = fail_ticket = true;
+    created = tls_created;
+    CHECK(gate.connect(&gate, "workspace", 443, 1200) < 0);
+    CHECK(!qr_transport_connected(mock_link).cold_retry && tls_created == created);
+    verify_error = false;
+    qr_transport_close(mock_link, NULL);
+
+    CHECK(qr_transport_open(mock_link, &session_fault, url, false) == &gate);
+    CHECK(!gate.connect(&gate, "workspace", 443, 1200));
+    qr_transport_close(mock_link, url);
+    created = tls_created;
+    qr_transport_expire(mock_link, "wss://other/model");
+    CHECK(qr_transport_open(mock_link, &session_fault, url, false) == &gate);
+    CHECK(tls_created == created + 1);
+    CHECK(!gate.connect(&gate, "workspace", 443, 1200));
+    qr_transport_close(mock_link, url);
+    CHECK(qr_transport_open(mock_link, &session_fault, url, false) == &gate);
+    now_us += 300000000;
+    CHECK(!gate.connect(&gate, "workspace", 443, 1200));
+    CHECK(!qr_transport_connected(mock_link).ticket_attempt && tls_created == created + 2);
 }
 
 static void fragments(void)
@@ -1124,10 +1206,14 @@ static void profile_limits(void)
         for (unsigned j = 0; j < QR_MEMORY_COUNT; ++j) {
             fill_field(person->memories[j], sizeof(person->memories[j]), utf8);
             if (utf8) {
-                memcpy(person->memories[j], "春夏秋冬" + 3 * j, 3);
+                // Complete the final scalar when capacity is not a multiple of three.
+                size_t size = sizeof(person->memories[j]) - 1;
+                memset(person->memories[j] + size / 3 * 3, 'x', size % 3);
+                memcpy(person->memories[j], "一二三四五六七八九十" + 3 * j, 3);
             } else {
-                person->memories[j][0] = "\"\\"[j & 1];
-                person->memories[j][1] = "\"\\"[j >> 1];
+                for (unsigned bit = 0; bit < 4; ++bit) {
+                    person->memories[j][bit] = "\"\\"[(j >> bit) & 1];
+                }
             }
         }
         CHECK(qr_profile_valid(&profile));
@@ -2021,6 +2107,8 @@ int main(void)
     dns_recovery();
     write_retries();
     slow_reconnect();
+    ticket_lifecycle();
+    qr_transport_destroy(mock_link);
     fragments();
     update();
     profile_update();

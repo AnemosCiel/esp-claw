@@ -20,6 +20,9 @@ typedef struct {
     // Optional pair for adapters that share storage across concurrent sessions.
     bool (*lock)(void);
     void (*unlock)(void);
+    // Installed by the physical USB adapter. Called before the file backend.
+    // A handled command supplies a complete result object, including on error.
+    bool (*runtime)(const char *command, char *result, size_t cap);
 } control_ops_t;
 
 enum { CONTROL_REQUEST_MAX = 4096, CONTROL_RESPONSE_MAX = 8192,

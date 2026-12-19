@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+// ESP32-S31-Function-CoreBoard-1 v1.0. Pure declarations, no driver setup.
+#define BOARD_PROFILE_ID "esp32_s31_coreboard1"
+#define BOARD_I2C_PORT 0
+#define BOARD_I2C_SDA 51
+#define BOARD_I2C_SCL 50
+#define BOARD_ES8311_ADDR 0x18  // 7-bit, codec is an I2S slave.
+#define BOARD_I2S_PORT 0
+#define BOARD_I2S_MCLK 52
+#define BOARD_I2S_BCLK 53
+#define BOARD_I2S_WS 55
+#define BOARD_I2S_DOUT 56
+#define BOARD_I2S_DIN 54
+#define BOARD_PA_GPIO 57       // NS4150B, active high.
+#define BOARD_RGB_PERIPH "rmt_tx"
+#define BOARD_RGB_GPIO 60
+#define BOARD_RGB_RESOLUTION_HZ 10000000
+
+typedef enum {
+    BOARD_OWNER_NONE,
+    BOARD_OWNER_QWEN_AUDIO,
+    BOARD_OWNER_QWEN_LIGHT,
+} board_owner_t;
+
+typedef enum {
+    BOARD_RESOURCE_I2C0,
+    BOARD_RESOURCE_I2S0,
+    BOARD_RESOURCE_ES8311,
+    BOARD_RESOURCE_PA,
+    BOARD_RESOURCE_RMT_TX,
+} board_resource_t;
+
+static inline board_owner_t board_resource_owner(board_resource_t resource)
+{
+    switch (resource) {
+    case BOARD_RESOURCE_I2C0:
+    case BOARD_RESOURCE_I2S0:
+    case BOARD_RESOURCE_ES8311:
+    case BOARD_RESOURCE_PA:
+        return BOARD_OWNER_QWEN_AUDIO;
+    case BOARD_RESOURCE_RMT_TX:
+        return BOARD_OWNER_QWEN_LIGHT;
+    default:
+        return BOARD_OWNER_NONE;
+    }
+}
+
+// Duplicate pin assignments are compile errors. NONE only means this
+// profile has no claim. Other board reservations still apply.
+static inline board_owner_t board_gpio_owner(int gpio)
+{
+    switch (gpio) {
+    case BOARD_I2C_SDA:
+    case BOARD_I2C_SCL:
+        return board_resource_owner(BOARD_RESOURCE_I2C0);
+    case BOARD_I2S_MCLK:
+    case BOARD_I2S_BCLK:
+    case BOARD_I2S_WS:
+    case BOARD_I2S_DOUT:
+    case BOARD_I2S_DIN:
+        return board_resource_owner(BOARD_RESOURCE_I2S0);
+    case BOARD_PA_GPIO:
+        return board_resource_owner(BOARD_RESOURCE_PA);
+    case BOARD_RGB_GPIO:
+        return board_resource_owner(BOARD_RESOURCE_RMT_TX);
+    default:
+        return BOARD_OWNER_NONE;
+    }
+}

@@ -43,8 +43,12 @@ int main(void)
 #endif
     CHECK(base && !strncmp(base + 1, "script-store-", 13));
     CHECK(access("scripts", F_OK) != 0);
+    CHECK(qr_script_seed(root));
+    CHECK(qr_script_save(root, false, "test", "x", 1));
     strcat(root, "/scripts");
     CHECK(qr_script_seed("relative"));
+    CHECK(qr_script_save(root, false, "test", "x", 1));
+    CHECK(access("scripts", F_OK) != 0);
     CHECK(!qr_script_seed(root));
     unsigned counts[2] = {0};
     CHECK(!qr_script_list(root, visit, counts));

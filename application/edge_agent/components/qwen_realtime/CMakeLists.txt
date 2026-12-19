@@ -6,6 +6,7 @@ if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME)
         PRIV_INCLUDE_DIRS "." "audio" "net" "../../boards/espressif/esp32_s31_coreboard1"
         PRIV_REQUIRES nvs_flash esp_timer esp_event esp_netif esp_wifi mbedtls tcp_transport
                       esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_rmt esp_board_manager
+                      board_profile engine data_store s31_json
     )
 else()
     idf_component_register()

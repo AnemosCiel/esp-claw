@@ -14,6 +14,7 @@
 #include "qwen_realtime.h"
 #include "realtime_control_platform.h"
 #include "realtime_lua_cli.h"
+#include "s31_runtime.h"
 #include "wifi_manager.h"
 
 static const char *TAG = "realtime_app";
@@ -122,6 +123,9 @@ void app_main(void)
     esp_err_t err = nvs_flash_init();
     if (err == ESP_OK) err = app_config_init();
     ESP_ERROR_CHECK(esp_board_manager_init());
+    // Complete recovery before either HTTP or voice can observe a profile.
+    // An NVS failure must not become an empty first boot on a healthy DATA.
+    if (err == ESP_OK) s31_runtime_init();
     ESP_ERROR_CHECK(wifi_manager_init());
     bool readonly;
     err = start_network(err, &readonly);

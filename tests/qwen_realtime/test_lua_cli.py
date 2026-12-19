@@ -132,14 +132,16 @@ def edgecraft(port, scripts, directory):
 def run(tmp):
     cjson = APP / "managed_components/espressif__cjson/cJSON"
     exe = tmp / "bridge.exe"
-    subprocess.run([sys.argv[1], "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+    shared_json = APP / "components/s31_json"
+    subprocess.run([sys.argv[1], "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread",
+                    "-I", shared_json / "include", shared_json / "s31_json.c",
                     "-I", APP / "main", "-I", LUA, "-I", ROOT / ".ci/host",
                     "-I", cjson, HERE / "lua_cli_bridge.c", APP / "main/realtime_control.c",
                     APP / "main/realtime_lua_commands.c", cjson / "cJSON.c",
                     LUA / "qr_script_store.c", "-o", exe], check=True)
     scripts = tmp / "scripts"
     lua = tmp / "lua.exe"
-    subprocess.run([sys.argv[1], "-std=c11", "-DLUA_32BITS=1",
+    subprocess.run([sys.argv[1], "-std=c11", "-DLUA_32BITS=1", "-DLUAI_MAXCCALLS=32",
                     APP / "managed_components/espressif__lua/lua/onelua.c",
                     "-lm", "-o", lua], check=True)
     source = ("-- 示例\n" * 104 + "return 42\n").encode()

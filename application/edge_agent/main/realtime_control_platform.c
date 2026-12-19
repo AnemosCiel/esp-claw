@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "realtime_control_platform.h"
 
-#include "sdkconfig.h"
+#if !defined(ESP_PLATFORM) && !defined(QR_SCRIPT_DATA_STORE)
+#error "The production control adapter requires the data store owner"
+#endif
+
 #include "claw_paths.h"
+#include "data_store.h"
 #include "esp_mac.h"
-#include "esp_partition.h"
-#include "esp_rom_crc.h"
-#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "psa/crypto.h"
@@ -29,71 +30,28 @@ static void backend_unlock(void)
     xSemaphoreGive(backend_mutex);
 }
 
-// IDF 6.1 WL_Flash::init may rewrite both state areas before FatFs sees
-// format_if_mount_failed. Accept only an existing, recoverable WL v2 volume.
-// The SDK structs are private C++ types. These are their on-disk fields,
-// also emitted by wl_fatfsgen.py, omitting config padding after its CRC.
-static bool valid_wl_volume(const esp_partition_t *p)
+// Published once at boot, before transport tasks start. An incomplete seed
+// must never make a partially populated workspace writable through the CLI.
+static char scripts[48];
+
+const char *s31_seed_defaults(void)
 {
-    enum { SECTOR = 4096, RECORD = 16, VERSION = 2 };
-    struct {
-        uint32_t start, size, page, sector, rate, record, version, buffer, crc;
-    } cfg;
-    struct {
-        uint32_t pos, sectors, moves, count, rate, block, version, device, reserved[7], crc;
-    } state;
-    _Static_assert(sizeof(cfg) == 36 && sizeof(state) == 64, "unexpected WL v2 layout");
-    if (CONFIG_WL_SECTOR_SIZE != SECTOR || p->erase_size != SECTOR || p->size % SECTOR)
-        return false;
-    size_t sectors = p->size / SECTOR;
-    size_t span = (sizeof(state) + sectors * RECORD + SECTOR - 1) / SECTOR;
-    if (sectors <= 2 * span + 2) return false;
-    size_t blocks = sectors - 1 - 2 * span; // WL max_pos includes the dummy sector.
-    if (esp_partition_read(p, p->size - SECTOR, &cfg, sizeof(cfg)) != ESP_OK ||
-        cfg.start || cfg.size != p->size || cfg.page != SECTOR || cfg.sector != SECTOR ||
-        cfg.rate != 16 || cfg.record != RECORD || cfg.version != VERSION ||
-        esp_rom_crc32_le(UINT32_MAX, (const uint8_t *)&cfg, sizeof(cfg) - 4) != cfg.crc)
-        return false;
-    // Match WL_Flash::init: A wins whenever its CRC is valid, even if its
-    // version is incompatible. Only a bad CRC on A permits fallback to B.
-    for (size_t copy = 0; copy < 2; ++copy) {
-        size_t offset = (blocks + copy * span) * SECTOR;
-        if (esp_partition_read(p, offset, &state, sizeof(state)) != ESP_OK) return false;
-        if (esp_rom_crc32_le(UINT32_MAX, (const uint8_t *)&state, sizeof(state) - 4) != state.crc)
-            continue;
-        return state.version == VERSION && state.block == SECTOR && state.sectors == blocks &&
-               state.pos < blocks && state.moves < blocks - 1 && state.rate == cfg.rate;
+    scripts[0] = 0;
+    if (!data_store_ready()) return "storage_unavailable";
+    if (claw_paths_join(CLAW_PATH_DATA, "scripts", scripts, sizeof(scripts)) != ESP_OK) {
+        scripts[0] = 0;
+        return "storage_path_failed";
     }
-    return false;
+    const char *error = qr_script_seed(scripts);
+    if (error) scripts[0] = 0;
+    return error;
 }
 
 static const char *workspace(const char **root)
 {
-    static const char mount[] = "/lua_data";
-    static char scripts[48];
-    if (!scripts[0]) {
-        const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                                            ESP_PARTITION_SUBTYPE_ANY, "storage");
-        if (!p || p->subtype != ESP_PARTITION_SUBTYPE_DATA_FAT || p->readonly)
-            return "storage_unavailable";
-        if (!valid_wl_volume(p)) return "storage_invalid_or_uninitialized";
-        const esp_vfs_fat_mount_config_t config = {
-            .format_if_mount_failed = false, .max_files = 3, .allocation_unit_size = 4096
-        };
-        wl_handle_t handle = WL_INVALID_HANDLE;
-        if (esp_vfs_fat_spiflash_mount_rw_wl(mount, p->label, &config, &handle) != ESP_OK) {
-            if (handle != WL_INVALID_HANDLE) wl_unmount(handle);
-            return "storage_mount_failed";
-        }
-        if (claw_paths_set(CLAW_PATH_DATA, mount) != ESP_OK ||
-            claw_paths_join(CLAW_PATH_DATA, "scripts", scripts, sizeof(scripts)) != ESP_OK) {
-            scripts[0] = 0;
-            esp_vfs_fat_spiflash_unmount_rw_wl(mount, handle);
-            return "storage_path_failed";
-        }
-    }
+    if (!scripts[0] || !data_store_ready()) return "storage_unavailable";
     *root = scripts;
-    return qr_script_seed(scripts);
+    return NULL;
 }
 
 static bool device_code(char code[65])
@@ -127,7 +85,6 @@ bool s31_control_open(control_session_t *s, control_transport_t transport,
     backend_unlock();
     const control_ops_t ops = {
         .device_code = code, .workspace = workspace, .send = send, .ctx = ctx,
-        .lock = backend_lock, .unlock = backend_unlock,
     };
     return control_open(s, transport, ready, &ops);
 }

@@ -8,7 +8,8 @@
 enum { QR_SCRIPT_MAX = 12288, QR_SCRIPT_NAME_MAX = 32 };
 typedef bool (*qr_script_visit_t)(bool library, const char *stem, void *ctx);
 
-// Single local CLI owner. root is the absolute DATA/scripts path from claw_paths.
+// root is the absolute DATA/scripts path from claw_paths. Production seeding
+// is boot-only, following recovery. Only standalone host fixtures use local I/O.
 // NULL on success, otherwise a static error code. No function replaces a file.
 const char *qr_script_seed(const char *root);
 const char *qr_script_check_name(const char *stem);
