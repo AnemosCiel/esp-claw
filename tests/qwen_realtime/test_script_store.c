@@ -6,13 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <direct.h>
-#endif
 
 static unsigned checks;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -39,20 +33,16 @@ static const char *contents(const char *path)
 
 int main(void)
 {
-    char original[1024], root[512];
-    CHECK(getcwd(original, sizeof(original)) != NULL);
-#ifdef _WIN32
-    char temp[MAX_PATH], base[512];
-    DWORD n = GetTempPathA(sizeof(temp), temp);
-    CHECK(n && n < sizeof(temp));
-    snprintf(base, sizeof(base), "%sqr-store-%lu-%lu", temp, GetCurrentProcessId(), GetTickCount());
-    CHECK(!_mkdir(base));
-#else
-    char base[] = "/tmp/qr-store-XXXXXX";
-    CHECK(mkdtemp(base));
-#endif
-    CHECK(!chdir(base));
+    // CI owns a fresh TemporaryDirectory under .ci/host and cleans it on failure too.
+    char root[512];
     CHECK(getcwd(root, sizeof(root) - 10) != NULL);
+    const char *base = strrchr(root, '/');
+#ifdef _WIN32
+    const char *backslash = strrchr(root, '\\');
+    if (backslash && (!base || backslash > base)) base = backslash;
+#endif
+    CHECK(base && !strncmp(base + 1, "script-store-", 13));
+    CHECK(access("scripts", F_OK) != 0);
     strcat(root, "/scripts");
     CHECK(qr_script_seed("relative"));
     CHECK(!qr_script_seed(root));
@@ -99,19 +89,7 @@ int main(void)
     counts[0] = counts[1] = 0;
     CHECK(!qr_script_list(root, visit, counts));
     CHECK(counts[0] == 4 && counts[1] == 4);
-    CHECK(!remove("scripts/custom.lua.tmp0"));
-    const char *names[] = {"custom", "espclaw_duration", "espclaw_percent", "espclaw_units"};
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        char path[128];
-        snprintf(path, sizeof(path), "scripts/%s.lua", names[i]);
-        CHECK(!remove(path));
-        snprintf(path, sizeof(path), "scripts/lib/%s/init.lua", names[i]);
-        CHECK(!remove(path));
-        snprintf(path, sizeof(path), "scripts/lib/%s", names[i]);
-        CHECK(!rmdir(path));
-    }
-    CHECK(!rmdir("scripts/lib") && !rmdir("scripts"));
-    CHECK(!chdir(original) && !rmdir(base));
+    CHECK(!access("scripts/custom.lua.tmp0", F_OK));
     printf("script_store: %u/%u checks PASS\n", checks, checks);
     return 0;
 }

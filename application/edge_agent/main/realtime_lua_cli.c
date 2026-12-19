@@ -6,7 +6,6 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include "claw_paths.h"
 #include "esp_heap_caps.h"
@@ -21,7 +20,7 @@
 static int usb_fd;
 
 // IDF 6.1 WL_Flash::init may rewrite both state areas before FatFs sees
-// format_if_mount_failed. Accept only a consistent existing WL v2 volume.
+// format_if_mount_failed. Accept only an existing, recoverable WL v2 volume.
 // The SDK structs are private C++ types. These are their on-disk fields,
 // also emitted by wl_fatfsgen.py, omitting config padding after its CRC.
 static bool valid_wl_volume(const esp_partition_t *p)
@@ -32,24 +31,30 @@ static bool valid_wl_volume(const esp_partition_t *p)
     } cfg;
     struct {
         uint32_t pos, sectors, moves, count, rate, block, version, device, reserved[7], crc;
-    } a, b;
-    _Static_assert(sizeof(cfg) == 36 && sizeof(a) == 64, "unexpected WL v2 layout");
+    } state;
+    _Static_assert(sizeof(cfg) == 36 && sizeof(state) == 64, "unexpected WL v2 layout");
     if (CONFIG_WL_SECTOR_SIZE != SECTOR || p->erase_size != SECTOR || p->size % SECTOR)
         return false;
     size_t sectors = p->size / SECTOR;
-    size_t span = (sizeof(a) + sectors * RECORD + SECTOR - 1) / SECTOR;
+    size_t span = (sizeof(state) + sectors * RECORD + SECTOR - 1) / SECTOR;
     if (sectors <= 2 * span + 2) return false;
-    size_t blocks = sectors - 1 - 2 * span;
+    size_t blocks = sectors - 1 - 2 * span; // WL max_pos includes the dummy sector.
     if (esp_partition_read(p, p->size - SECTOR, &cfg, sizeof(cfg)) != ESP_OK ||
         cfg.start || cfg.size != p->size || cfg.page != SECTOR || cfg.sector != SECTOR ||
         cfg.rate != 16 || cfg.record != RECORD || cfg.version != VERSION ||
         esp_rom_crc32_le(UINT32_MAX, (const uint8_t *)&cfg, sizeof(cfg) - 4) != cfg.crc)
         return false;
-    return esp_partition_read(p, blocks * SECTOR, &a, sizeof(a)) == ESP_OK &&
-           esp_partition_read(p, (blocks + span) * SECTOR, &b, sizeof(b)) == ESP_OK &&
-           !memcmp(&a, &b, sizeof(a)) && a.version == VERSION && a.block == SECTOR &&
-           a.sectors == blocks && a.pos < blocks && a.moves < blocks - 1 && a.rate == cfg.rate &&
-           esp_rom_crc32_le(UINT32_MAX, (const uint8_t *)&a, sizeof(a) - 4) == a.crc;
+    // Match WL_Flash::init: A wins whenever its CRC is valid, even if its
+    // version is incompatible. Only a bad CRC on A permits fallback to B.
+    for (size_t copy = 0; copy < 2; ++copy) {
+        size_t offset = (blocks + copy * span) * SECTOR;
+        if (esp_partition_read(p, offset, &state, sizeof(state)) != ESP_OK) return false;
+        if (esp_rom_crc32_le(UINT32_MAX, (const uint8_t *)&state, sizeof(state) - 4) != state.crc)
+            continue;
+        return state.version == VERSION && state.block == SECTOR && state.sectors == blocks &&
+               state.pos < blocks && state.moves < blocks - 1 && state.rate == cfg.rate;
+    }
+    return false;
 }
 
 static const char *workspace(const char **root)

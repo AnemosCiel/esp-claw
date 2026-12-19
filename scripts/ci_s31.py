@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 import zlib
@@ -311,7 +312,11 @@ def host():
     for name, args in suites.items():
         exe = HOST / f"test_{name}.exe"
         run(f"compile_{name}", [*common, TEST / f"test_{name}.c", *args, "-o", exe], env=env)
-        result = run(f"test_{name}", [exe], env=env)
+        if name == "script_store":
+            with tempfile.TemporaryDirectory(prefix="script-store-", dir=HOST) as path:
+                result = run(f"test_{name}", [exe], cwd=Path(path), env=env)
+        else:
+            result = run(f"test_{name}", [exe], env=env)
         counts[name] = host_tally(name, result)
     ack = run("test_ack", [PY, "-B", TEST / "test_ack.py", cc.resolve()], env=env)
     counts["ack"] = host_tally("ack", ack)

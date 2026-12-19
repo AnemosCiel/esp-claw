@@ -110,6 +110,6 @@ def run(tmp):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory(dir=ROOT / ".ci/host", prefix="lua-cli-") as directory:
         run(Path(directory).resolve())
     print(f"lua_cli: {checks}/{checks} checks PASS")
