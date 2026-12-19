@@ -132,7 +132,7 @@ def main():
     def execute(name, before, unchanged, section):
         (OUT / "case.bin").write_bytes(before)
         result = subprocess.run([exe, name], cwd=OUT, check=True, stdout=subprocess.PIPE, text=True, timeout=30)
-        after = (OUT / "after.bin").read_bytes()
+        after = (OUT / ("profile_after.bin" if name.startswith("profile_") else "after.bin")).read_bytes()
         if len(after) != len(image) or ((before == after) != unchanged):
             raise ValueError(f"{name}: unexpected flash changes")
         _, *fields = result.stdout.split()
@@ -165,11 +165,22 @@ def main():
                     raise ValueError("unexpected migrated profile format or revision")
             elif raw != migrated:
                 raise ValueError(f"{name}: migrated profile bytes changed")
-    if len({(m["j0_cluster"], m["j1_cluster"]) for m in chain.values()}) != 1:
+    lifecycle = report["profile_lifecycle"] = {}
+    for name in ("profile_delete", "profile_recreate", "profile_final"):
+        current = execute(name, current, name == "profile_final", lifecycle)
+        if name == "profile_recreate":
+            recreated = (OUT / "recreated.json").read_bytes()
+            profile = json.loads(recreated)
+            if profile["version"] != "QRP2" or profile["revision"] != "1":
+                raise ValueError("unexpected recreated profile format or revision")
+        if name == "profile_final" and (OUT / "recreated.json").read_bytes() != recreated:
+            raise ValueError("recreated profile bytes changed on reboot")
+    if len({(m["j0_cluster"], m["j1_cluster"]) for m in (chain | lifecycle).values()}) != 1:
         raise ValueError("journal allocation changed across transactions")
     (OUT / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"PASS {len(faults)} fault cases, 3 MiB NOR simulation, IDF WL + FatFs + BDL")
     print(f"PASS {len(chain)} store boots including after_backup error recovery")
+    print(f"PASS {len(lifecycle)} profile boots including explicit recreation after deletion")
 
 
 if __name__ == "__main__":

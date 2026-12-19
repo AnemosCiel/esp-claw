@@ -16,14 +16,23 @@ const valid = (key: ProfileField | ProfileVoice, value: string) =>
   typeof value === 'string' && bytes(value) <= limit(key) &&
   !/[\x00-\x1f\x7f-\x9f\xad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ud800-\udfff\ufeff]/u.test(value);
 
+// Keep DATA revisions above uint32 as decimal strings on both sides of JSON.
+function validRevision(value: unknown) {
+  if (typeof value === 'number') return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+  if (import.meta.env.MODE !== 'realtime' || typeof value !== 'string' || !/^[1-9][0-9]{9,19}$/.test(value)) return false;
+  const revision = BigInt(value);
+  return revision > 0xffffffffn && revision <= 0xffffffffffffffffn;
+}
+
 function validReply(p: QwenProfile, request: ProfileRequest, active?: number) {
   return p && Object.keys(p).length === fields.length + (p.styles ? 4 : 3) &&
     (p.styles === undefined || (p.styles && Object.keys(p.styles).length === voices.length &&
       voices.every((voice) => valid(voice, p.styles![voice])))) &&
     slots.includes(p.slot) && slots.includes(p.active) && p.slot === (request.slot ?? p.active) &&
-    Number.isInteger(p.revision) && p.revision >= 0 && p.revision <= 0xffffffff &&
+    validRevision(p.revision) &&
     fields.every((key) => valid(key, p[key]) && (p.slot || key === 'soul' || !p[key])) &&
     (request.op === 'read' || (p.active === (request.activate ? p.slot : active) &&
+      BigInt(p.revision) === BigInt(request.revision) + 1n &&
       fields.every((key) => p[key] === request[key]) &&
       voices.every((voice) => p.styles?.[voice] === request.styles?.[voice])));
 }

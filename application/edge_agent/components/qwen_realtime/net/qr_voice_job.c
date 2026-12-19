@@ -88,22 +88,26 @@ void qr_voice_cancel(qr_voice_lane_t *lane)
     release(atomic_exchange(&lane->tx, NULL));
 }
 
-#ifdef QR_SCRIPT_SKILLS
-// qr_skill_invoke calls this synchronously on the one serial voice worker.
-// No other task reads or writes executing. Never retain it across callbacks.
+// Synchronous on the single voice worker (single TX task in compatibility
+// builds). That task owns a job reference until all RMT work has finished.
 static qr_voice_job_t *executing;
+
+static bool light_current(bool before_submit)
+{
+    qr_voice_job_t *job = executing;
+    if (!job || (before_submit && atomic_load(job->lane->packets))) return false;
+#ifdef QR_SCRIPT_SKILLS
+    if (engine_voice_epoch() != job->epoch) return false;
+#endif
+    return current(job);
+}
 
 static bool guarded_light(uint8_t red, uint8_t green, uint8_t blue)
 {
-    qr_voice_job_t *job = executing;
-    // qr_light_set owns the one engine output reservation.
-    // An unparsed fragment could be the revocation. Fail closed at the
-    // output boundary, even if a VAD event raced the final VM instruction.
-    return job && engine_voice_epoch() == job->epoch && !atomic_load(job->lane->packets) &&
-           current(job) &&
-           qr_light_set(red, green, blue);
+    return light_current(true) && qr_light_set_guarded(red, green, blue, light_current);
 }
 
+#ifdef QR_SCRIPT_SKILLS
 static void execute(void *ctx, uint32_t epoch)
 {
     qr_voice_job_t *job = ctx;
@@ -217,7 +221,9 @@ bool qr_voice_transmit(qr_voice_lane_t *lane, bool (*send)(void *, const char *,
         }
 #ifndef QR_SCRIPT_SKILLS
         // Non-S31 builds expose only the fixed, non-VM light command.
-        job->light_ok &= qr_tool_run(&p->batch.calls[i], false, qr_light_set, p->results[i]);
+        executing = job;
+        job->light_ok &= qr_tool_run(&p->batch.calls[i], false, guarded_light, p->results[i]);
+        executing = NULL;
 #endif
         size_t len = qr_tool_encode(&p->batch.calls[i], p->results[i], p->reply, sizeof(p->reply));
         if (!current(job)) goto done;

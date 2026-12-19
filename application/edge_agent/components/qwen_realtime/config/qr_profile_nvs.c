@@ -277,7 +277,7 @@ static qr_profile_result_t current(qr_profile_t *p, char *buf)
     size_t len = 0;
     status = data_read(PROFILE_PATH, buf, DATA_FILE_MAX, &len);
     if (status == DATA_OK) {
-        cJSON *root = s31_json_parse(buf, len, DATA_FILE_MAX, 6, 64);
+        cJSON *root = s31_json_parse_uint(buf, len, DATA_FILE_MAX, 6, 64, NULL);
         bool valid = decode_json(p, root);
         cJSON_Delete(root);
         if (!valid) return fail(QR_PROFILE_INVALID, "profile_invalid");
@@ -343,7 +343,10 @@ static qr_profile_result_t access_record(qr_profile_t *p, operation_t op)
                         result = fail(QR_PROFILE_ERROR, "revision_limit");
                     } else {
                         uint64_t next = p->revision + 1;
-                        result = persist(p, next, !p->revision, buf);
+                        /* Under the profile lock and revision check, an explicit
+                         * save may replace a tombstone (also read as revision 0).
+                         * Only legacy import must require a never-used path. */
+                        result = persist(p, next, false, buf);
                         if (result == QR_PROFILE_OK) p->revision = next;
                     }
                 }

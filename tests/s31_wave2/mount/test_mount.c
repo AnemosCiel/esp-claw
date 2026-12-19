@@ -298,7 +298,7 @@ static void old_volume(void)
 
 static void exercise(void)
 {
-    if (!strncmp(scenario, "txn_", 4)) {
+    if (!strncmp(scenario, "txn_", 4) || !strncmp(scenario, "profile_", 8)) {
         transaction();
         return;
     }
@@ -377,7 +377,7 @@ int main(int argc, char **argv)
     BYTE drive;
     CHECK(ff_diskio_get_drive(&drive) == ESP_OK && drive == 0);
     CHECK(!registered && !raw && !wl && !mounted && (CASE("geometry") || releases));
-    FILE *output = fopen("after.bin", "wb");
+    FILE *output = fopen(!strncmp(scenario, "profile_", 8) ? "profile_after.bin" : "after.bin", "wb");
     CHECK(output && fwrite(flash, 1, SIZE, output) == SIZE && fclose(output) == 0);
     printf(" reason=%s erases=%u writes=%u injected=%u\n", data_mount_reason(), erases, writes, injected);
     return 0;

@@ -402,7 +402,8 @@ def wave2_host(cc, env, counts):
         args = [cc.resolve()] if name == "store" else []
         if name == "mount":
             prepare_output_dir(output)
-            for filename in ("report.json", "storage_factory.bin"):
+            for filename in ("report.json", "storage_factory.bin", "after.bin", "people.json",
+                             "profile_after.bin", "recreated.json"):
                 (output / filename).unlink(missing_ok=True)
         result = run("test_" + key, [PY, "-B", runner, *args], env=env)
         with step("verify_" + key) as entry:
@@ -427,12 +428,17 @@ def verify_mount(result, output):
     # Expected prepare sequence, commit sequence and fsync count from txn_cases.h.
     phases = {"txn_factory": (0, 0, 0), "txn_edit": (3, 3, 9), "txn_cut": (4, 3, 2),
               "txn_recover": (4, 4, 1), "txn_delete": (5, 5, 3), "txn_final": (5, 5, 0)}
-    logged = [line.split()[0] for line in result.splitlines() if line.startswith("txn_")]
-    require(list(chain) == logged == list(phases) and cases.keys().isdisjoint(chain),
-            f"Invalid store boot order: report={list(chain)}, log={logged}")
+    profiles = evidence["profile_lifecycle"]
+    profile_phases = {"profile_delete": (6, 6, 3), "profile_recreate": (7, 7, 3), "profile_final": (7, 7, 0)}
+    logged = [line.split()[0] for line in result.splitlines() if line.startswith(("txn_", "profile_"))]
+    require(list(chain) == list(phases) and list(profiles) == list(profile_phases)
+            and logged == [*phases, *profile_phases] and cases.keys().isdisjoint(logged),
+            f"Invalid boot order: store={list(chain)}, profile={list(profiles)}, log={logged}")
+    phases.update(profile_phases)
     summaries = [line for line in result.splitlines() if line.startswith("PASS ")]
     require(summaries == [f"PASS {len(faults)} fault cases, 3 MiB NOR simulation, IDF WL + FatFs + BDL",
-                          f"PASS {len(chain)} store boots including after_backup error recovery"]
+                          f"PASS {len(chain)} store boots including after_backup error recovery",
+                          "PASS 3 profile boots including explicit recreation after deletion"]
             and not re.search(r"\bFAIL(?:ED|URE)?\b", result, re.I), "Invalid NOR simulation tally")
     require(evidence["sector_bytes"] == 4096 and evidence["samples"] == 32, "Unexpected NOR measurement geometry")
     require(image["size_bytes"] == 3 * 1024 * 1024
@@ -447,8 +453,8 @@ def verify_mount(result, output):
     previous = image["sha256"]
     clusters = (chain["txn_factory"]["j0_cluster"], chain["txn_factory"]["j1_cluster"])
     require(min(clusters) >= 2 and clusters[0] != clusters[1], f"Invalid journal clusters: {clusters}")
-    for name, item in (cases | chain).items():
-        unchanged = name in faults or name in ("factory", "txn_factory", "txn_final")
+    for name, item in (cases | chain | profiles).items():
+        unchanged = name in faults or name in ("factory", "txn_factory", "txn_final", "profile_final")
         lines = [line for line in result.splitlines() if line.startswith(name + " ")]
         metrics = {k: str(v) for k, v in item.items() if k not in ("before", "after")}
         require(len(lines) == 1 and lines[0].endswith(f" unchanged={unchanged}")
@@ -458,7 +464,7 @@ def verify_mount(result, output):
                 and (item["before"] == item["after"]) == unchanged, f"Invalid NOR evidence: {name}")
         if unchanged:
             require(item["erases"] == item["writes"] == 0, f"Unexpected NOR write: {name}")
-        if name in chain:
+        if name in phases:
             require(item["before"] == previous, f"Broken NOR image chain at {name}")
             previous = item["after"]
             require((item["j0_cluster"], item["j1_cluster"]) == clusters
@@ -469,14 +475,30 @@ def verify_mount(result, output):
                     and item["store_reason"] == ("transaction_pending" if cut else "ok"),
                     f"Invalid transaction failure or recovery state: {name}")
             require(item["seed"] == 1 and item["qrp1"] == int(name != "txn_factory")
-                    and item["tombstone"] == int(name in ("txn_delete", "txn_final")),
+                    and item["tombstone"] == int(name in ("txn_delete", "txn_final") or name in profiles),
                     f"Invalid migration or deletion markers: {name}")
             require(all(item[key] == 0 if unchanged else item[key] > 0
                         for key in ("programmed", "erases", "writes")), f"Invalid NOR activity: {name}")
-    total = len(cases) + len(chain)
+            if name in profiles:
+                deleted = name == "profile_delete"
+                require(item["profile_tombstone"] == int(deleted) and item["revision"] == int(not deleted)
+                        and item["nvs_reads"] == 0, f"Invalid profile tombstone, revision or NVS reads: {name}")
+    snapshots = {}
+    for boot, partition, profile, revision in (
+            ("txn_final", "after.bin", "people.json", "4294967295"),
+            ("profile_final", "profile_after.bin", "recreated.json", "1")):
+        snapshot = artifact(output / partition)
+        expected = chain[boot] if boot in chain else profiles[boot]
+        require(snapshot["size_bytes"] == image["size_bytes"] and snapshot["sha256"] == expected["after"],
+                f"Invalid NOR snapshot: {partition}")
+        data = read(output / profile)
+        require(data["version"] == "QRP2" and data["revision"] == revision, f"Invalid profile: {profile}")
+        snapshots[boot] = dict(partition=snapshot, profile=artifact(output / profile))
+    total = len(cases) + len(chain) + len(profiles)
     REPORT["wave2_mount"] = dict(**evidence, factory_only=image, evidence=artifact(report_path),
                                  fault_cases=len(faults), mount_cases=len(cases),
-                                 transaction_boots=len(chain), total_cases=total)
+                                 transaction_boots=len(chain), profile_boots=len(profiles),
+                                 snapshots=snapshots, total_cases=total)
     return total
 
 

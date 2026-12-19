@@ -6,6 +6,9 @@
 unsigned txn_syncs(void);
 void txn_profile_migrate(void);
 void txn_profile_verify(void);
+void txn_profile_recreate(void);
+unsigned txn_profile_check(bool deleted);
+unsigned txn_profile_nvs_reads(void);
 
 #define SCRIPT "scripts/duration.lua"
 static uint8_t script[SECTOR + 37];
@@ -65,15 +68,61 @@ static void check_journals(unsigned prepare, unsigned commit)
     if (prepare == commit) CHECK(!memcmp(pages[0] + 8, pages[1] + 8, SECTOR - 12));
 }
 
+static void check_profile_files(bool deleted)
+{
+    CHECK(f_stat("0:/profile/people.json", NULL) == (deleted ? FR_NO_FILE : FR_OK));
+    CHECK(f_stat("0:/profile/people.json.del", NULL) == (deleted ? FR_OK : FR_NO_FILE));
+    CHECK(f_stat("0:/profile/people.json.new", NULL) == FR_NO_FILE);
+    CHECK(f_stat("0:/profile/people.json.bak", NULL) == FR_NO_FILE);
+}
+
+static unsigned profile_lifecycle(void)
+{
+    bool deleting = CASE("profile_delete");
+    if (deleting) {
+        txn_profile_verify();
+        CHECK(!writes && !erases);
+        CHECK(data_delete("profile/people.json", UINT64_C(4294967296)) == DATA_OK);
+    } else if (CASE("profile_recreate")) {
+        // Re-running boot migration must neither restore the old record nor
+        // remove the tombstone. Only the explicit edit may write again.
+        CHECK(txn_profile_check(true) == 0);
+        check_profile_files(true);
+        CHECK(!writes && !erases && !txn_syncs());
+        txn_profile_recreate();
+    } else {
+        CHECK(CASE("profile_final"));
+    }
+    unsigned w = writes, e = erases;
+    unsigned revision = txn_profile_check(deleting);
+    check_profile_files(deleting);
+    CHECK(w == writes && e == erases);
+    CHECK(f_stat("0:/" SCRIPT ".del", NULL) == FR_OK);
+    CHECK(f_stat("0:/" SCRIPT, NULL) == FR_NO_FILE);
+    check_journals(deleting ? 6 : 7, deleting ? 6 : 7);
+    printf(" profile_tombstone=%u revision=%u nvs_reads=%u",
+           (unsigned)deleting, revision, txn_profile_nvs_reads());
+    if (CASE("profile_final")) CHECK(!writes && !erases);
+    return CASE("profile_final") ? 0 : 3;
+}
+
 static void transaction(void)
 {
     CHECK(data_store_start() == DATA_OK && data_store_ready() && published == 1);
     if (!CASE("txn_recover")) CHECK(!writes && !erases);
     bool fresh = CASE("txn_factory") || CASE("txn_edit");
-    unsigned markers = check_markers(!fresh);
+    bool lifecycle = !strncmp(scenario, "profile_", 8);
+    unsigned markers = 0;
+    if (!lifecycle) markers = check_markers(!fresh);
     memset(script, 'A', sizeof(script));
     unsigned syncs = 0;
-    if (CASE("txn_factory")) {
+    if (lifecycle) {
+        syncs = profile_lifecycle();
+        bool seed, qrp1;
+        CHECK(data_marked(DATA_SEED_DONE, &seed) == DATA_OK && seed);
+        CHECK(data_marked(DATA_QRP1_DONE, &qrp1) == DATA_OK && qrp1);
+        markers = (unsigned)seed | ((unsigned)qrp1 << 1);
+    } else if (CASE("txn_factory")) {
         verify_image();
         check_journals(0, 0);
     } else if (CASE("txn_edit")) {

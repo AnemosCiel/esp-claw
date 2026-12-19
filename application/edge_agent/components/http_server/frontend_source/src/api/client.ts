@@ -272,13 +272,15 @@ function qwenEndpoint(path: '/api/qwen-realtime' | '/api/qwen-wifi' | '/api/qwen
   return window.location.origin + path;
 }
 
+const memoryBytes = import.meta.env.MODE === 'realtime' ? 128 : 96;
 export const profileLimits = {
-  soul: 240, relation: 120, care: 96, memory1: 96, memory2: 96, memory3: 96, memory4: 96,
+  soul: 240, relation: 120, care: 96,
+  memory1: memoryBytes, memory2: memoryBytes, memory3: memoryBytes, memory4: memoryBytes,
 };
 export type ProfileField = keyof typeof profileLimits;
 export type ProfileVoice = 'Momo' | 'Cici' | 'Tina';
 export type QwenProfile = Record<ProfileField, string> & {
-  slot: number; revision: number; active: number; styles?: Record<ProfileVoice, string>;
+  slot: number; revision: number | string; active: number; styles?: Record<ProfileVoice, string>;
 };
 export type ProfileRequest =
   | { op: 'read'; slot?: number }

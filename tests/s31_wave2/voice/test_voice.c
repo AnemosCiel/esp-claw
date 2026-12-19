@@ -36,20 +36,11 @@ static void yield_cpu(void)
 }
 
 static int64_t now_us(void) { return atomic_load(&clock_us); }
-static bool safe(void) { return true; }
 bool e_fleet_round(void) { return false; } // Fleet is outside this integration test.
 
-// Reproduce the physical driver's single output reservation. A second
-// reservation by the caller would make every normal light assertion fail.
-bool qr_light_set(uint8_t r, uint8_t g, uint8_t b)
-{
-    uint32_t epoch = engine_voice_epoch();
-    CHECK(epoch && engine_output_begin(epoch));
-    CHECK(r || g || b);
-    ++lights;
-    engine_output_end();
-    return !atomic_load(&light_error);
-}
+#define CONFIG_QWEN_REALTIME_ONLY 1
+#include "mock_rmt.h"
+#include "qr_light.c"
 
 static void *count_alloc(size_t count, size_t size)
 {
@@ -109,7 +100,9 @@ static void reset(void)
 static bool receive(const char *text, qr_action_t expected)
 {
     qr_event_t event;
-    CHECK(qr_session_receive(&session, text, strlen(text), &event) == expected);
+    qr_action_t action = qr_session_receive(&session, text, strlen(text), &event);
+    if (action != expected) fprintf(stderr, "expected %d, got %d for %s\n", expected, action, text);
+    CHECK(action == expected);
     bool revoke = event.revoke_tools;
     qr_event_free(&event);
     return revoke;
@@ -210,6 +203,8 @@ static void *send_worker(void *ctx)
 
 static void normal(void)
 {
+    unsigned initial_executions = executions;
+    turn = 0; // The wake response below uses r0.
     reset();
     qr_session_reset(&session);
     receive("{\"type\":\"session.created\"}", QR_UPDATE);
@@ -235,7 +230,7 @@ static void normal(void)
     CHECK(session.call_count == 2);
     submit();
     wait_idle();
-    CHECK(lights == 2 && executions == 2);
+    CHECK(lights == 2 && executions == initial_executions + 2);
     atomic_store(&packets, 1);
     CHECK(qr_voice_poll(&lane, &session, 101) == QR_VOICE_PENDING && !qr_voice_holds(&lane));
     atomic_store(&packets, 0);
@@ -410,6 +405,67 @@ static void tx_and_errors(void)
     CHECK(qr_voice_poll(&lane, &session, 0) == QR_VOICE_STALE && !live);
 }
 
+enum revoke_reason { VAD, CLEARED, DELETED, PACKET, KILL };
+
+static void output_race(int stage, enum revoke_reason reason, unsigned failures)
+{
+    reset();
+    CHECK(qr_light_safe_off() && !lit);
+    unsigned before = lights, black = black_frames;
+    uint32_t epoch = qr_voice_epoch();
+    batch();
+    fail_black = failures;
+    atomic_store(&pause_rmt, stage);
+    submit();
+    while (!atomic_load(&inside_rmt)) yield_cpu();
+    CHECK(!qr_light_safe_off() && !engine_output_begin(epoch));
+    if (reason == PACKET) {
+        atomic_store(&packets, 1);
+    } else if (reason == KILL) {
+        engine_kill_all();
+        CHECK(!engine_arm() && !engine_quiescent());
+        CHECK(qr_voice_poll(&lane, &session, 0) == QR_VOICE_STALE);
+    } else {
+        if (reason == VAD) {
+            receive("{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"new\"}", QR_MUTE);
+            CHECK(!session.voice_pending);
+        } else {
+            char text[128];
+            snprintf(text, sizeof(text), "{\"type\":\"%s\",\"item_id\":\"v%u\"}",
+                     reason == CLEARED ? "input_audio_buffer.cleared" : "conversation.item.deleted", turn);
+            CHECK(receive(text, QR_IGNORE));
+            qr_session_interrupt(&session);
+        }
+        qr_voice_cancel(&lane); // RX must return before the worker is released.
+        CHECK(!atomic_load(&lane.active) && live == 2);
+    }
+    atomic_store(&pause_rmt, NO_PAUSE);
+    wait_idle();
+    if (reason == KILL) {
+        while (!engine_quiescent()) yield_cpu();
+        CHECK(engine_arm() && qr_voice_epoch() != epoch);
+    } else {
+        CHECK(engine_epoch_valid(epoch));
+    }
+    bool submitted = stage == TRANSMIT || stage == WAIT_DONE;
+    CHECK(lights == before + submitted);
+    if (reason == PACKET) {
+        CHECK(!receive("{\"type\":\"noop\"}", QR_IGNORE));
+        atomic_store(&packets, 0);
+        queue_result();
+        wire_t wire = {0};
+        send_worker(&wire);
+        CHECK(qr_voice_poll(&lane, &session, 0) == QR_VOICE_RESUMED);
+        CHECK(wire.outputs == 1 && wire.resumes == 1 && wire.errors == !submitted);
+        CHECK(black_frames == black && lit == submitted);
+    } else {
+        CHECK(qr_voice_poll(&lane, &session, 0) == QR_VOICE_IDLE);
+        CHECK(black_frames == black + (submitted ? (failures ? 2u : 1u) : 0u));
+        CHECK(lit == (failures == 2) && needs_off == lit && !fail_black);
+    }
+    CHECK(!live && qr_light_safe_off() && !lit && !needs_off);
+}
+
 static void malformed(void)
 {
     reset();
@@ -429,12 +485,20 @@ static void malformed(void)
 
 int main(void)
 {
-    CHECK(engine_init(&(engine_config_t){.safe_outputs = safe}));
+    CHECK(engine_init(&(engine_config_t){.safe_outputs = qr_light_safe_off}));
     qr_voice_init(&lane, &fault, &packets, now_us);
     malformed();
+    output_race(SETUP, VAD, 0);
     normal();
     revoked();
     tx_and_errors();
+    output_race(ENABLE, CLEARED, 0);
+    output_race(ENABLE, PACKET, 0);
+    output_race(TRANSMIT, DELETED, 0);
+    output_race(WAIT_DONE, CLEARED, 1);
+    output_race(WAIT_DONE, VAD, 2);
+    output_race(WAIT_DONE, PACKET, 0);
+    output_race(WAIT_DONE, KILL, 0);
     qr_voice_cancel(&lane);
     engine_host_shutdown();
     CHECK(!live && !atomic_load(&lane.active) && !atomic_load(&lane.tx));

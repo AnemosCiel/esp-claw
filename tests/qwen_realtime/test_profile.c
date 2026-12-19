@@ -32,7 +32,7 @@ static struct {
     unsigned opens, sets, commits, marks;
     uint64_t revision;
     nvs_handle_t handle;
-    bool exists, wake_on_set, marked, verifying;
+    bool exists, wake_on_set, marked, verifying, tombstone;
     enum fault fault;
 } flash;
 
@@ -107,15 +107,25 @@ data_status_t data_read(const char *rel, void *buf, size_t cap, size_t *len)
     return DATA_OK;
 }
 
+data_status_t data_delete(const char *rel, uint64_t revision)
+{
+    CHECK(!strcmp(rel, "profile/people.json") && revision && !flash.verifying);
+    if (!flash.len) return DATA_NOT_FOUND;
+    flash.len = 0;
+    flash.tombstone = true;
+    flash.revision = revision;
+    return DATA_OK;
+}
+
 data_status_t data_write(const char *rel, const void *buf, size_t len, uint64_t revision, bool create_only)
 {
     CHECK(!strcmp(rel, "profile/people.json") && buf && len && len <= DATA_FILE_MAX);
-    CHECK(revision && create_only == !flash.len && !memchr(buf, 0, len));
+    CHECK(revision && !memchr(buf, 0, len));
     ++flash.sets;
     if (flash.fault == FULL) return DATA_FULL;
     if (flash.fault == READ_ONLY) return DATA_READ_ONLY;
     if (flash.fault == COMMIT_LOST) return DATA_IO;
-    if (flash.fault == CREATE_RACE) return DATA_EXISTS;
+    if (create_only && (flash.len || flash.tombstone || flash.fault == CREATE_RACE)) return DATA_EXISTS;
     if (flash.wake_on_set) {
         qr_profile_t guest;
         qr_profile_defaults(&guest);
@@ -128,6 +138,7 @@ data_status_t data_write(const char *rel, const void *buf, size_t len, uint64_t 
         CHECK(qr_profile_save_when_idle(&guest) == QR_PROFILE_BUSY);
     }
     ++flash.commits;
+    flash.tombstone = false;
     flash.revision = revision;
     flash.len = len;
     memcpy(flash.json, buf, len);
@@ -354,10 +365,24 @@ static void test_migration(void)
     CHECK(qr_profile_save_when_idle(&p) == QR_PROFILE_OK && p.revision == UINT64_C(4294967296));
     CHECK(qr_profile_migrate() == QR_PROFILE_OK && flash.commits == 2 && flash.opens == 1);
     CHECK(qr_profile_load(&p) == QR_PROFILE_OK && !p.active && p.revision == UINT64_C(4294967296));
-    flash.len = 0;
+    qr_profile_t stale = p;
+    CHECK(data_delete("profile/people.json", p.revision + 1) == DATA_OK);
     CHECK(qr_profile_migrate() == QR_PROFILE_OK && flash.commits == 2 && flash.opens == 1);
     CHECK(qr_profile_load(&p) == QR_PROFILE_OK && !p.active && !p.revision && !p.soul[0]);
     CHECK(!flash.len && flash.opens == 1 && flash.marks == 1);
+    CHECK(qr_profile_save(&stale) == QR_PROFILE_CONFLICT);
+    CHECK(qr_profile_save(&p) == QR_PROFILE_OK && flash.tombstone && flash.commits == 2);
+    stale = p;
+    p.active = 1;
+    strcpy(p.people[0].memories[0], "new");
+    flash.fault = READ_ONLY;
+    CHECK(qr_profile_save_when_idle(&p) == QR_PROFILE_ERROR && flash.tombstone && !p.revision);
+    flash.fault = NONE;
+    CHECK(qr_profile_save_when_idle(&p) == QR_PROFILE_OK && !flash.tombstone && p.revision == 1);
+    CHECK(qr_profile_save_when_idle(&stale) == QR_PROFILE_CONFLICT && flash.commits == 3);
+    CHECK(qr_profile_load(&stale) == QR_PROFILE_OK && stale.active == 1 && stale.revision == 1);
+    CHECK(!strcmp(stale.people[0].memories[0], "new") && !stale.soul[0] && !stale.people[2].relation[0]);
+    CHECK(flash.opens == 1 && flash.marks == 1 && !memcmp(flash.durable, &old, sizeof(old)));
 
     static const enum fault cuts[] = {COMMIT_LOST, ACK_LOST, VERIFY_IO, VERIFY_MISMATCH, MARK_WRITE, MARK_ACK};
     for (size_t i = 0; i < sizeof(cuts) / sizeof(*cuts); ++i) {
@@ -375,6 +400,9 @@ static void test_migration(void)
     install(&old);
     flash.fault = CREATE_RACE;
     CHECK(qr_profile_migrate() == QR_PROFILE_CONFLICT && !flash.marked && !flash.commits);
+    install(&old);
+    flash.tombstone = true;
+    CHECK(qr_profile_migrate() == QR_PROFILE_CONFLICT && !flash.marked && !flash.commits && flash.tombstone);
 
     install(&old);
     static const enum fault unavailable[] = {NOT_READY, DATA_READ, MARK_READ};
@@ -464,6 +492,9 @@ static void test_data_json(void)
         {"QRP2", "QRP3"}, {"\"3\"", "3"}, {"\"3\"", "\"0\""}, {"\"3\"", "\"01\""},
         {"\"3\"", "\"18446744073709551616\""}, {"\"3\"", "\"-1\""}, {"\"3\"", "\"1.0\""},
         {"\"active\":3", "\"active\":3.5"}, {"\"active\":3", "\"active\":4"},
+        {"\"active\":3", "\"active\":1.00000000000000001"}, {"\"active\":3", "\"active\":1.0"},
+        {"\"active\":3", "\"active\":1e0"}, {"\"active\":3", "\"active\":-0"},
+        {"\"active\":3", "\"active\":\"1\""},
         {"\"soul\":\"\"", "\"soul\":\"\\u0000\""}, {"\"soul\":\"\"", "\"soul\":\"\\n\""},
         {"\"soul\":\"\"", "\"soul\":\"\xc0\x80\""}, {"\"soul\":\"\"", "\"soul\":null"},
         {"\"styles\":[", "\"styles\":[\"extra\","}, {"\"people\":[", "\"people\":[{},"},

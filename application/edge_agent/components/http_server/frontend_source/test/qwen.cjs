@@ -40,7 +40,10 @@ async function testApiGuard() {
     dom.window.fetch = () => {
       calls++;
     };
-    const mod = new SourceTextModule(code, { context: dom.getInternalVMContext() });
+    const mod = new SourceTextModule(code, {
+      context: dom.getInternalVMContext(),
+      initializeImportMeta(meta) { meta.env = { MODE: realtime ? 'realtime' : 'production' }; },
+    });
     await mod.link(() => {});
     await mod.evaluate();
     assert.throws(() => mod.namespace.fetchQwenSettings(), /HTTPS/);
@@ -71,6 +74,7 @@ async function testProfiles(w, main, input, text) {
   const originalFetch = w.fetch;
   const requests = [];
   let active = 1, revision = 0, failure = 0, allow = false, confirmations = 0;
+  let forgedRevision;
   let soul = 'private-soul';
   let styles = { Momo: '', Cici: '', Tina: '' };
   const empty = { relation: '', care: '', memory1: '', memory2: '', memory3: '', memory4: '' };
@@ -96,9 +100,10 @@ async function testProfiles(w, main, input, text) {
       people[target] = person;
       soul = shared;
       if (activate) active = slot;
-      revision++;
+      const next = BigInt(revision) + 1n;
+      revision = next > 0xffffffffn ? String(next) : Number(next);
     }
-    return Response.json({ slot, active, revision, soul, styles, ...people[slot] });
+    return Response.json({ slot, active, revision: forgedRevision ?? revision, soul, styles, ...people[slot] });
   };
   check(card && !controls().length, 'Closed card contains no profile fields');
   toggle();
@@ -194,6 +199,56 @@ async function testProfiles(w, main, input, text) {
   save().click();
   await until(() => soul === 'updated' && save().disabled, 'Save profiles on firmware without styles');
   toggle();
+  const saved = () => notice()?.includes(text('已保存，下次唤醒生效', 'Saved. Changes apply'));
+  const rejected = () => notice()?.includes(text('无法确认档案内容', 'Could not verify the profile'));
+  const limit = realtime ? 128 : 96;
+  const exact = '一'.repeat(32) + 'a'.repeat(limit - 96);
+  active = 1;
+  revision = realtime ? 0xffffffff : 0xfffffffe;
+  people[1].memory1 = 'b'.repeat(realtime ? 97 : 96);
+  people[1].memory4 = exact;
+  toggle();
+  await until(() => entry('memory4')?.value === exact, 'Read the maximum UTF-8 memory size');
+  input(entry('memory1'), exact + 'x');
+  check(save().disabled && card.textContent.includes((limit + 1) + ' / ' + limit), 'Reject one extra byte');
+  input(entry('memory1'), exact.replace('一', '二'));
+  check(!save().disabled, 'Allow a distinct full-size memory');
+  save().click();
+  await until(saved, 'Save through the uint32 boundary');
+  check(revision === (realtime ? '4294967296' : 0xffffffff), 'Match the firmware revision encoding');
+  toggle();
+  if (realtime) {
+    revision = '18446744073709551614';
+    toggle();
+    await until(() => entry('memory4')?.value === exact, 'Read a revision above Number.MAX_SAFE_INTEGER');
+    input(entry('memory2'), 'new memory');
+    save().click();
+    await until(saved, 'Save up to UINT64_MAX');
+    check(requests.at(-1).revision === '18446744073709551614' && revision === '18446744073709551615',
+      'Round-trip high revisions without numerical conversion');
+    toggle();
+  }
+  const rejectRead = async () => {
+    toggle();
+    await until(rejected, 'Malformed profile was accepted');
+    check(!controls().length, 'Invalid reply never populates the editor');
+    toggle();
+  };
+  people[1].memory4 = exact + 'x';
+  await rejectRead();
+  people[1].memory4 = exact;
+  for (revision of [-1, 1.5, 4294967296, '4294967295', '04294967296', '+4294967296', '4294967296e0',
+    '18446744073709551616', ...(realtime ? [] : ['4294967296'])]) await rejectRead();
+  revision = 8;
+  toggle();
+  await until(() => entry('memory4')?.value === exact, 'Reload a valid profile');
+  input(entry('memory3'), 'retain draft');
+  forgedRevision = 10;
+  save().click();
+  await until(rejected, 'Reject a forged save revision');
+  check(entry('memory3').value === 'retain draft' && !save().disabled, 'Unconfirmed saves keep the draft');
+  toggle();
+  forgedRevision = undefined;
   failure = 404;
   toggle();
   await until(() => notice()?.includes(text('当前固件不支持', 'does not support')), 'Explain unsupported firmware');
