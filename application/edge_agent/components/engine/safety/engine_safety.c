@@ -122,9 +122,14 @@ bool engine_quiescent(void)
 
 bool engine_arm(void)
 {
+    return engine_arm_at(engine_epoch());
+}
+
+bool engine_arm_at(uint32_t epoch)
+{
     e_lock();
     uint32_t phase = engine_epoch();
-    bool ok = e_quiet_locked() && !e_service.watchdog_fault && phase != UINT32_MAX;
+    bool ok = epoch == phase && e_quiet_locked() && !e_service.watchdog_fault && phase != UINT32_MAX;
     if (ok) atomic_store(&e_service.phase, phase + 1);
     e_unlock();
     return ok;

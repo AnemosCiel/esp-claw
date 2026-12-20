@@ -5,7 +5,18 @@
 #include "qr_script_store.h"
 #include "qr_lua_defaults.h"
 
-#if defined(ESP_PLATFORM) || defined(QR_SCRIPT_DATA_STORE)
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+#include "data_catalog.h"
+#include <stdlib.h>
+#ifdef ESP_PLATFORM
+#include "esp_log.h"
+#endif
+#define CATALOG_SEED 1
+#else
+#define CATALOG_SEED 0
+#endif
+
+#if defined(ESP_PLATFORM) || defined(QR_SCRIPT_DATA_STORE) || CATALOG_SEED
 #define STORE_OWNER 1
 // The dedicated app links claw_paths.c directly. Its include path is private to main.
 #include "../../../../../components/claw_modules/claw_core/include/claw_paths.h"
@@ -235,12 +246,93 @@ static bool parse_name(const char *entry, bool library, char *stem)
     return valid_stem(stem);
 }
 
+#if CATALOG_SEED
+#define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+_Static_assert(ARRAY_LEN(qr_builtins) == SKILL_BUILTIN_MAX, "incomplete factory skills");
+
+void qr_skills_registry_init(void)
+{
+    const char *error = skill_registry_init(qr_builtins, ARRAY_LEN(qr_builtins));
+#ifdef ESP_PLATFORM
+    if (error) ESP_LOGW("qr_script_store", "Skill registry unavailable: %s", error);
+#else
+    (void)error;
+#endif
+}
+
+// Boot is serialized before any control writer starts. Never attach a missing
+// partner by name, revision or CRC alone. A tombstone looks absent to readers,
+// so even a verified repair must use the owner's tombstone-aware seed operation.
+static data_status_t seed_pair(const qr_default_file_t files[2], bool skill)
+{
+    data_catalog_entry_t info[2];
+    data_catalog_edit_t edits[2] = {0};
+    bool live[2];
+    for (size_t i = 0; i < 2; ++i) {
+        edits[i].rel = files[i].path;
+        edits[i].data = files[i].source;
+        edits[i].size = strlen(files[i].source);
+        data_status_t s = data_catalog_read(files[i].path, 0, NULL, 0, &info[i]);
+        // A historical FAT alias makes only this package ambiguous.
+        if (s == DATA_CONFLICT) return DATA_EXISTS;
+        if (s != DATA_OK && s != DATA_NOT_FOUND) return s;
+        live[i] = s == DATA_OK;
+    }
+    if (live[0] && live[1]) return DATA_EXISTS;
+    if (!live[0] && !live[1]) {
+        if (skill) return data_catalog_seed(edits, 2, NULL);
+        // CLI libraries and scripts are separate transactions. Publish the
+        // dependency first so a deleted library cannot enable a new caller.
+        data_status_t s = data_catalog_seed(edits, 1, NULL);
+        return s == DATA_OK ? data_catalog_seed(edits + 1, 1, NULL) : s;
+    }
+    size_t i = live[0] ? 0 : 1;
+    if (strcmp(info[i].rel, edits[i].rel) || info[i].size != edits[i].size) return DATA_EXISTS;
+    void *buf = malloc(edits[i].size);
+    if (!buf) return DATA_FULL;
+    uint64_t rev = info[i].rev;
+    data_status_t s = data_catalog_read(edits[i].rel, rev, buf, edits[i].size, &info[i]);
+    // A changed or removed partner invalidates the repair, even if the new
+    // bytes match. Do not retry against the latest version or mask I/O errors.
+    if (s == DATA_CONFLICT || s == DATA_NOT_FOUND) s = DATA_EXISTS;
+    if (s == DATA_OK && (info[i].rev != rev || info[i].size != edits[i].size ||
+                         strcmp(info[i].rel, edits[i].rel) ||
+                         memcmp(buf, edits[i].data, edits[i].size))) s = DATA_EXISTS;
+    free(buf);
+    return s == DATA_OK ? data_catalog_seed(&edits[1 - i], 1, NULL) : s;
+}
+
+static data_status_t seed_catalog(void)
+{
+    for (size_t i = 0; i < ARRAY_LEN(qr_builtins); ++i) {
+        const skill_builtin_t *b = &qr_builtins[i];
+        char script[DATA_CATALOG_PATH], manifest[DATA_CATALOG_PATH];
+        int n = snprintf(script, sizeof(script), "scripts/%s.lua", b->name);
+        int m = snprintf(manifest, sizeof(manifest), "skills/%s.json", b->name);
+        if (n < 0 || (size_t)n >= sizeof(script) || m < 0 || (size_t)m >= sizeof(manifest))
+            return DATA_INVALID;
+        const qr_default_file_t pair[] = {{script, b->source}, {manifest, b->manifest}};
+        data_status_t s = seed_pair(pair, true);
+        if (s != DATA_OK && s != DATA_EXISTS) return s;
+    }
+    for (size_t i = 0; i < ARRAY_LEN(qr_cli_defaults); ++i) {
+        data_status_t s = seed_pair(qr_cli_defaults[i], false);
+        if (s != DATA_OK && s != DATA_EXISTS) return s;
+    }
+    return DATA_OK;
+}
+#endif
+
 const char *qr_script_seed(const char *root)
 {
 #if STORE_OWNER
     bool done = false;
     const char *error = check_workspace(root, &done);
     if (error || done) return error;
+#if CATALOG_SEED
+    data_status_t seeded = seed_catalog();
+    if (seeded != DATA_OK) return data_status_name(seeded);
+#else
     // A reset before the final marker retries create-only transactions. Keep
     // pre-existing edits, including files supplied by the factory image.
     for (size_t i = 0; i < sizeof(qr_lua_defaults) / sizeof(qr_lua_defaults[0]); ++i) {
@@ -250,6 +342,7 @@ const char *qr_script_seed(const char *root)
         // a directory conflict (I/O error). Never bypass it to probe a path.
         if (status != DATA_OK && status != DATA_EXISTS) return data_status_name(status);
     }
+#endif
     data_status_t status = data_mark(DATA_SEED_DONE);
     return status == DATA_OK ? NULL : data_status_name(status);
 #else

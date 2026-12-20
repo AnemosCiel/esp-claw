@@ -11,7 +11,7 @@ extern "C" {
 
 typedef enum {
     DATA_OK, DATA_NOT_FOUND, DATA_EXISTS, DATA_INVALID, DATA_BUSY, DATA_IO, DATA_FULL,
-    DATA_READ_ONLY, DATA_LIMIT, DATA_RATE, DATA_CANCELLED
+    DATA_READ_ONLY, DATA_LIMIT, DATA_RATE, DATA_CANCELLED, DATA_CONFLICT
 } data_status_t;
 
 typedef enum { DATA_SEED_DONE, DATA_QRP1_DONE } data_marker_t;
@@ -25,6 +25,10 @@ enum {
 // internal-RAM task. A failed recovery leaves the service unavailable.
 data_status_t data_store_start(void);
 bool data_store_ready(void);
+// True once this boot mounted DATA, even if journal recovery or later I/O
+// failed. This distinguishes a known volume from no successful mount.
+// It does not authorize reads or writes. Use data_store_ready() for that.
+bool data_store_volume_ready(void);
 const char *data_store_reason(void);
 const char *data_status_name(data_status_t status);
 

@@ -1,71 +1,79 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "realtime_lua_cli.h"
-#include "sdkconfig.h"
 
-#if CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
-#include <errno.h>
-#include <fcntl.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include "esp_heap_caps.h"
-#include "esp_log.h"
-#include "esp_timer.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/idf_additions.h"
+#if defined(S31_WAVE3) && S31_WAVE3
+#include <stdio.h>
+#include <string.h>
+#include "engine.h"
 #include "realtime_control_platform.h"
 #include "s31_runtime.h"
 
-static int usb_fd;
-
-static bool send_line(void *ctx, const char *line, size_t len)
+static void reset_upload(void *ctx)
 {
-    (void)ctx;
-    return write(usb_fd, line, len) == (ssize_t)len;
+    control_session_t *s = ctx;
+    memset(&s->upload, 0, sizeof(s->upload));
 }
 
-static void cli_worker(void *arg)
+static const char *command(void *ctx, uint32_t epoch, char *line, char *out, size_t cap)
 {
-    control_session_t *session = arg;
-    bool active = false;
-    for (;;) {
-        char c;
-        ssize_t received = read(usb_fd, &c, 1);
-        int status = errno;
-        uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-        if (received != 1) {
-            if (active && (received == 0 || status != EWOULDBLOCK)) {
-                control_close(session);
-                active = false;
-            } else if (active) {
-                control_feed(session, NULL, 0, now);
-            }
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
-        if (!active) {
-            active = s31_control_open(session, CONTROL_USB, true, send_line, NULL);
-            if (active) session->ops.runtime = s31_runtime_command;
-        }
-        if (active) active = control_feed(session, &c, 1, now);
-    }
+    control_session_t *s = ctx;
+    if (s31_runtime_command_at(epoch, line, out, cap)) return NULL;
+    const char *error = lua_command_at(epoch, &s->upload, line, s->ops.workspace, out, cap);
+    if (error) snprintf(out, cap, "{\"error\":\"%s\"}", error);
+    return NULL;
+}
+
+bool s31_usb_attach(ctrl_link_t *link, control_session_t *session, ctrl_metrics_fn metrics)
+{
+    if (!link || !s31_control_prepare_usb(session)) return false;
+    return ctrl_link_init(link, &(ctrl_link_ops_t){
+        .ctx = session, .device_code = session->ops.device_code,
+        .epoch = engine_epoch, .kill = engine_kill_all, .quiescent = engine_quiescent,
+        .reset = reset_upload, .command = command, .metrics = metrics,
+    });
+}
+
+#ifdef ESP_PLATFORM
+#include "ctrl_usb.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "qr_diag.h"
+#include "sdkconfig.h"
+
+#if !CONFIG_ESP_CONSOLE_UART_DEFAULT || !CONFIG_ESP_CONSOLE_SECONDARY_NONE
+#error "S31 native USB requires UART0 logs with secondary console disabled"
+#endif
+
+static void metrics(ctrl_metrics_t *out)
+{
+    const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const uint32_t psram = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    qr_diag_t current;
+    qr_interrupt_totals_t totals;
+    qr_diag_snapshot(&current, &totals);
+    *out = (ctrl_metrics_t){
+        .internal_free = heap_caps_get_free_size(internal),
+        .internal_min = heap_caps_get_minimum_free_size(internal),
+        .internal_largest = heap_caps_get_largest_free_block(internal),
+        .psram_free = heap_caps_get_free_size(psram),
+        .psram_min = heap_caps_get_minimum_free_size(psram),
+        .dropped_frames = current.dropped_frames,
+        .max_gap_ms = current.max_gap_ms,
+        .stalls = totals.stalls, .overflows = totals.overflows,
+    };
 }
 
 void realtime_lua_cli_start(void)
 {
-    // Secondary VFS already owns the FIFO. Without an installed driver its
-    // O_NONBLOCK path only polls the absent ring buffer. Normal single-byte
-    // reads poll the FIFO directly and return EWOULDBLOCK when empty.
-    usb_fd = open("/dev/secondary", O_RDWR);
-    control_session_t *session = heap_caps_calloc(1, sizeof(*session), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    // Registration compiles on this stack. DATA writes run on store's internal stack.
-    if (usb_fd >= 0 && session &&
-        xTaskCreatePinnedToCoreWithCaps(cli_worker, "ctrl_cmd", 32768, session, 3, NULL, 0,
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) return;
-    free(session);
-    if (usb_fd >= 0) close(usb_fd);
-    ESP_LOGW("lua_files", "Local USB file commands unavailable");
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    control_session_t *session = heap_caps_calloc(1, sizeof(*session), caps);
+    ctrl_link_t *link = heap_caps_calloc(1, ctrl_link_size(), caps);
+    if (s31_usb_attach(link, session, metrics) && ctrl_usb_start(link)) return;
+    heap_caps_free(link);
+    heap_caps_free(session);
+    ESP_LOGW("ctrl_usb", "Local USB control unavailable");
 }
+#endif
 #else
 void realtime_lua_cli_start(void) {}
 #endif

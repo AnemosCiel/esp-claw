@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "qr_profile.h"
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+#include "qr_skills.h"
+#endif
 
 // Outbound session.update messages. The caller owns the buffer and supplies
 // any validated profile snapshot. No storage or session state is accessed.
@@ -12,7 +15,11 @@
 bool qr_prefetch_update(char *dst, size_t cap, const char *model, const char *voice);
 
 // Live conversation, optionally holding VAD until the synthetic wake is committed.
-bool qr_session_update_context(char *dst, size_t cap, const char *model, const char *voice, const char *vad,
+bool qr_session_update_context(
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+                               qr_skill_set_t *skills,
+#endif
+                               char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                                const qr_profile_t *profile,
                                const char *prior_user, const char *prior_reply, bool manual);
 

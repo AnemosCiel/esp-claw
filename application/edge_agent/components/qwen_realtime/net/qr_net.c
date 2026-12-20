@@ -107,6 +107,9 @@ typedef struct {
     int16_t mic[2 * QR_AUDIO_FRAME_SAMPLES];
     char append[IO_BYTES + 1];
     char update[QR_UPDATE_CAP];
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    qr_skill_set_t skills; // One owner across all WSS attempts of a real wake.
+#endif
     qr_persona_t persona;
     qr_session_t session;
     char auth[sizeof(((qr_config_t *)0)->api_key) + 32];
@@ -992,6 +995,9 @@ static void reset_session(net_t *n)
     atomic_store(&n->refresh_aborted, false);
     atomic_store(&n->fault, NET_OK);
     qr_session_reset(&n->buf->session);
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    n->buf->session.skills = n->buf->skills;
+#endif
     n->refresh_wait = false;
     n->greeting_turn = false;
     n->fragment = (qr_fragment_t){0};
@@ -1254,6 +1260,9 @@ static void rx_worker(void *arg)
         n->ended_by_tool = false;
         n->keep_error = false;
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+        n->buf->skills = (qr_skill_set_t){.snapshot = skill_registry_acquire()};
+#endif
         qr_profile_session_active(true);
         qr_persona_open(&n->buf->persona, n->cfg);
         qr_cache_prepare(n->buf->persona.loaded ? &n->buf->persona.profile : NULL);
@@ -1283,7 +1292,11 @@ static void rx_worker(void *arg)
                          heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
                 break;
             }
-            if (!qr_persona_prepare(&n->buf->persona, n->cfg, n->buf->update,
+            if (!qr_persona_prepare(&n->buf->persona,
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+                                    &n->buf->skills,
+#endif
+                                    n->cfg, n->buf->update,
                                     sizeof(n->buf->update), n->wake_pending)) {
                 n->keep_error = true;
                 n->dialog.awake = false;
@@ -1305,6 +1318,11 @@ static void rx_worker(void *arg)
         if (n->keep_error) qr_transport_expire(n->transport, NULL);
         if (qr_greeting_publish()) ESP_LOGI(TAG, "wake cache refreshed");
         release_rx(n);
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+        qr_session_reset(&n->buf->session);
+        skill_registry_release(n->buf->skills.snapshot);
+        n->buf->skills = (qr_skill_set_t){0};
+#endif
         // One optimistic save at most, after audio shutdown and TX teardown.
         // A concurrent web edit wins. Never retry against another revision.
         if (qr_persona_close(&n->buf->persona) != QR_PROFILE_OK) {

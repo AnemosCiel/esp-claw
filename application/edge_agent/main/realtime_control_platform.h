@@ -13,3 +13,8 @@ void s31_control_init(void);
 // are dispatched to the internal-stack store task, including uploads.
 bool s31_control_open(control_session_t *s, control_transport_t transport,
                       bool authorized, control_send_t send, void *ctx);
+
+#if defined(S31_WAVE3) && S31_WAVE3
+// Native USB uses ctrl_link for framing and its sole writer for transport.
+bool s31_control_prepare_usb(control_session_t *session);
+#endif

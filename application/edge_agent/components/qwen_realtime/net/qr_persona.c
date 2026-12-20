@@ -92,29 +92,31 @@ void qr_persona_settle(qr_persona_t *p, const qr_session_t *s, bool drained)
     p->staged = false;
 }
 
-bool qr_persona_prepare(qr_persona_t *p, const qr_config_t *cfg, char *dst, size_t cap, bool manual)
+bool qr_persona_prepare(qr_persona_t *p,
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+                        qr_skill_set_t *skills,
+#endif
+                        const qr_config_t *cfg, char *dst, size_t cap, bool manual)
 {
     // Reconnect with the same snapshot and confirmed edits. Never carry an
     // unfinished turn across sockets or reload a different active person.
     qr_persona_settle(p, NULL, false);
-    if (p->loaded) {
-        if (trusted(cfg) && !strcmp(cfg->ws_url, p->endpoint)) {
-            // Never sacrifice the profile or its edit permissions for optional history.
-            if (p->prior.user[0] && p->prior.reply[0] &&
-                qr_session_update_context(dst, cap, cfg->model, cfg->voice, cfg->vad_mode,
-                                          &p->profile, p->prior.user, p->prior.reply, manual)) {
-                return true;
-            }
-            if (qr_session_update_context(dst, cap, cfg->model, cfg->voice, cfg->vad_mode,
-                                          &p->profile, NULL, NULL, manual)) {
-                return true;
-            }
-        }
-        // Invalid endpoint or serialization failure: fall back without any
-        // personal context or write access, including on subsequent retries.
+    if (p->loaded && (!trusted(cfg) || strcmp(cfg->ws_url, p->endpoint))) {
         memset(p, 0, sizeof(*p));
     }
-    return qr_session_update_context(dst, cap, cfg->model, cfg->voice, cfg->vad_mode, NULL, NULL, NULL, manual);
+    bool history = p->loaded && p->prior.user[0] && p->prior.reply[0];
+    for (;;) {
+        if (qr_session_update_context(
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+                skills,
+#endif
+                dst, cap, cfg->model, cfg->voice, cfg->vad_mode, p->loaded ? &p->profile : NULL,
+                history ? p->prior.user : NULL, history ? p->prior.reply : NULL, manual)) return true;
+        // Never sacrifice the profile or its edit permissions for optional history.
+        if (history) history = false;
+        else if (p->loaded) memset(p, 0, sizeof(*p));
+        else return false;
+    }
 }
 
 qr_profile_result_t qr_persona_close(qr_persona_t *p)

@@ -164,8 +164,18 @@ static bool ends_in_question(const char *text)
 // Parse decimal octets for the built-in light tool
 // directly so rounding (including underflow to zero) cannot turn invalid JSON
 // numbers into valid colors. Unknown, duplicate and trailing fields all fail.
-static void parse_arguments(qr_call_t *call, const char *name, const char *args)
+static void parse_arguments(const qr_session_t *s, qr_call_t *call, const char *name, const char *args)
 {
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    // Dynamic manifests validate the original tokens with the same strict
+    // JSON parser and tighter depth/node limits. Parse each payload once.
+    if (!equals(name, "end_conversation") && !equals(name, "set_light")) {
+        if (qr_skill_parse(&s->skills, name, args, &call->skill)) call->kind = QR_SKILL;
+        return;
+    }
+#else
+    (void)s;
+#endif
     if (!args || strlen(args) > 256) {
         return;
     }
@@ -185,7 +195,7 @@ static void parse_arguments(qr_call_t *call, const char *name, const char *args)
         return;
     }
     if (!equals(name, "set_light")) {
-#ifdef QR_SCRIPT_SKILLS
+#if defined(QR_SCRIPT_SKILLS) && (!defined(S31_WAVE3) || S31_WAVE3 != 1)
         if (name && qr_skill_parse(name, args, &call->skill)) {
             call->kind = QR_SKILL;
         }
@@ -314,7 +324,7 @@ static bool stage_call(qr_session_t *s, const cJSON *item)
     qr_call_t call = {0};
     strcpy(call.id, id);
     if (!cJSON_GetObjectItemCaseSensitive(item, "status") || equals(field(item, "status"), "completed")) {
-        parse_arguments(&call, field(item, "name"), field(item, "arguments"));
+        parse_arguments(s, &call, field(item, "name"), field(item, "arguments"));
     }
     for (unsigned i = 0; i < s->call_count; ++i) {
         qr_call_t *old = &s->calls[i];
@@ -379,6 +389,15 @@ bool qr_tools_take(qr_session_t *s, qr_tool_batch_t *batch)
         !s->tools_allowed || !s->turn_completed) return false;
     batch->count = s->call_count;
     memcpy(batch->calls, s->calls, batch->count * sizeof(*batch->calls));
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    for (unsigned i = 0; i < batch->count; ++i) {
+        qr_call_t *call = &batch->calls[i];
+        if (call->kind == QR_SKILL && (call->skill.set.snapshot != s->skills.snapshot ||
+                                      call->skill.set.offered != s->skills.offered)) {
+            call->kind = QR_REJECT;
+        }
+    }
+#endif
     batch->authorized = false;
 #ifdef QR_SCRIPT_SKILLS
     batch->authorized = s->skill_authorized;

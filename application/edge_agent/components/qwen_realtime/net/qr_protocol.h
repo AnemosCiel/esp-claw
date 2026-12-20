@@ -92,6 +92,9 @@ typedef struct {
     bool tools_allowed;
 #ifdef QR_SCRIPT_SKILLS
     bool skill_authorized; // Fresh, identified VAD pair, independent of ASR timing.
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    qr_skill_set_t skills; // Borrows the real wake's immutable snapshot.
+#endif
 #ifndef ESP_PLATFORM
     char *tool_scratch; // Legacy source compatibility for the synchronous harness.
 #endif
@@ -137,7 +140,7 @@ void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool listening, int64_t n
 /* Invalidate a reply and its staged commands. True authorizes one cancel request. */
 bool qr_session_interrupt(qr_session_t *s);
 
-// Immutable, pointer-free snapshot handed to the voice worker.
+// The voice job retains the immutable registry snapshot borrowed by calls.
 typedef struct {
     qr_call_t calls[QR_CALL_LIMIT];
     unsigned count;
@@ -149,7 +152,13 @@ enum { QR_RESULT_CAP = QR_SKILL_OUTPUT_CAP };
 #else
 enum { QR_RESULT_CAP = 96 };
 #endif
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+// Inner results are compact JSON with no raw control bytes. Outer encoding
+// can at most double their length by escaping quotes and backslashes.
+enum { QR_REPLY_CAP = 2 * QR_RESULT_CAP + QR_ID_CAP + 128 };
+#else
 enum { QR_REPLY_CAP = 6 * QR_RESULT_CAP + QR_ID_CAP + 128 };
+#endif
 bool qr_tools_take(qr_session_t *s, qr_tool_batch_t *batch);
 // The return value means a successful built-in light, for follow-up timing only.
 bool qr_tool_run(const qr_call_t *call, bool authorized, bool (*light)(uint8_t, uint8_t, uint8_t),

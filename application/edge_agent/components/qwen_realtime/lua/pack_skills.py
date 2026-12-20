@@ -226,8 +226,24 @@ def seed_files() -> dict[str, bytes]:
 
 
 def defaults_header(files, seeds=None):
+    wave3 = []
     rows = [f"    {{{literal(name)}, {literal(text)}}}," for name, text in files.items()]
     if seeds is not None:
+        # The three calculators are self-contained in the registry. Only the
+        # separate CLI examples depend on mutable DATA libraries.
+        wave3 = ['#include "skill_registry.h"', "static const skill_builtin_t qr_builtins[] = {"]
+        for path, metadata in seeds.items():
+            if path.startswith("skills/"):
+                stem = Path(path).stem
+                source = seeds[f"scripts/{stem}.lua"]
+                wave3.append(f"    {{{literal(stem)}, {literal(source.decode())}, "
+                             f"{literal(metadata.decode())}}},")
+        wave3.extend(["};", "static const qr_default_file_t qr_cli_defaults[][2] = {"])
+        for module in DEFAULT_SCRIPTS.values():
+            paths = (f"scripts/lib/{module}/init.lua", f"scripts/{module}.lua")
+            pair = [f"{{{literal(p)}, {literal(seeds[p].decode())}}}" for p in paths]
+            wave3.append("    {" + ", ".join(pair) + "},")
+        wave3.append("};")
         data_rows = [f"    {{{literal(name)}, {literal(data.decode())}}}," for name, data in seeds.items()]
         rows = ["#if defined(ESP_PLATFORM) || defined(QR_SCRIPT_DATA_STORE)",
                 *data_rows, "#else", *rows, "#endif"]
@@ -236,7 +252,9 @@ def defaults_header(files, seeds=None):
         "#ifndef QR_LUA_DEFAULTS_H",
         "#define QR_LUA_DEFAULTS_H",
         "typedef struct { const char *path; const char *source; } qr_default_file_t;",
+        "#if defined(S31_WAVE3) && S31_WAVE3 == 1", *wave3, "#else",
         "static const qr_default_file_t qr_lua_defaults[] = {", *rows, "};",
+        "#endif",
         "#endif", "",
     ])
 

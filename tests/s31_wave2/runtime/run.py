@@ -21,7 +21,7 @@ LUA_UNITS = ("lapi lauxlib lcode lctype ldebug ldo ldump lfunc lgc llex lmem lob
              "lopcodes lparser lstate lstring ltable ltm lundump lvm lzio").split()
 
 
-def run(tmp):
+def run(tmp, *, wave3=False):
     compiler = shutil.which(os.environ.get("HOST_CC") or "gcc")
     if not compiler:
         raise SystemExit("Set HOST_CC to the full path of a pthread-capable GCC")
@@ -43,8 +43,19 @@ def run(tmp):
                QR / "config/qr_profile.c", QR / "config/qr_profile_nvs.c",
                JSON / "s31_json.c", CJSON / "cJSON.c", *sorted(ENGINE.glob("*/*.c"))]
     exe = tmp / "test_runtime.exe"
-    subprocess.run([*common, "-Werror", "-pthread", "-DENGINE_HOST_TEST=1", "-DQR_SCRIPT_DATA_STORE=1",
-                    *(f"-I{p}" for p in includes), *sources, *(tmp / f"{unit}.o" for unit in LUA_UNITS),
+    flags = [*common, "-Werror", "-pthread", "-DENGINE_HOST_TEST=1", "-DQR_SCRIPT_DATA_STORE=1",
+             *(f"-I{p}" for p in includes)]
+    if wave3:
+        # Keep the existing wire and seed fixtures. Only the runtime under
+        # test needs the Wave 3 boot hook, supplied by the test translation unit.
+        runtime = MAIN / "s31_runtime.c"
+        flags.extend(["-I", APP / "components/skill_registry/include"])
+        obj = tmp / "runtime_wave3.o"
+        subprocess.run([*flags, "-DS31_WAVE3=1", "-c", runtime, "-o", obj],
+                       check=True, cwd=tmp, env=env)
+        sources[sources.index(runtime)] = obj
+        flags.extend(["-DTEST_WAVE3_RUNTIME=1", "-I", ROOT / "tests/s31_wave3/runtime"])
+    subprocess.run([*flags, *sources, *(tmp / f"{unit}.o" for unit in LUA_UNITS),
                     "-lm", "-o", exe], check=True, cwd=tmp, env=env)
     checks = 0
     # Process isolation also resets the real engine's once-only boot guard.
@@ -52,7 +63,8 @@ def run(tmp):
         result = subprocess.run([exe, case], check=True, cwd=tmp, env=env,
                                 stdout=subprocess.PIPE, timeout=30)
         checks += int(result.stdout)
-    print(f"runtime: {checks}/{checks} checks PASS")
+    label = "wave3_runtime" if wave3 else "runtime"
+    print(f"{label}: {checks}/{checks} checks PASS")
 
 
 if __name__ == "__main__":

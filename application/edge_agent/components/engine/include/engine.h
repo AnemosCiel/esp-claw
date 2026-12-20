@@ -77,6 +77,13 @@ const char *engine_fleet_start(unsigned lane, uint8_t slot, const char *script,
                                const char *source, size_t len);
 bool engine_fleet_stop(unsigned lane);
 bool engine_fleet_status(unsigned lane, engine_lane_status_t *out);
+// Read-only view of the Fleet binding table. No callable pointers escape.
+typedef struct {
+    const char *module, *name;
+    unsigned requires_mask;
+} engine_cap_info_t;
+size_t engine_fleet_cap_count(void);
+bool engine_fleet_cap_at(size_t index, engine_cap_info_t *out);
 bool engine_kv_current(uint64_t id);
 void engine_kv_complete(uint64_t id, bool ok, const char *value, size_t length);
 
@@ -100,6 +107,7 @@ const char *engine_compile_at(uint32_t epoch, const engine_source_t *sources, si
 uint32_t engine_kill_all(void);
 bool engine_quiescent(void);
 bool engine_arm(void);
+bool engine_arm_at(uint32_t epoch);
 bool engine_latched(void);
 uint32_t engine_epoch(void);
 bool engine_epoch_valid(uint32_t epoch);

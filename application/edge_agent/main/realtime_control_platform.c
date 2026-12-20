@@ -72,19 +72,37 @@ static bool device_code(char code[65])
     return true;
 }
 
-bool s31_control_open(control_session_t *s, control_transport_t transport,
-                      bool authorized, control_send_t send, void *ctx)
+static const char *shared_code(void)
 {
     static char code[65];
-    if (!s || !authorized || !send || (unsigned)transport > CONTROL_WIFI || !backend_lock()) {
-        control_close(s);
-        return false;
-    }
+    if (!backend_lock()) return NULL;
     // The shared identity is immutable after the first successful derivation.
     bool ready = code[0] || device_code(code);
     backend_unlock();
-    const control_ops_t ops = {
-        .device_code = code, .workspace = workspace, .send = send, .ctx = ctx,
-    };
-    return control_open(s, transport, ready, &ops);
+    return ready ? code : NULL;
 }
+
+bool s31_control_open(control_session_t *s, control_transport_t transport,
+                      bool authorized, control_send_t send, void *ctx)
+{
+    if (!s || !authorized || !send || (unsigned)transport > CONTROL_WIFI) {
+        control_close(s);
+        return false;
+    }
+    const control_ops_t ops = {
+        .device_code = shared_code(), .workspace = workspace, .send = send, .ctx = ctx,
+    };
+    return control_open(s, transport, ops.device_code != NULL, &ops);
+}
+
+#if defined(S31_WAVE3) && S31_WAVE3
+bool s31_control_prepare_usb(control_session_t *s)
+{
+    if (!s) return false;
+    control_close(s);
+    s->transport = CONTROL_USB;
+    s->ops.device_code = shared_code();
+    s->ops.workspace = workspace;
+    return s->ops.device_code != NULL;
+}
+#endif

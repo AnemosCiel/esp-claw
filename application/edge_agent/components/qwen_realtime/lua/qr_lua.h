@@ -24,3 +24,12 @@ typedef struct {
 // output barrier for the job's original epoch.
 const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *args,
                        size_t count, bool allow_light, qr_lua_result_t *out);
+
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+#include "skill_registry.h"
+
+// Caller holds the immutable snapshot through execution and publication.
+// Recheck skill_view_live and the job epoch at the output barrier.
+const char *qr_lua_run_bundle(const skill_view_t *view, const qr_lua_arg_t *args,
+                              size_t count, qr_lua_result_t *out);
+#endif

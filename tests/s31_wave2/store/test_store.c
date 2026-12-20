@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "store_priv.h"
+#include "data_catalog.h"
 #include "store_host.h"
 #include "esp_timer.h"
 
@@ -521,6 +522,8 @@ static void async_tests(void)
           n == 8 && !memcmp(buf, "snapshot", 8));
 }
 
+#include "catalog_tests.h"
+
 int main(void)
 {
     struct stat st;
@@ -533,6 +536,7 @@ int main(void)
     corruption_tests();
     kv_tests();
     async_tests();
+    catalog_tests();
     printf("store: %u/%u checks PASS\n", checks, checks);
     return 0;
 }

@@ -55,7 +55,7 @@ def run(tmp, cc):
                 STORE, LUA, APP / "main"]
     sources = [HERE / "test_seed.c", LUA / "qr_script_store.c", APP / "main/realtime_control_platform.c",
                APP / "main/realtime_lua_commands.c",
-               STORE / "txn/io.c", STORE / "txn/txn.c"]
+               STORE / "txn/io.c", STORE / "txn/txn.c", STORE / "txn/catalog.c"]
     subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pedantic",
                     "-DQR_SCRIPT_DATA_STORE=1", "-DDATA_STORE_TEST=1", *(f"-I{path}" for path in includes),
                     *sources, "-o", exe], cwd=tmp, env=env, check=True)

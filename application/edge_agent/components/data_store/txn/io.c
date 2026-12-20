@@ -11,6 +11,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(DATA_STORE_TEST) && defined(ESP_PLATFORM) && defined(FF_DEFINED)
+#define DS_HOST_FATFS 1
+#else
+#include <dirent.h>
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -97,6 +102,54 @@ data_status_t ds_path(const char *rel, char *path, bool create)
         *p = '/';
     }
     return DATA_OK;
+}
+
+// An old installation may lack any of the catalog directories. An I/O
+// failure while enumerating an existing one must not masquerade as EOF.
+data_status_t ds_visit(const char *rel, ds_visitor_t visitor, void *ctx)
+{
+    char path[DS_PATH_CAP];
+    data_status_t rc = DATA_OK;
+    if (!*rel) {
+        if (claw_paths_join(CLAW_PATH_DATA, "", path, sizeof(path) - 1) != ESP_OK) return DATA_IO;
+        strcat(path, "/");
+    } else {
+        rc = ds_path(rel, path, false);
+        if (rc == DATA_NOT_FOUND) return DATA_OK;
+        if (rc != DATA_OK) return rc;
+        ds_type_t type = ds_type(path);
+        if (type == DS_ABSENT) return DATA_OK;
+        if (type != DS_DIRECTORY) return DATA_IO;
+    }
+#ifdef DS_HOST_FATFS
+    FF_DIR dir;
+    FILINFO file;
+    char dst[DS_PATH_CAP];
+    if (f_opendir(&dir, fat_path(path, dst)) != FR_OK) return DATA_IO;
+    while (rc == DATA_OK) {
+        if (f_readdir(&dir, &file) != FR_OK) {
+            rc = DATA_IO;
+            break;
+        }
+        if (!*file.fname) break;
+        rc = visitor(file.fname, ctx);
+    }
+    if (f_closedir(&dir) != FR_OK) rc = DATA_IO;
+#else
+    DIR *dir = opendir(path);
+    if (!dir) return DATA_IO;
+    while (rc == DATA_OK) {
+        errno = 0;
+        struct dirent *file = readdir(dir);
+        if (!file) {
+            if (errno) rc = DATA_IO;
+            break;
+        }
+        rc = visitor(file->d_name, ctx);
+    }
+    if (closedir(dir) != 0) rc = DATA_IO;
+#endif
+    return rc;
 }
 
 // Detect an incomplete read or a value larger than the caller's buffer. An

@@ -140,15 +140,31 @@ reject:
 static int kv_get(lua_State *L) { return submit_kv(L, false); }
 static int kv_set(lua_State *L) { return submit_kv(L, true); }
 
+static const engine_capability_t caps[] = {
+    {ENGINE_FLEET, ENGINE_PURE, NULL, "pcall", protected_call, NULL},
+    {ENGINE_FLEET, ENGINE_TIMER, NULL, "sleep", sleep_ms, NULL},
+    {ENGINE_FLEET, ENGINE_KV_READ, "kv", "get", kv_get, NULL},
+    {ENGINE_FLEET, ENGINE_KV_WRITE, "kv", "set", kv_set, NULL},
+};
+
+size_t engine_fleet_cap_count(void)
+{
+    return sizeof(caps) / sizeof(caps[0]);
+}
+
+bool engine_fleet_cap_at(size_t index, engine_cap_info_t *out)
+{
+    if (!out || index >= engine_fleet_cap_count()) return false;
+    *out = (engine_cap_info_t){
+        .module = caps[index].module, .name = caps[index].name,
+        .requires_mask = caps[index].requires_mask,
+    };
+    return true;
+}
+
 void e_caps_open(lua_State *L)
 {
-    static const engine_capability_t caps[] = {
-        {ENGINE_FLEET, ENGINE_PURE, NULL, "pcall", protected_call, NULL},
-        {ENGINE_FLEET, ENGINE_TIMER, NULL, "sleep", sleep_ms, NULL},
-        {ENGINE_FLEET, ENGINE_KV_READ, "kv", "get", kv_get, NULL},
-        {ENGINE_FLEET, ENGINE_KV_WRITE, "kv", "set", kv_set, NULL},
-    };
     unsigned grants = ENGINE_TIMER;
     if (e_service.cfg.kv_submit) grants |= ENGINE_KV_READ | ENGINE_KV_WRITE;
-    engine_bind_caps(L, ENGINE_FLEET, grants, caps, sizeof(caps) / sizeof(caps[0]));
+    engine_bind_caps(L, ENGINE_FLEET, grants, caps, engine_fleet_cap_count());
 }

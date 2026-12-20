@@ -25,7 +25,11 @@ typedef struct {
 } qr_persona_t;
 
 void qr_persona_open(qr_persona_t *p, const qr_config_t *cfg);
-bool qr_persona_prepare(qr_persona_t *p, const qr_config_t *cfg, char *dst, size_t cap, bool manual);
+bool qr_persona_prepare(qr_persona_t *p,
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+                        qr_skill_set_t *skills,
+#endif
+                        const qr_config_t *cfg, char *dst, size_t cap, bool manual);
 void qr_persona_stage(qr_persona_t *p, const char *transcript);
 void qr_persona_begin(qr_persona_t *p, const qr_session_t *s);
 void qr_persona_reply(qr_persona_t *p, const char *text);

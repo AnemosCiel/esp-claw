@@ -38,6 +38,10 @@ typedef struct {
 #endif
     const char *source;
     size_t length, count, offset;
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    const skill_view_t *view;
+    enum { LIB_UNLOADED, LIB_LOADING, LIB_LOADED } modules[SKILL_MAX_LIBS];
+#endif
     uint32_t epoch;
     const qr_lua_arg_t *args;
     bool allow_light;
@@ -106,12 +110,21 @@ static int fail(lua_State *L, const char *reason)
 
 static bool cancelled(const run_t *r)
 {
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    if (r->view && !skill_view_live(r->view)) return true;
+#endif
 #if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
     return !engine_epoch_valid(r->epoch);
 #else
     (void)r;
     return false;
 #endif
+}
+
+static const char *interrupted(const run_t *r)
+{
+    if (cancelled(r)) return "cancelled";
+    return now_us() >= r->deadline ? "budget" : NULL;
 }
 
 static const char *read_source(lua_State *L, void *ud, size_t *size)
@@ -122,8 +135,7 @@ static const char *read_source(lua_State *L, void *ud, size_t *size)
 #ifdef ENGINE_HOST_TEST
     E_PROBE(E_VOICE_CHUNK);
 #endif
-    if (cancelled(r)) r->error = "cancelled";
-    else if (now_us() >= r->deadline) r->error = "budget";
+    if (!r->error) r->error = interrupted(r);
     if (r->error || r->offset == r->length) return NULL;
     size_t remaining = r->length - r->offset;
     *size = remaining > 256 ? 256 : remaining;
@@ -153,6 +165,8 @@ static void budget(lua_State *L, lua_Debug *ar)
 static int light(lua_State *L)
 {
     run_t *r = context(L);
+    const char *stop = interrupted(r);
+    if (stop) return fail(L, stop);
     if (!r->allow_light || r->result.set_light) return fail(L, "light_denied");
     if (lua_gettop(L) != 3) return fail(L, "invalid_rgb");
     uint8_t rgb[3];
@@ -231,6 +245,58 @@ static int deny_light(lua_State *L)
     return fail(L, "light_denied");
 }
 
+// lua_load finishes consuming the entire reader before any Lua code runs.
+// Nested requires can reuse its cursor, but never reset the VM's hook or clock.
+static void call_source(lua_State *L, const char *source, size_t size, int results)
+{
+    run_t *r = context(L);
+    r->source = source;
+    r->length = size;
+    r->offset = 0;
+    int status = lua_load(L, read_source, r, "=skill", "t");
+    if (r->error) fail(L, r->error);
+    if (status != LUA_OK) fail(L, status == LUA_ERRMEM ? "memory" : "syntax");
+    const char *stop = interrupted(r);
+    if (stop) fail(L, stop);
+    lua_call(L, 0, results);
+    stop = interrupted(r);
+    if (stop) fail(L, stop);
+}
+
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+static int require_library(lua_State *L)
+{
+    run_t *r = context(L);
+    const char *stop = interrupted(r);
+    if (stop) return fail(L, stop);
+    if (lua_gettop(L) != 1 || lua_type(L, 1) != LUA_TSTRING) return fail(L, "lib_denied");
+    size_t len;
+    const char *name = lua_tolstring(L, 1, &len);
+    const skill_manifest_t *m = r->view->manifest;
+    for (unsigned i = 0; i < m->lib_count; ++i) {
+        if (strlen(m->libs[i]) != len || memcmp(m->libs[i], name, len)) continue;
+        // The private registry key is stable for the lifetime of this VM.
+        // Do not use truthiness as the cache flag: false is a valid export.
+        if (r->modules[i] == LIB_LOADING) return fail(L, "lib_cycle");
+        if (r->modules[i] == LIB_LOADED) {
+            lua_rawgetp(L, LUA_REGISTRYINDEX, &r->modules[i]);
+            return 1;
+        }
+        r->modules[i] = LIB_LOADING;
+        call_source(L, r->view->libraries[i], r->view->library_sizes[i], 1);
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            lua_pushboolean(L, 1);
+        }
+        lua_pushvalue(L, -1);
+        lua_rawsetp(L, LUA_REGISTRYINDEX, &r->modules[i]);
+        r->modules[i] = LIB_LOADED;
+        return 1;
+    }
+    return fail(L, "lib_denied");
+}
+#endif
+
 static int execute(lua_State *L)
 {
     run_t *r = context(L);
@@ -244,6 +310,14 @@ static int execute(lua_State *L)
     };
     unsigned grants = ENGINE_DIAGNOSTICS | (r->allow_light ? ENGINE_LIGHT : 0);
     engine_bind_caps(L, ENGINE_VOICE, grants, caps, sizeof(caps) / sizeof(caps[0]));
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    if (r->view) {
+        static const engine_capability_t loader = {
+            ENGINE_VOICE, ENGINE_PURE, NULL, "require", require_library, NULL
+        };
+        engine_bind_caps(L, ENGINE_VOICE, grants, &loader, 1);
+    }
+#endif
     lua_createtable(L, 0, (int)r->count);
     for (size_t i = 0; i < r->count; ++i) {
         const qr_lua_arg_t *a = &r->args[i];
@@ -256,13 +330,8 @@ static int execute(lua_State *L)
         lua_setfield(L, -2, a->name);
     }
     lua_setglobal(L, "args");
-    int status = lua_load(L, read_source, r, "=skill", "t");
-    if (r->error) return fail(L, r->error);
-    if (status != LUA_OK) return fail(L, status == LUA_ERRMEM ? "memory" : "syntax");
-    if (cancelled(r)) return fail(L, "cancelled");
-    if (now_us() >= r->deadline) return fail(L, "budget");
     lua_sethook(L, budget, LUA_MASKCOUNT, HOOK_STEP);
-    lua_call(L, 0, LUA_MULTRET);
+    call_source(L, r->source, r->length, LUA_MULTRET);
     if (lua_gettop(L) != 1 || lua_type(L, 1) != LUA_TSTRING) return fail(L, "invalid_result");
     return 1;
 }
@@ -317,16 +386,59 @@ static void run_vm(run_t *r)
         r->error = status == LUA_ERRMEM ? "memory" : "runtime";
     }
     lua_close(L);
-    if (cancelled(r)) r->error = "cancelled";
-    else if (now_us() >= r->deadline) r->error = "budget";
 }
 
-const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *args,
-                       size_t count, bool allow_light, qr_lua_result_t *out)
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+static const char *prepare_bundle(run_t *r)
+{
+    const skill_view_t *v = r->view;
+    const skill_manifest_t *m = v->manifest;
+    if (!m || m->lib_count > SKILL_MAX_LIBS) return "invalid_source";
+    if (m->allow_light && (m->lib_count || memcmp(m->name, "light_scene", sizeof("light_scene")))) {
+        return "light_denied";
+    }
+    size_t total = v->size;
+    if (total > MAX_SOURCE) return "invalid_source";
+    for (unsigned i = 0; i < m->lib_count; ++i) {
+        const char *name = m->libs[i];
+        if (!memchr(name, 0, sizeof(m->libs[i])) || *name < 'a' || *name > 'z' ||
+            name[strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_")]) return "invalid_source";
+        for (unsigned j = 0; j < i; ++j) {
+            if (!strcmp(name, m->libs[j])) return "invalid_source";
+        }
+        const size_t n = v->library_sizes[i];
+        if (!v->libraries[i] || !n || n > MAX_SOURCE - total ||
+            memchr(v->libraries[i], 0, n)) return "invalid_source";
+        total += n;
+    }
+    r->source = v->source;
+    r->length = v->size;
+    r->allow_light = m->allow_light;
+    return NULL;
+}
+#endif
+
+static const char *run_skill(run_t *r, const qr_lua_arg_t *args, size_t count, qr_lua_result_t *out)
 {
     if (!out) return "invalid_args";
     *out = (qr_lua_result_t){0};
-    if (!source || !length || length > MAX_SOURCE || memchr(source, 0, length)) return "invalid_source";
+    r->deadline = now_us() + TIME_US;
+    r->remaining = INSTRUCTIONS;
+    r->args = args;
+    r->count = count;
+#if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
+    // Never adopt a new epoch after a delayed voice job was killed.
+    r->epoch = engine_voice_epoch();
+#endif
+    if (cancelled(r)) return "cancelled";
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    if (r->view) {
+        const char *error = prepare_bundle(r);
+        if (error) return error;
+    }
+#endif
+    if (!r->source || !r->length || r->length > MAX_SOURCE ||
+        memchr(r->source, 0, r->length)) return "invalid_source";
     if (count > MAX_ARGS || (count && !args)) return "invalid_args";
     for (size_t i = 0; i < count; ++i) {
         const qr_lua_arg_t *a = &args[i];
@@ -337,23 +449,34 @@ const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *ar
             if (!strcmp(a->name, args[j].name)) return "invalid_args";
         }
     }
-    run_t run = {
-        .source = source, .length = length, .count = count, .args = args, .allow_light = allow_light,
-        .deadline = now_us() + TIME_US, .remaining = INSTRUCTIONS
-    };
+    const char *error = interrupted(r);
+    if (error) return error;
 #if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
-    // Engine owns the permanent 32 KiB voice stack. Never execute on WS RX,
-    // on another worker, or using a new epoch after a delayed job was killed.
-    run.epoch = engine_voice_epoch();
-    if (cancelled(&run)) return "cancelled";
-    if (!engine_arena_open(&run.arena, HEAP_LIMIT)) return "memory";
+    if (!engine_arena_open(&r->arena, HEAP_LIMIT)) return "memory";
 #endif
-    run_vm(&run);
+    run_vm(r);
 #if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
-    engine_arena_close(&run.arena);
+    engine_arena_close(&r->arena);
 #endif
-    const char *error = run.error;
-    if (!error) *out = run.result;
-    else out->peak_bytes = run.result.peak_bytes;
+    error = interrupted(r);
+    if (!error) error = r->error;
+    if (!error) *out = r->result;
+    else out->peak_bytes = r->result.peak_bytes;
     return error;
 }
+
+const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *args,
+                       size_t count, bool allow_light, qr_lua_result_t *out)
+{
+    run_t r = { .source = source, .length = length, .allow_light = allow_light };
+    return run_skill(&r, args, count, out);
+}
+
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+const char *qr_lua_run_bundle(const skill_view_t *view, const qr_lua_arg_t *args,
+                              size_t count, qr_lua_result_t *out)
+{
+    run_t r = { .view = view };
+    return run_skill(&r, args, count, out);
+}
+#endif

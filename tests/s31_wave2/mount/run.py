@@ -22,7 +22,7 @@ SECTOR = 4096
 A, B, CFG = (n * SECTOR for n in (759, 763, 767))
 
 
-def compile_host():
+def compile_host(fixture=HERE / "test_mount.c"):
     idf = factory.idf_root() / "components"
     cc = os.environ.get("HOST_CC") or ("D:/msys64/ucrt64/bin/gcc.exe" if os.name == "nt" else "gcc")
     gcc = Path(shutil.which(cc) or cc).resolve(strict=True)
@@ -45,14 +45,14 @@ def compile_host():
     sources += [idf / "fatfs" / (f + ".c") for f in
                 ("src/ff", "src/ffunicode", "diskio/diskio", "diskio/diskio_bdl",
                  "diskio/diskio_wl", "vfs/vfs_fat_bdl")]
-    sources += [HERE / "test_mount.c", HERE / "txn_port.c"]
+    sources += [fixture, HERE / "txn_port.c"]
     # Reuse the threaded RTOS shim, but never its fake mount functions.
     shim = HERE.parent / "store/mocks"
     config = STORE.parent / "qwen_realtime/config"
     shared_json = STORE.parent / "s31_json"
     cjson = STORE.parent.parent / "managed_components/espressif__cjson/cJSON"
     profile_mocks = ROOT / "tests/qwen_realtime/profile_mocks"
-    store_sources = [STORE / "data_store.c", STORE / "txn/txn.c", STORE / "kv/kv.c",
+    store_sources = [STORE / "data_store.c", STORE / "txn/txn.c", STORE / "txn/catalog.c", STORE / "kv/kv.c",
                      core / "src/claw_paths.c", shim / "runtime.c", HERE / "profile_case.c",
                      config / "qr_profile.c", config / "qr_profile_nvs.c",
                      shared_json / "s31_json.c", cjson / "cJSON.c"]
@@ -64,7 +64,7 @@ def compile_host():
         compiler = [cxx, "-std=gnu++17"] if src.suffix == ".cpp" else [gcc, "-std=gnu11"]
         obj = OUT / (src.stem + ".o")
         opts = list(store_flags if src in store_sources else flags)
-        if src.parent == HERE or src in store_sources:
+        if src.parent == HERE or src == fixture or src in store_sources:
             opts += ["-Wall", "-Wextra", "-Werror", "-DDATA_STORE_TEST"]
         if src == shim / "runtime.c":
             opts += [f"-Ddata_mount_{fn}=unused_mount_{fn}" for fn in ("open", "ready", "reason")]

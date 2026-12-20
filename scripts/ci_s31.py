@@ -36,6 +36,15 @@ ENGINE = COMPONENTS / "engine"
 STORE = COMPONENTS / "data_store"
 S31_JSON = COMPONENTS / "s31_json"
 WAVE2 = ROOT / "tests/s31_wave2"
+WAVE3 = ROOT / "tests/s31_wave3"
+# Directory -> exact tally label. Keep Wave 2 store coverage alongside Wave 3 recovery.
+WAVE3_SUITES = {
+    "manifest": "manifest", "commands": "commands", "usb": "usb", "runtime": "wave3_runtime",
+    "registry": "registry", "voice": "voice3", "seed": "seed3", "lua": "lua3", "cli": "cli3",
+    "store": "store3", "e2e": "e2e",
+}
+CONTROL = COMPONENTS / "control_plane"
+REGISTRY = COMPONENTS / "skill_registry"
 ENGINE_DIRS = ("vm", "fleet", "oneshot", "caps", "safety")
 TEST = ROOT / "tests/qwen_realtime"
 CJSON = APP / "managed_components/espressif__cjson/cJSON"
@@ -55,6 +64,7 @@ IDF_BUILD = [*IDF_CMD, "-B", BUILD, "-D", "CCACHE_ENABLE=OFF", "-D", f"SDKCONFIG
 TABLE_SHA256 = "46a6c00b7e1e00a9880e2c0dc458da5f1c33fe62d13ae838dfb8f944fa431024"
 BASELINE = dict(commit="9a4a5151", app_bytes=5133984, diram_bytes=182760, flash_images_bytes=10974304)
 WAVE1_BASE = dict(commit="a28d53ab", app_bytes=3927952, diram_bytes=111760)
+WAVE2_BASE = dict(commit="7ef381a3", app_bytes=3955104, diram_bytes=117978)
 INSTALL_IMAGES = {"0x2000": "bootloader/bootloader.bin", "0x9000": "partition_table/partition-table.bin",
                   "0x10000": "ota_data_initial.bin", "0x20000": "edge_agent.bin"}
 VERSION = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -218,7 +228,8 @@ def toolchain():
     if COMPAT:
         compat = CI / "compat.defaults"
         compat.write_text("CONFIG_QWEN_REALTIME_ONLY=n\nCONFIG_BT_ENABLED=y\nCONFIG_ESP_WIFI_NVS_ENABLED=y\n"
-                          "CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=n\n",
+                          "CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=n\n"
+                          "CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y\n",
                           encoding="ascii")
         os.environ["SDKCONFIG_DEFAULTS"] += ";" + compat.as_posix()
     # Managed dependencies are shared by both build trees. Retry configuration
@@ -226,7 +237,7 @@ def toolchain():
     active = CI / "configured-profile"
     # IDF expands SRC_DIRS only when configuring. A fast build must also pick
     # up new and removed components, source directories and translation units.
-    roots = (APP / "main", QR, ENGINE, COMPONENTS / "board_profile", STORE, S31_JSON)
+    roots = (APP / "main", QR, ENGINE, COMPONENTS / "board_profile", STORE, S31_JSON, CONTROL, REGISTRY)
     sources = sorted(rel(path) for root in roots for path in (root, *root.rglob("*"))
                      if "__pycache__" not in path.parts
                      and (path.is_dir() or path.suffix == ".c" or path.name == "CMakeLists.txt"))
@@ -374,6 +385,7 @@ def host():
     counts["engine_no_twdt"] = host_tally("engine_no_twdt", startup)
     require(counts["engine_no_twdt"] >= 5, "Incomplete engine TWDT startup fault coverage")
     wave2_host(cc, env, counts)
+    wave3_host(env, counts)
     REPORT["host_checks_passed"] = sum(counts.values())
 
 
@@ -409,6 +421,119 @@ def wave2_host(cc, env, counts):
         with step("verify_" + key) as entry:
             counts[key] = verify_mount(result, output) if name == "mount" else host_tally(name, result)
             entry["checks_passed"] = counts[key]
+
+
+def wave3_host(env, counts):
+    with step("verify_wave3_suites") as entry:
+        found = {p.parent.name for p in WAVE3.glob("*/run.py") if p.is_file()}
+        require(found == WAVE3_SUITES.keys(),
+                f"Wave 3 runners missing={sorted(WAVE3_SUITES.keys() - found)}, "
+                f"unregistered={sorted(found - WAVE3_SUITES.keys())}")
+        entry.update(suites=list(WAVE3_SUITES), suite_count=len(found))
+    for name, label in WAVE3_SUITES.items():
+        key = "wave3_" + name
+        cmd = [PY, "-B", WAVE3 / name / "run.py"]
+        if name == "e2e":
+            output = CI / "wave3-e2e"
+            prepare_output_dir(output)
+            for filename in ("report.json", "factory.bin", "after.bin"):
+                (output / filename).unlink(missing_ok=True)
+            cmd.extend(["--out", output])
+        result = run("test_" + key, cmd, env=env)
+        with step("verify_" + key) as entry:
+            require(not re.search(r"\bSKIP(?:PED)?\b", result, re.I), f"Skipped check in {key}")
+            count = host_tally(label, result)
+            if name == "e2e":
+                verify_wave3_e2e(output, count)
+            counts[key] = entry["checks_passed"] = count
+    with step("wave3_summary") as entry:
+        passed = {key: value for key, value in counts.items() if key.startswith("wave3_")}
+        require(passed.keys() == {"wave3_" + name for name in WAVE3_SUITES}, "Incomplete Wave 3 results")
+        entry.update(summary=f"{len(passed)}/{len(WAVE3_SUITES)} suites PASS", checks_passed=sum(passed.values()))
+
+
+def verify_wave3_faults(faults):
+    expected = {
+        "blank": (False, 6, "storage_invalid_or_uninitialized", "2小时3分钟4秒"),
+        "journal_corrupt": (True, 0, "journal_corrupt", "invalid_call"),
+    }
+    require(isinstance(faults, list) and len(faults) == len(expected)
+            and {case["name"] for case in faults} == expected.keys(), "Incomplete Wave 3 NOR fault cases")
+    blank_hash = hashlib.sha256(b"\xff" * (3 * 1024 * 1024)).hexdigest()
+    for case in faults:
+        name = case["name"]
+        volume, skills, reason, duration = expected[name]
+        startup = case["startup"]
+        require(case["volume_ready"] is volume and case["ready"] is False and case["reason"] == reason
+                and type(case["skills"]) is int and case["skills"] == skills
+                and case["duration"] == duration and case["commit_error"] == "storage_unavailable",
+                f"Invalid Wave 3 fallback or write rejection: {name}")
+        require(type(startup["legacy_opens"]) is int and startup["legacy_opens"] == 0 and startup["qrp1"] is None
+                and all(type(row[key]) is int and row[key] == 0 for row in (startup, case)
+                        for key in ("erases", "writes", "programmed", "syncs"))
+                and re.fullmatch("[0-9a-f]{64}", case["before"]) and case["before"] == case["after"]
+                and (case["before"] == blank_hash) == (name == "blank"),
+                f"Unexpected Wave 3 NOR fault activity: {name}")
+
+
+def verify_wave3_e2e(output, count):
+    report_path = output / "report.json"
+    evidence = read(report_path)
+    checks = evidence["checks"]
+    require(evidence["ok"] is True and type(evidence["passed"]) is int and type(evidence["total"]) is int
+            and isinstance(checks, list) and evidence["passed"] == evidence["total"] == len(checks) == count
+            and all(c["ok"] is True and isinstance(c["name"], str) and c["name"].strip() for c in checks),
+            "Wave 3 E2E checks do not match the PASS tally")
+    images = {}
+    for key in ("factory", "after"):
+        path = output / (key + ".bin")
+        image = images[key] = artifact(path)
+        info = evidence[key]
+        require(Path(info["path"]) in (Path(path.name), path, path.relative_to(ROOT))
+                and type(info["size"]) is int and image["size_bytes"] == info["size"] == 3 * 1024 * 1024
+                and image["sha256"] == info["sha256"], f"Invalid Wave 3 NOR evidence: {key}")
+    require(images["factory"]["sha256"] != images["after"]["sha256"], "Unchanged Wave 3 NOR image")
+    boots = evidence["boots"]
+    require(isinstance(boots, list) and len(boots) == 3, "Expected 3 Wave 3 NOR boots")
+    previous_hash = images["factory"]["sha256"]
+    for index, (boot, skills) in enumerate(zip(boots, (6, 7, 5)), 1):
+        media = ("erases", "writes", "programmed", "syncs")
+        activity = [boot[key] for key in media]
+        startup = [boot["startup"][key] for key in media]
+        require(type(boot["skills"]) is int and boot["skills"] == skills
+                and boot["before"] == previous_hash and re.fullmatch("[0-9a-f]{64}", boot["after"])
+                and all(type(value) is int and value >= 0 for value in activity + startup)
+                and (boot["startup"]["syncs"] == 3 if index == 1 else not any(startup)),
+                f"Invalid Wave 3 NOR boot evidence at boot {index}")
+        if index == 3:
+            require(not any(activity) and boot["after"] == previous_hash, "Wave 3 read-only boot changed NOR")
+        else:
+            require(all(end > start for end, start in zip(activity, startup)) and boot["after"] != previous_hash,
+                    f"Missing Wave 3 NOR changes at boot {index}")
+        previous_hash = boot["after"]
+    require(previous_hash == images["after"]["sha256"], "Wave 3 final NOR SHA-256 mismatch")
+    verify_wave3_faults(evidence["faults"])
+    stops, dropped = evidence["compile_stops"], evidence["dropped"]
+    require(type(stops) is int and stops >= 1 and type(dropped) is int and dropped >= 3,
+            "Missing Wave 3 compile STOP or lost ACK injections")
+    rounds = evidence["rounds"]
+    require(isinstance(rounds, list) and len(rounds) == 20, "Expected 20 Wave 3 upload rounds")
+    previous = 0
+    seen = set()
+    for index, item in enumerate(rounds, 1):
+        crc, manifest, rev = item["script_crc32"], item["manifest_crc32"], item["script_rev"]
+        require(type(item["index"]) is int and item["index"] == index and item["listed"] is True
+                and type(item["script_bytes"]) is int and item["script_bytes"] == 12 * 1024 and crc not in seen
+                and re.fullmatch("[0-9a-f]{8}", crc) and crc == item["read_crc32"]
+                and re.fullmatch("[0-9a-f]{8}", manifest) and manifest == item["manifest_read_crc32"]
+                and re.fullmatch("[1-9][0-9]*", rev) and rev == item["skill_rev"]
+                and previous < int(rev) < 2**64, f"Invalid Wave 3 upload evidence at round {index}")
+        seen.add(crc)
+        previous = int(rev)
+    REPORT["wave3_e2e"] = dict(evidence=artifact(report_path), images=images, checks_passed=count,
+                                rounds=rounds, boots=boots, faults=evidence["faults"],
+                                compile_stops=stops, dropped=dropped,
+                                scope="Host simulation, no hardware")
 
 
 def verify_mount(result, output):
@@ -538,21 +663,23 @@ def frontend():
 def verify_board_defaults(config):
     required = ("CODEC_ES8311_SUPPORT", "QWEN_REALTIME", "ESP_HTTPS_SERVER_ENABLE",
                 "ESP_TLS_CLIENT_SESSION_TICKETS",
-                "MBEDTLS_X509_CRT_WRITE_C", "ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG",
+                "MBEDTLS_X509_CRT_WRITE_C", "ESP_CONSOLE_UART_DEFAULT", "ESP_CONSOLE_UART",
                 "SPIRAM_MODE_OCT", "ESP_WS_CLIENT_SEPARATE_TX_LOCK",
                 "SPIRAM_USE_MALLOC", "SPIRAM_TRY_ALLOCATE_WIFI_LWIP", "MBEDTLS_EXTERNAL_MEM_ALLOC",
                 "FREERTOS_TASK_CREATE_ALLOW_EXT_MEM")
-    generic = ("BT_ENABLED", "ESP_WIFI_NVS_ENABLED")
-    realtime = ("QWEN_REALTIME_ONLY", "SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY")
+    generic = ("BT_ENABLED", "ESP_WIFI_NVS_ENABLED", "ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG",
+               "ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED")
+    realtime = ("QWEN_REALTIME_ONLY", "SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY", "ESP_CONSOLE_SECONDARY_NONE")
     if not COMPAT:
         required += ("SPI_FLASH_AUTO_SUSPEND", "FATFS_SECTOR_4096", "ESP_TASK_WDT_EN", "ESP_TASK_WDT_INIT")
     required += generic if COMPAT else realtime
-    disabled = ("SPIRAM_XIP_FROM_PSRAM", "ESP_TLS_SERVER_SESSION_TICKETS",
+    disabled = ("SPIRAM_XIP_FROM_PSRAM", "ESP_TLS_SERVER_SESSION_TICKETS", "ESP_CONSOLE_USB_SERIAL_JTAG",
                 "ESP_TLS_INSECURE", "ESP_TLS_SKIP_SERVER_CERT_VERIFY") + (realtime if COMPAT else generic)
     missing = ["CONFIG_" + key for key in required if config.get(key) is not True]
     missing.extend("CONFIG_" + key + "=n" for key in disabled if config.get(key))
     settings = {
         "EDGE_AGENT_PROFILE": PROFILE,
+        "ESP_CONSOLE_UART_NUM": 0,
         "QR_AEC_DELAY_MS": 80,
         "SPIRAM_MALLOC_ALWAYSINTERNAL": 0,
         "SPIRAM_MALLOC_RESERVE_INTERNAL": 32768,
@@ -722,12 +849,18 @@ def verify_runtime():
     # LOAD lines include every archive seen by ld. Only count allocated, nonempty
     # input sections from the memory map, excluding discarded and debug sections.
     data = (BUILD / "edge_agent.map").read_text(encoding="utf-8", errors="replace")
-    sections = data.split("Linker script and memory map", 1)[-1].split("Cross Reference Table", 1)[0]
+    header, sections = data.split("Linker script and memory map", 1)
+    sections = sections.split("Cross Reference Table", 1)[0]
+    # Debug input sections can also have nonzero offsets. Only addresses
+    # within actual target memory regions establish a linked object.
+    regions = [(int(base, 16), int(base, 16) + int(length, 16)) for base, length in re.findall(
+        r"(?m)^\w+_seg\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)", header.split("Memory Configuration")[-1])]
+    require(regions, "Missing memory regions in S31 link map")
     require("_binary_qr_probe_" not in sections, "Unexpected diagnostic PCM in firmware")
     objects = set()
     for addr, size, component, obj in re.findall(
             r"0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+esp-idf/([^/]+)/[^/(\s]+\.a\(([^)]+)\)", sections):
-        if int(addr, 16) and int(size, 16):
+        if int(size, 16) and any(lo <= int(addr, 16) < hi for lo, hi in regions):
             objects.add((component, obj))
     linked = sorted({component for component, _ in objects})
     require({"main", "qwen_realtime", "http_server", "app_config"} <= set(linked),
@@ -738,11 +871,20 @@ def verify_runtime():
          "claw_memory", "claw_endpoint", "claw_event_router", "claw_cap", "bt", "esp_ble"))]
     legacy.extend(obj for obj in http_objects if re.match(
         r"http_server_(capabilities|config_api|files|lua|wechat|webim)", obj))
-    REPORT["runtime"] = dict(profile=PROFILE, linked_components=linked,
+    # The compat secondary VFS also pulls in helpers from usb_serial_jtag.c.
+    # Check actual driver entry points, not just the presence of its archive.
+    driver = {"usb_serial_jtag_driver_install", "usb_serial_jtag_read_bytes", "usb_serial_jtag_write_bytes"}
+    present = {name for addr, name in re.findall(
+        r"(?m)^[ \t]+0x([0-9a-f]+)[ \t]+(usb_serial_jtag_\w+)[ \t]*$", sections)
+        if name in driver and any(lo <= int(addr, 16) < hi for lo, hi in regions)}
+    REPORT["runtime"] = dict(profile=PROFILE, linked_components=linked, usb_driver_symbols=sorted(present),
                              http_objects=http_objects, legacy_code=legacy)
     skill_objects = {("qwen_realtime", name) for name in
                      ("qr_lua.c.obj", "qr_skills.c.obj", "qr_script_store.c.obj")}
     if COMPAT:
+        require(not present and {"control_plane", "skill_registry"}.isdisjoint(linked)
+                and ("data_store", "catalog.c.obj") not in objects,
+                "Wave 3 control, skill registry or native USB driver active in generic runtime")
         require(skill_objects.isdisjoint(objects), "Realtime Lua in generic runtime")
         require({"app_claw", "claw_core", "espressif__lua", "claw_skill", "cap_llm_config"} <= set(linked),
                 "Incomplete generic runtime")
@@ -762,6 +904,11 @@ def verify_runtime():
             require(("main", obj) in objects, f"Missing realtime Lua CLI object: {obj}")
         missing = {"engine", "data_store", "s31_json"} - set(linked)
         require(not missing, f"Missing Wave 2 components in link map: {sorted(missing)}")
+        wave3 = {("control_plane", name + ".c.obj") for name in ("ctrl_link", "ctrl_usb", "ctrl_wire", "ctrl_diag")}
+        wave3.update({("skill_registry", "skill_registry.c.obj"), ("skill_registry", "manifest.c.obj"),
+                      ("data_store", "catalog.c.obj"), ("esp_driver_usb_serial_jtag", "usb_serial_jtag.c.obj")})
+        require(wave3 <= objects, f"Missing Wave 3 objects in link map: {sorted(wave3 - objects)}")
+        require(present == driver, f"Missing native USB driver entry points: {sorted(driver - present)}")
         for obj in ("qr_transport.c.obj", "qr_voice_job.c.obj"):
             require(("qwen_realtime", obj) in objects, f"Missing realtime network object: {obj}")
         verify_compile_commands()
@@ -796,7 +943,9 @@ def realtime_allocation_sizes():
     wanted = {"qr_net.c": {"net_t", "buffers_t", "qr_rx_pool_t"}, "qr_audio.c": {"qr_audio"},
               "qr_cache.c": {"qr_cache_bank_t"}, "qr_greeting.c": {"qr_greeting_capture_t"},
               "qr_lua.c": {"run_t"}, "realtime_lua_cli.c": {"control_session_t"},
-              "realtime_control.c": {"control_session_t"}}
+              "realtime_control.c": {"control_session_t"}, "ctrl_link.c": {"ctrl_link"},
+              "skill_registry.c": {"skill_snapshot", "bundle_t", "authority_t", "catalog_t", "work_t"},
+              "data_store.c": {"request_t"}}
     expected = set.union(*wanted.values())
     sizes = {}
     update_bytes = None
@@ -860,6 +1009,9 @@ def realtime_allocation_sizes():
     # is being validated. Include the temporary candidate in the active peak.
     active = {"qr_rx_pool_t": sizes["qr_rx_pool_t"],
               "qr_greeting_capture_t": sizes["qr_greeting_capture_t"]}
+    # Each frozen bundle can hold 12 KiB of aggregate source plus one NUL
+    # per script/library. Retained snapshots may share bundles or authorities.
+    max_bundle = sizes["bundle_t"] + 12 * 1024 + 1 + 4
     REPORT["realtime_allocations"] = dict(
         source="Selected dynamic requests only. Target types from ELF DWARF, MN7 from bundle, "
                "rings and task stack requests from qr_audio.c and qr_net.c. Not runtime heap usage.",
@@ -869,11 +1021,24 @@ def realtime_allocation_sizes():
                  "task control blocks, queues, network and DSP internals, Lua skills and the USB CLI",
         psram_update_bytes_included_in_buffers_t=update_bytes,
         lua_cli_requests=dict(
-            source="realtime_lua_cli.c, resident while the USB CLI task is running. "
-                   "Control session from target ELF DWARF. Separate from voice subtotals.",
+            source="realtime_lua_cli.c and ctrl_usb.c. Link (including queues) and session from target ELF "
+                   "DWARF. Stacks and driver ring requests from source, separate from voice subtotals.",
             psram_session_bytes=sizes["control_session_t"], task="ctrl_cmd", psram_stack_bytes=32768,
-            excludes="USB driver, task control block, allocator overhead and dynamic allocations "
+            psram_link_bytes=sizes["ctrl_link"],
+            psram_resident_bytes=sizes["ctrl_link"] + sizes["control_session_t"] + 32768,
+            internal_stack_bytes=dict(ctrl_rx=6144, ctrl_tx=4096),
+            driver_ring_payload_bytes=dict(rx=8192, tx=1024),
+            excludes="USB driver metadata, task control blocks, allocator overhead and dynamic allocations "
                      "for JSON parsing, FAT mounting, wear levelling and file operations"),
+        registry_psram_requests=dict(
+            source="Target ELF DWARF. Per-allocation sizes, separate from voice and USB. "
+                   "Snapshot estimate assumes 11 distinct maximum bundles and authorities. "
+                   "Excludes retained snapshots, compiler heap and allocator overhead.",
+            snapshot_bytes=sizes["skill_snapshot"], authority_bytes=sizes["authority_t"],
+            bundle_header_bytes=sizes["bundle_t"], max_bundle_bytes=max_bundle,
+            max_single_snapshot_bytes=sizes["skill_snapshot"] + 11 * (max_bundle + sizes["authority_t"]),
+            registration_workspace_bytes=sizes["work_t"], list_workspace_bytes=sizes["catalog_t"],
+            max_script_manifest_request_bytes=sizes["request_t"] + 12 * 1024 + 1024),
         lua_skill_requests=dict(
             source="qr_lua.c run_t on the permanent engine voice stack. Source and arguments are borrowed. "
                    "Separate from voice subtotals. Excludes allocator overhead.",
@@ -917,6 +1082,8 @@ def resource_budget(flash_bytes):
             max_diram_bytes=limit, room_to_81_bytes=app["partition_bytes"] * 81 // 100 - metrics["app_bytes"],
             max_app_slot_percent=81, wave1_reference=WAVE1_BASE,
             delta_from_wave1={k: metrics[k] - WAVE1_BASE[k] for k in ("app_bytes", "diram_bytes")},
+            wave2_reference=WAVE2_BASE,
+            delta_from_wave2={k: metrics[k] - WAVE2_BASE[k] for k in ("app_bytes", "diram_bytes")},
             room_to_85_bytes=app["partition_bytes"] * 85 // 100 - metrics["app_bytes"])
         if warning:
             print(f"WARNING: ota_0 at {REPORT['resource_budget']['app_slot_percent']}% (threshold 80%)")
@@ -1056,7 +1223,8 @@ def package(names):
         "Extract all files. From this directory in the IDF shell, replace COMx with your port:\n"
         'python -m esptool --chip esp32s31 --port COMx --no-stub write-flash "@flash_args"\n'
         "Connect to the device hotspot (default esp-claw-XXXXXX) and open https://192.168.4.1/#qwen\n"
-        "Compare the browser certificate SHA-256 fingerprint with the serial console (115200 baud).\n"
+        "Compare the browser certificate SHA-256 fingerprint with UART0 (115200 baud). "
+        "USB Serial/JTAG is reserved for control commands.\n"
         "After checking the certificate, enter Wi-Fi settings, the model address and its matching Bailian API key.\n"
         "核对证书后，填写 Wi-Fi、模型地址和匹配的百炼 API Key。模型地址可填北京专属域名或完整 WSS 地址。\n"
         "设备自动补齐固定模型 qwen3.8-omni-flash-realtime。原公共地址须改为专属地址，换主机须重填 Key。\n"

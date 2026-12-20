@@ -15,6 +15,10 @@
 
 typedef struct {
     qr_tool_batch_t batch;
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    skill_snapshot_t *snapshot;
+    unsigned running; // Only the serial VM worker and its synchronous guard.
+#endif
     char results[QR_CALL_LIMIT][QR_RESULT_CAP];
     char reply[QR_REPLY_CAP];
 } voice_payload_t;
@@ -73,6 +77,9 @@ static bool current(const qr_voice_job_t *job)
 static void release(qr_voice_job_t *job)
 {
     if (!job || atomic_fetch_sub(&job->refs, 1) != 1) return;
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    skill_registry_release(job->payload->snapshot);
+#endif
 #ifdef ESP_PLATFORM
     mbedtls_platform_zeroize(job->payload, sizeof(*job->payload));
 #endif
@@ -95,11 +102,15 @@ static qr_voice_job_t *executing;
 static bool light_current(bool before_submit)
 {
     qr_voice_job_t *job = executing;
-    if (!job || (before_submit && atomic_load(job->lane->packets))) return false;
+    if (!job || (before_submit && atomic_load(job->lane->packets)) || !current(job)) return false;
 #ifdef QR_SCRIPT_SKILLS
     if (engine_voice_epoch() != job->epoch) return false;
 #endif
-    return current(job);
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    const qr_call_t *call = &job->payload->batch.calls[job->payload->running];
+    if (call->kind == QR_SKILL && !qr_skill_live(&call->skill)) return false;
+#endif
+    return true;
 }
 
 static bool guarded_light(uint8_t red, uint8_t green, uint8_t blue)
@@ -116,6 +127,9 @@ static void execute(void *ctx, uint32_t epoch)
     executing = job;
     job->light_ok = true;
     for (unsigned i = 0; valid && i < p->batch.count; ++i) {
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+        p->running = i;
+#endif
         job->light_ok &= qr_tool_run(&p->batch.calls[i], p->batch.authorized,
                                      guarded_light, p->results[i]);
         valid = current(job);
@@ -148,6 +162,12 @@ qr_voice_state_t qr_voice_submit(qr_voice_lane_t *lane, qr_session_t *s,
         release(job);
         return QR_VOICE_STALE;
     }
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+    // RX may retire a socket and the entire wake before the VM or TX
+    // returns. The last owner drops this reference, including on cancellation.
+    job->payload->snapshot = s->skills.snapshot;
+    skill_registry_retain(job->payload->snapshot);
+#endif
     job->lane = lane;
     job->epoch = epoch;
     job->deadline_us = deadline_us;
@@ -227,6 +247,23 @@ bool qr_voice_transmit(qr_voice_lane_t *lane, bool (*send)(void *, const char *,
 #endif
         size_t len = qr_tool_encode(&p->batch.calls[i], p->results[i], p->reply, sizeof(p->reply));
         if (!current(job)) goto done;
+#if defined(S31_WAVE3) && S31_WAVE3 == 1
+        // Deletion can race execution, queueing, a paused write or encoding.
+        // Refresh a stale catalog or replace a stale success, never rerun Lua.
+        qr_call_t *call = &p->batch.calls[i];
+        if (call->kind == QR_SKILL && qr_skill_recheck(&call->skill, p->results[i], QR_RESULT_CAP)) {
+            len = qr_tool_encode(call, p->results[i], p->reply, sizeof(p->reply));
+            if (!current(job)) goto done;
+            if (!qr_skill_live(&call->skill)) {
+                len = qr_tool_encode(call, "{\"ok\":false,\"error\":\"skill_revoked\"}",
+                                     p->reply, sizeof(p->reply));
+            }
+        }
+        if (atomic_load(lane->packets)) {
+            atomic_store(&job->state, PAUSED);
+            goto done;
+        }
+#endif
         if (!len || !send(ctx, p->reply, len)) {
             ok = false;
             goto done;

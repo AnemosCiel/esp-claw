@@ -48,6 +48,9 @@ static bool mounted, booted;
 static unsigned seed_checks, profile_checks;
 static atomic_uint accesses, safe_calls;
 static atomic_bool reading, release_read;
+#ifdef TEST_WAVE3_RUNTIME
+static bool hold_deleted;
+#endif
 static data_kv_guard_t current;
 
 data_status_t data_store_start(void)
@@ -108,6 +111,10 @@ data_status_t data_read(const char *rel, void *buf, size_t cap, size_t *len)
     CHECK(data_store_ready());
     const char *src;
     if (!strcmp(rel, "profile/people.json")) src = profile;
+#ifdef TEST_WAVE3_RUNTIME
+    else if (hold_deleted && !strcmp(rel, "scripts/hold.lua")) return DATA_NOT_FOUND;
+    else if (!strcmp(rel, "scripts/abcdefghijklmnopqrstuvwxyz123456.lua")) src = "sleep(60000)";
+#endif
     else if (!strcmp(rel, "scripts/echo.lua")) src = roundtrip;
     else if (!strcmp(rel, "scripts/hold.lua")) src = "sleep(60000)";
     else if (!strcmp(rel, "scripts/bad.lua")) src = "local private_syntax = )";
@@ -253,12 +260,15 @@ static void expect_state(unsigned lane, const char *state)
     snprintf(line, sizeof(line), "instance %u get", lane + 1);
     cJSON *obj = send_command(line);
     cJSON *r = cJSON_GetObjectItemCaseSensitive(obj, "result");
-    CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(obj, "ok")) && cJSON_GetArraySize(r) == 4);
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(obj, "ok")) && cJSON_GetArraySize(r) == 7);
     CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(r, "slot")) == lane + 1);
     const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(r, "state"));
     CHECK(name && !strcmp(name, state));
     CHECK(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(r, "slices")));
     CHECK(cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(r, "peak_bytes")));
+    CHECK(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(r, "configured_script")));
+    CHECK(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(r, "running_script")));
+    CHECK(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(r, "last_error")));
     cJSON_Delete(obj);
 }
 
@@ -404,6 +414,10 @@ static void check_scripts(void)
     }
 }
 
+#ifdef TEST_WAVE3_RUNTIME
+#include "wave3_cases.h"
+#endif
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
@@ -427,6 +441,9 @@ int main(int argc, char **argv)
     s31_control_init();
     check_transport();
     check_safety();
+#ifdef TEST_WAVE3_RUNTIME
+    check_wave3();
+#endif
     if (mounted) {
         check_epoch();
         check_scripts();
