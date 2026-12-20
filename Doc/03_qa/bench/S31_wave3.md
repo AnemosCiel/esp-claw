@@ -4,9 +4,15 @@
 
 ## 净树 QA 与构建
 
-独立 QA 在上述代码净树执行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode fast`，92/92 步 PASS，增量构建耗时 111.891 秒。前序 26 套 Host 共 124901 项，新增 11 套共 12215 项，合计 137116 项；包括语音 866/866 和端到端 913/913。结果见 `.ci/wave3-7ac43177-fast.json`。净树 fast 0 Error / 0 Warning；此前开发构建的 10 条弃用提示和 3 条 BT choice NOTE 属于 IDF Kconfig 提示，本次净树 fast 无新增。本次未重跑独立前端套件。
+此前独立 QA 在上述代码净树执行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode fast`，92/92 步 PASS，增量构建耗时 111.891 秒。前序 26 套 Host 共 124901 项，新增 11 套共 12215 项，合计 137116 项；包括语音 866/866 和端到端 913/913。结果见 `.ci/wave3-7ac43177-fast.json`。净树 fast 0 Error / 0 Warning；此前开发构建的 10 条弃用提示和 3 条 BT choice NOTE 属于 IDF Kconfig 提示，本次净树 fast 无新增。本次未重跑独立前端套件。
 
-产品使用 ESP-IDF 6.1.1 编译。仅 `CONFIG_QWEN_REALTIME_ONLY=y` 专用版链接控制面和技能目录，UART0 输出原始日志，原生 USB Serial/JTAG 独占控制面；Qwen 音频资源保持独占。专用版 `edge_agent.bin` 3983248 / 5242880 B（75.97%，较 Wave 2 增加 28144 B，距离 81% 硬门余 263484 B），静态 DIRAM 120932 B（较 Wave 2 增加 2954 B，限额 136336 B，余 15404 B；非动态峰值），SHA-256 `5a564838c174b4f9f1582f68e2dcfe98f3af7f832a67148b17111d85e3a49e34`。
+2026-12-20，独立 QA 在只涉及三份档案的 `9615831ae55d47abadf707b7721b8dec1fb29ad7` 净树，从空 `.ci/build-rt` 运行统一 fast，含 reconfigure、Ninja 进度 `[1490/1493] Linking CXX executable edge_agent.elf` 及 bin 生成，93/93 步 PASS、279.266 秒；Host 37 组共 137116 项，E2E 913/913，其报告与此前代码净树 E2E 报告一致。证据 `.ci/wave3-9615831a-fast.json`、`.ci/wave3-9615831a-e2e/report.json`。本次复编专用版大小 3983248 B、静态 DIRAM 120932 B，应用 SHA-256 `f5e9cfe19c97afd5f832e206a54d0703d10ebeba131adddaee71a1f16b067131`；这些是离线复编证据。
+
+独立只读字节比对显示，两份 3983248 B 镜像仅 69 字节不同：4 字节为同日编译时间（11:51:48 → 12:08:43）、32 字节为 app_elf_sha256、1 字节为镜像校验、32 字节为尾部镜像摘要，其余 3983179 字节一致；旧增量实例位于 `.ci/wave3-7ac43177-incremental-build-rt/`，本次复编位于 `.ci/build-rt/`。
+
+源码编译 0 Error / 0 Warning；另有工程既有补丁跳过 1 条、IDF 私有目录 5 条、BT choice NOTE 9 条（6 + 3），以及未计入 warnings 的 Kconfig 弃用提示 24 条。兼容版提示另计。
+
+产品使用 ESP-IDF 6.1.1 编译。仅 `CONFIG_QWEN_REALTIME_ONLY=y` 专用版链接控制面和技能目录，UART0 输出原始日志，原生 USB Serial/JTAG 独占控制面；Qwen 音频资源保持独占。专用版 `edge_agent.bin` 3983248 / 5242880 B（75.97%，较 Wave 2 增加 28144 B，距离 81% 硬门余 263484 B），静态 DIRAM 120932 B（较 Wave 2 增加 2954 B，限额 136336 B，余 15404 B；非动态峰值）。此前 `7ac43177` 增量构建实例 SHA-256 `5a564838c174b4f9f1582f68e2dcfe98f3af7f832a67148b17111d85e3a49e34`。
 
 兼容版同一代码净树 `-Mode compat` 19/19 PASS、113.453 秒，镜像 5238528 / 5242880 B（99.92%，余 4352 B），SHA-256 `c71279a5dd17d5f01f497652de4ff52c498b5a9f6a917140b350d0e31b817150`；见 `.ci/wave3-7ac43177-compat.json` 与 `.ci/wave3-7ac43177-compat-logs/`。full 配置未链接专用 USB 安装和读写符号、`control_plane`、`skill_registry` 及 DATA catalog。
 
