@@ -60,9 +60,11 @@ bool qr_profile_valid(const qr_profile_t *p);
  * the entire source even when the destination fits only a prefix. */
 void qr_profile_excerpt(char *dst, size_t cap, const char *text);
 
+#if !QR_PROFILE_DATA || !defined(S31_WAVE4) || S31_WAVE4 != 1
 /* Use only a final, attributed user transcript. Edits the active person in
  * memory, never the global soul or revision. True means a field changed. */
 bool qr_profile_apply(qr_profile_t *p, const char *transcript);
+#endif
 
 #if QR_PROFILE_DATA
 /* Call once after DATA recovery, before HTTP and voice start. Idempotent.

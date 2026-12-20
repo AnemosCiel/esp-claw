@@ -6,7 +6,7 @@
 
 /* Task context only. Dispatch voice actions on their original engine worker,
  * never on a deferred callback that has lost the voice epoch. This function
- * owns engine_output_begin/end. Callers must not nest an output admission.
+ * and its LED worker own engine_output_begin/end. Do not nest admissions.
  * True means the board transmitted the complete frame.
  * The WS2812 has no readback. RGB (0,0,0) switches the pixel off. */
 bool qr_light_set(uint8_t red, uint8_t green, uint8_t blue);
@@ -16,3 +16,10 @@ bool qr_light_set(uint8_t red, uint8_t green, uint8_t blue);
  * the frame. The callback is never retained. */
 typedef bool (*qr_light_guard_t)(bool before_submit);
 bool qr_light_set_guarded(uint8_t red, uint8_t green, uint8_t blue, qr_light_guard_t guard);
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// Private LED owner interface. Stage only after the previous descriptor was
+// reclaimed. No other task may touch the encoder, frame or channel.
+bool qr_light_stage(uint32_t rgb);
+bool qr_light_transmit(void);
+#endif

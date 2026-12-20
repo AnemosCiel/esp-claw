@@ -179,7 +179,9 @@ export const zhCn: Dict = {
   qwenProfileCare: '情绪与陪伴',
   qwenProfileCareHint: '例如“我难过时想让你先听我说”。只记录你明确指定的心情或偏好，作为过往参考，不据此判断你现在的心情。',
   qwenProfileDuplicate: '记住的事有重复，请保留一条。',
-  qwenProfileRemember: '试试说“请记住我喜欢喝茶”或“请忘记第2条记忆”。只处理支持的明确指令，会话正常结束后尝试保存，可在这里重新加载核对。普通闲聊不写入档案，记满四条后不会自动覆盖。',
+  qwenProfileRemember: import.meta.env.MODE === 'realtime'
+    ? '每份个人档案可记 10 条，每条最多 128 字节。清空后保存即可删除。对话结束后，重新读取可核对语音修改。'
+    : '试试说“请记住我喜欢喝茶”或“请忘记第2条记忆”。只处理支持的明确指令，会话正常结束后尝试保存，可在这里重新加载核对。普通闲聊不写入档案，记满四条后不会自动覆盖。',
   qwenProfileMemory: '记住的事 {index}',
   qwenProfileSoul: '共同的性格底色 · 补充（所有档案和访客共用）',
 
@@ -194,7 +196,9 @@ export const zhCn: Dict = {
 
   qwenProfileInvalid: '请用单行文字，去掉隐藏控制符，并留意字节上限。',
   qwenProfileBusy: '设备正忙，请等对话结束后重试。',
-  qwenProfileConflict: '档案已在别处更新。请先保留需要的修改，再重新加载。',
+  qwenProfileConflict: import.meta.env.MODE === 'realtime'
+    ? '档案已在别处更新，或设备正在对话。请保留需要的修改，等对话结束后重新读取。'
+    : '档案已在别处更新。请先保留需要的修改，再重新加载。',
   qwenProfileOld: '当前固件不支持档案管理，请升级固件后再试。',
   qwenProfileError: '无法确认档案内容。请检查设备连接，再重新加载核对。',
   qwenCombinedSave: '下方启动按钮会同时保存上方的 Wi-Fi 和语音配置。',

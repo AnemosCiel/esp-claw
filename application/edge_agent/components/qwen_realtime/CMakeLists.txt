@@ -1,7 +1,15 @@
 # IDF resolves component dependencies before sdkconfig is available.
 if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME)
+    # SRC_DIRS also discovers the dedicated sources. Keep them out of the
+    # generic archive entirely, including new indicator translation units.
+    set(qr_excluded)
+    if(NOT CMAKE_BUILD_EARLY_EXPANSION AND NOT CONFIG_QWEN_REALTIME_ONLY)
+        file(GLOB qr_excluded CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/qr_indicator*.c")
+        list(APPEND qr_excluded config/qr_memory.c config/qr_volume.c net/qr_tool_action.c)
+    endif()
     idf_component_register(
         SRC_DIRS "." "audio" "net" "config"
+        EXCLUDE_SRCS ${qr_excluded}
         INCLUDE_DIRS "include" "config"
         PRIV_INCLUDE_DIRS "." "audio" "net" "../../boards/espressif/esp32_s31_coreboard1"
         PRIV_REQUIRES nvs_flash esp_timer esp_event esp_netif esp_wifi mbedtls tcp_transport
@@ -33,7 +41,7 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
             VERBATIM)
         target_sources(${COMPONENT_LIB} PRIVATE "lua/qr_lua.c" "lua/qr_skills.c" "lua/qr_script_store.c"
                        "${skill_header}" "${default_header}")
-        target_compile_definitions(${COMPONENT_LIB} PRIVATE QR_SCRIPT_SKILLS=1 S31_WAVE3=1)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE QR_SCRIPT_SKILLS=1 S31_WAVE3=1 S31_WAVE4=1)
         target_link_libraries(${COMPONENT_LIB} PRIVATE idf::skill_registry)
         target_include_directories(${COMPONENT_LIB} PRIVATE "lua" "${CMAKE_CURRENT_BINARY_DIR}")
     endif()

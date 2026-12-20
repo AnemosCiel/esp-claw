@@ -1,5 +1,7 @@
 # S31 内置 Lua 技能与脚本
 
+Wave 4 专用版新增系统工具 `memory_manage`、`set_volume`，不属于用户 Lua 技能；功能与验证边界见 [Wave 4](S31_wave4.md)。
+
 ## Wave 3 使用与恢复
 
 六个内置技能如下，模型是否正确择技仍需实板验证：

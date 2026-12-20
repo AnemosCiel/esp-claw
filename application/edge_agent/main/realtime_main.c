@@ -16,8 +16,46 @@
 #include "realtime_lua_cli.h"
 #include "s31_runtime.h"
 #include "wifi_manager.h"
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include <stdlib.h>
+#include <time.h>
+#include "esp_heap_caps.h"
+#include "freertos/idf_additions.h"
+#include "qr_indicator.h"
+#include "qr_time.h"
+#include "qr_volume.h"
+#endif
 
 static const char *TAG = "realtime_app";
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+_Static_assert(CONFIG_LWIP_SNTP_MAX_SERVERS >= 2, "S31 requires two SNTP servers");
+static bool timezone_ready;
+static bool indicator_started;
+// Written only on the default event loop. A duplicate GOT_IP must not keep
+// resetting the randomized startup delay, even before the first sync.
+static uint32_t started_ip;
+
+static void on_time_sync(struct timeval *tv)
+{
+    if (timezone_ready && tv && tv->tv_sec >= 1704067200) qr_time_mark_synced();
+}
+
+static void on_sta_down(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    started_ip = 0;
+    qr_indicator_network(QR_NET_OFFLINE);
+}
+
+static void maintenance(void *arg)
+{
+    for (;;) {
+        qr_service_poll_fault();
+        qr_volume_poll();
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+}
+#endif
 
 // The default event loop serializes GOT_IP events. Start after DNS becomes
 // usable, and reset lwIP's retry backoff when a new connection comes up.
@@ -25,8 +63,18 @@ static void on_sta_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     static bool initialized;
     esp_err_t err;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    const ip_event_got_ip_t *event = data;
+    if (!event || !event->ip_info.ip.addr) return;
+    qr_indicator_network(QR_NET_ONLINE);
+    if (started_ip == event->ip_info.ip.addr) return;
+#endif
     if (!initialized) {
-#if CONFIG_LWIP_SNTP_MAX_SERVERS >= 2
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
+            2, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "ntp.tencent.com"));
+        config.sync_cb = on_time_sync;
+#elif CONFIG_LWIP_SNTP_MAX_SERVERS >= 2
         esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
             2, ESP_SNTP_SERVER_LIST("pool.ntp.org", "time.windows.com"));
 #else
@@ -38,6 +86,9 @@ static void on_sta_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else {
         err = esp_netif_sntp_start();
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    started_ip = err == ESP_OK ? event->ip_info.ip.addr : 0;
+#endif
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "SNTP start failed: %s", esp_err_to_name(err));
     }
@@ -85,6 +136,9 @@ static esp_err_t start_network(esp_err_t config_error, bool *readonly)
     if (config_error == ESP_OK) config_error = app_config_validate_wifi(&config, NULL);
     *readonly = config_error != ESP_OK;
     if (*readonly) {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (indicator_started) qr_indicator_fault(true);
+#endif
         // Separate identity, no STA and no settings callbacks. Never fall back
         // to the original AP name with its password silently removed.
         ESP_LOGE(TAG, "Storage unavailable; diagnostics only: %s", esp_err_to_name(config_error));
@@ -97,8 +151,20 @@ static esp_err_t start_network(esp_err_t config_error, bool *readonly)
         });
     }
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    qr_indicator_network(config.wifi_ssid[0] ? QR_NET_OFFLINE : QR_NET_PROVISIONING);
+    if (config.wifi_ssid[0]) {
+        ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_sta_down, NULL),
+                            TAG, "Cannot register disconnect");
+        ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, on_sta_down, NULL),
+                            TAG, "Cannot register IP loss");
+        ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_sta_ip, NULL),
+                            TAG, "Cannot register time sync");
+    }
+#else
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_sta_ip, NULL),
                         TAG, "Cannot register time sync");
+#endif
     ESP_RETURN_ON_ERROR(http_server_init(&(http_server_config_t) {
         .services = {
             .load_config = app_config_load,
@@ -118,6 +184,11 @@ static esp_err_t start_network(esp_err_t config_error, bool *readonly)
 
 void app_main(void)
 {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    timezone_ready = setenv("TZ", "CST-8", 1) == 0;
+    if (timezone_ready) tzset();
+    else ESP_LOGW(TAG, "Local time unavailable");
+#endif
     // Never erase NVS on an upgrade error. Wi-Fi driver persistence is off;
     // application credentials and calibration data are independent.
     esp_err_t err = nvs_flash_init();
@@ -126,10 +197,22 @@ void app_main(void)
     // Complete recovery before either HTTP or voice can observe a profile.
     // An NVS failure must not become an empty first boot on a healthy DATA.
     if (err == ESP_OK) s31_runtime_init();
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (err == ESP_OK) {
+        qr_volume_init();
+        qr_indicator_network(QR_NET_OFFLINE);
+        qr_service_poll_fault();
+        indicator_started = qr_indicator_start();
+        if (!indicator_started) ESP_LOGW(TAG, "Indicator unavailable");
+    }
+#endif
     ESP_ERROR_CHECK(wifi_manager_init());
     bool readonly;
     err = start_network(err, &readonly);
     if (err != ESP_OK) {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (indicator_started) qr_indicator_fault(true);
+#endif
         ESP_LOGE(TAG, "Wi-Fi startup failed: %s", esp_err_to_name(err));
         return;
     }
@@ -150,4 +233,11 @@ void app_main(void)
     }
     s31_control_init();
     realtime_lua_cli_start();
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (xTaskCreatePinnedToCoreWithCaps(maintenance, "qr_maint", 4096, NULL, 2, NULL, 0,
+                                       MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGW(TAG, "Maintenance worker unavailable, using main task");
+        maintenance(NULL);
+    }
+#endif
 }

@@ -3,7 +3,7 @@
 2026-12-20（UTC+8）｜分支 `feat/s31-unified-engine`｜实板恢复至原镜像 `94244d19`｜Wave 1 夹具基线 `389d25ab`，采集器 `0516188b`。
 
 - [Wave 2](../02_specs/S31_wave2.md) 已由 PM 正式验收（`e182dd4a`），[验收记录](../03_qa/bench/S31_wave2.md)区分 Host、模拟存储及实板；统一引擎[架构定案](../02_specs/S31_wave1_architecture.md)已固化。
-- [Wave 3](../02_specs/S31_wave3.md) 研发离线内验完成、待 PM 核验：代码提交 `7ac43177`，档案提交 `9615831a` 净树空目录复编 fast 93/93、37 组 Host 137116 项，reviewer GO；兼容版 19/19、余 4352 B。专用版 3983248 B、OTA 75.97%、静态 DIRAM 120932 B，见[验收记录](../03_qa/bench/S31_wave3.md)。物理 USB、真实急停、声学及动态内存待 Wave 5；Wave 4 未启动，待 PM 决定。
+- [Wave 3](../02_specs/S31_wave3.md) 已由用户验收，研发离线内验完成：代码提交 `7ac43177`，档案提交 `9615831a` 净树空目录复编 fast 93/93、37 组 Host 137116 项，reviewer GO；兼容版 19/19、余 4352 B。专用版 3983248 B、OTA 75.97%、静态 DIRAM 120932 B，见[验收记录](../03_qa/bench/S31_wave3.md)。物理 USB、真实急停、声学及动态内存待 Wave 5；[Wave 4](../02_specs/S31_wave4.md) 研发中，仅离线开发说明；未上板，QA 及最终审查待完成。
 
 - Wave 1 Auto-Suspend 实板复测 37/37 PASS，BDL 十项异常零改写，双工数字音频指标和同步写放大见[验收记录](../03_qa/bench/S31_wave1.md)。XIP 仅完成构建。独立 reviewer GO，QA 0 Err / 0 Warn。
 - 恢复后 16 MiB 全片与备份逐字节一致，活动槽为 `ota_0`、序号 13。复位后被动观察到应用进入并返回；原版本依据完整镜像比对，未观察到版本字符串。

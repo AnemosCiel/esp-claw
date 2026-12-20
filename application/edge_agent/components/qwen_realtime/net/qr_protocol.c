@@ -166,6 +166,12 @@ static bool ends_in_question(const char *text)
 // numbers into valid colors. Unknown, duplicate and trailing fields all fail.
 static void parse_arguments(const qr_session_t *s, qr_call_t *call, const char *name, const char *args)
 {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (equals(name, "memory_manage") || equals(name, "set_volume")) {
+        if (qr_action_parse(&call->action, name, args)) call->kind = QR_ACTION;
+        return;
+    }
+#endif
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     // Dynamic manifests validate the original tokens with the same strict
     // JSON parser and tighter depth/node limits. Parse each payload once.
@@ -314,7 +320,7 @@ static bool reserve_id(uint32_t history[256], const char *id)
     return fresh;
 }
 
-static bool stage_call(qr_session_t *s, const cJSON *item)
+static bool stage_call(qr_session_t *s, const cJSON *item, bool final)
 {
     const char *id = field(item, "call_id");
     if (!unique_fields(item) || !id || !*id || strlen(id) >= QR_ID_CAP ||
@@ -326,12 +332,27 @@ static bool stage_call(qr_session_t *s, const cJSON *item)
     if (!cJSON_GetObjectItemCaseSensitive(item, "status") || equals(field(item, "status"), "completed")) {
         parse_arguments(s, &call, field(item, "name"), field(item, "arguments"));
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    else {
+        qr_action_parse(&call.action, field(item, "name"), NULL);
+    }
+    call.in_output = final;
+#else
+    (void)final;
+#endif
     for (unsigned i = 0; i < s->call_count; ++i) {
         qr_call_t *old = &s->calls[i];
         if (equals(id, old->id)) {
             // The streamed event and final output may contain the same call.
             bool same = old->kind == call.kind && old->red == call.red &&
                         old->green == call.green && old->blue == call.blue;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            if (old->action.type || call.action.type) {
+                same &= qr_action_equal(&old->action, &call.action) && !(final && old->in_output);
+                if (!same) s->ambiguous_batch = true;
+                old->in_output |= final;
+            }
+#endif
 #ifdef QR_SCRIPT_SKILLS
             if (same && call.kind == QR_SKILL) {
                 same = qr_skill_equal(&old->skill, &call.skill);
@@ -346,6 +367,11 @@ static bool stage_call(qr_session_t *s, const cJSON *item)
     if (s->call_count == QR_CALL_LIMIT) {
         return false;
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (s->history && !reserve_id(s->history->calls, id) && call.kind == QR_ACTION) {
+        call.kind = QR_REJECT;
+    }
+#endif
     for (unsigned i = 0; i < sizeof(s->seen) / sizeof(s->seen[0]); ++i) {
         if (equals(id, s->seen[i])) {
             call.kind = QR_REJECT;
@@ -370,10 +396,29 @@ static qr_action_t completed_tools(qr_session_t *s, const cJSON *response)
     }
     const cJSON *item;
     cJSON_ArrayForEach(item, output) {
-        if (equals(field(item, "type"), "function_call") && !stage_call(s, item)) {
+        if (equals(field(item, "type"), "function_call") && !stage_call(s, item, true)) {
             return QR_INVALID;
         }
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    unsigned memories = 0, volumes = 0;
+    for (unsigned i = 0; i < s->call_count; ++i) {
+        const qr_call_t *call = &s->calls[i];
+        memories += call->action.type == QR_ACTION_MEMORY;
+        volumes += call->action.type == QR_ACTION_VOLUME;
+        // Some servers omit output altogether. An explicit final list,
+        // however, must corroborate every streamed mutation.
+        if (output && call->action.type && !call->in_output) s->grant.authorized = false;
+    }
+    if (memories > 1 || volumes > 1 || s->ambiguous_batch) {
+        s->grant.authorized = false;
+        // Reject the whole ambiguous batch, retaining stop precedence.
+        for (unsigned i = 0; i < s->call_count; ++i) {
+            if (s->calls[i].kind != QR_END) s->calls[i].kind = QR_REJECT;
+        }
+    }
+    s->sealed_count = memories || volumes ? s->call_count : 0;
+#endif
     for (unsigned i = 0; i < s->call_count; ++i) {
         if (s->calls[i].kind == QR_END) {
             s->call_count = 0;
@@ -389,6 +434,10 @@ bool qr_tools_take(qr_session_t *s, qr_tool_batch_t *batch)
         !s->tools_allowed || !s->turn_completed) return false;
     batch->count = s->call_count;
     memcpy(batch->calls, s->calls, batch->count * sizeof(*batch->calls));
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    batch->grant = s->grant;
+    batch->grant.authorized &= s->history && (s->asr == QR_ASR_COMMITTED || s->asr == QR_ASR_ACCEPTED);
+#endif
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     for (unsigned i = 0; i < batch->count; ++i) {
         qr_call_t *call = &batch->calls[i];
@@ -493,6 +542,10 @@ static qr_action_t server_error(const cJSON *root)
 bool qr_session_interrupt(qr_session_t *s)
 {
     bool cancel = s->active;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    s->grant.authorized = false;
+    s->sealed_count = 0;
+#endif
     if (s->silent_wake && s->wake_response) s->retired_create = true;
 #ifdef QR_SCRIPT_SKILLS
     s->skill_authorized = false;
@@ -597,7 +650,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         return QR_IGNORE;
     }
     if (equals(type, "response.function_call_arguments.done")) {
-        return !s->tools_allowed || stage_call(s, root) ? QR_IGNORE : QR_INVALID;
+        return !s->tools_allowed || stage_call(s, root, false) ? QR_IGNORE : QR_INVALID;
     }
     if (equals(type, "response.done")) {
         s->active = false;
@@ -690,14 +743,8 @@ static bool reserve_speech(qr_session_t *s, const char *id, bool *speech_only)
     return true;
 }
 
-qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event)
+static qr_action_t session_event(qr_session_t *s, const cJSON *root, const char *type, qr_event_t *event)
 {
-    *event = (qr_event_t){0};
-    const cJSON *root = event->root = s31_json_parse(json, length, QR_MESSAGE_MAX,
-                                                      JSON_DEPTH_LIMIT, JSON_NODE_LIMIT);
-    if (!unique_fields(root)) return QR_INVALID;
-    const char *type = field(root, "type");
-    if (!type) return QR_INVALID;
     if (equals(type, "error")) {
         return server_error(root);
     }
@@ -839,6 +886,128 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
         }
     }
     return action;
+}
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// Once sealed, a retry may corroborate the same commands but cannot
+// introduce, replace or retract a mutation while the worker is pending.
+static bool same_retry(const qr_session_t *s, const cJSON *root, const cJSON *response, bool final)
+{
+    const cJSON *output = cJSON_GetObjectItemCaseSensitive(response, "output");
+    if (final) {
+        if (!equals(field(response, "status"), "completed")) return false;
+        if (!output) return true;
+        if (!cJSON_IsArray(output)) return false;
+    }
+    bool found[QR_CALL_LIMIT] = {0};
+    for (const cJSON *entry = final ? output->child : root; entry; entry = entry->next) {
+        if (final && !equals(field(entry, "type"), "function_call")) continue;
+        const char *id = field(entry, "call_id");
+        unsigned i = 0;
+        while (i < s->sealed_count && !equals(id, s->calls[i].id)) ++i;
+        if (i == s->sealed_count || found[i]) return false;
+        found[i] = true;
+        qr_tool_action_t retry;
+        bool valid = qr_action_parse(&retry, field(entry, "name"), field(entry, "arguments"));
+        if (retry.type || s->calls[i].action.type) {
+            if (!valid || !optional_string(entry, "status", "completed") ||
+                !qr_action_equal(&retry, &s->calls[i].action)) return false;
+        }
+    }
+    for (unsigned i = 0; final && i < s->sealed_count; ++i) {
+        if (s->calls[i].action.type && !found[i]) return false;
+    }
+    return true;
+}
+
+// The base parser also supports unidentified legacy speech, greetings and
+// continuations. A mutation gets a narrower, one-way grant. Reserve IDs
+// even on ignored and out-of-order packets, across reconnects of this wake.
+static qr_action_t guarded_event(qr_session_t *s, const cJSON *root, const char *type, qr_event_t *event)
+{
+    qr_action_history_t *history = s->history;
+    const cJSON *response = cJSON_GetObjectItemCaseSensitive(root, "response");
+    const char *rid = response ? field(response, "id") : field(root, "response_id");
+    const char *item = field(root, "item_id");
+    bool input = !strncmp(type, "input_audio_buffer.", sizeof("input_audio_buffer.") - 1) ||
+                 !strncmp(type, "conversation.item.input_audio_transcription.",
+                          sizeof("conversation.item.input_audio_transcription.") - 1) ||
+                 equals(type, "conversation.item.deleted");
+    bool fresh_input = history && input && item && *item && reserve_id(history->inputs, item);
+    bool fresh_response = history && rid && *rid && reserve_id(history->responses, rid);
+    bool matched = item && *item && equals(item, s->speech_id);
+    bool stopped = s->asr == QR_ASR_STOPPED;
+    bool committed = s->asr == QR_ASR_COMMITTED || s->asr == QR_ASR_ACCEPTED;
+    bool user = s->user_turn && !s->awaiting_reply && !s->wake_response && !s->silent_wake;
+    bool same = equals(rid, s->response_id) || equals(field(root, "response_id"), s->response_id);
+    bool final = equals(type, "response.done");
+    bool streamed = equals(type, "response.function_call_arguments.done");
+    bool conflict = same && s->grant.authorized && s->sealed_count && !s->active &&
+                    (final || streamed) && !same_retry(s, root, response, final);
+    qr_action_t action = session_event(s, root, type, event);
+    event->revoke_tools |= conflict;
+    if (s->speaking && (action == QR_MUTE || action == QR_BARGE)) {
+        s->sealed_count = 0;
+        s->action_deadline_us = 0;
+        s->grant.authorized = fresh_input && !s->speech_only && s->asr == QR_ASR_STARTED &&
+                              !cJSON_GetObjectItemCaseSensitive(root, "error") &&
+                              !cJSON_GetObjectItemCaseSensitive(root, "reason");
+    } else if (action == QR_SPEECH_END) {
+        s->grant.authorized &= s->asr == QR_ASR_STOPPED;
+    } else if (action == QR_BEGIN) {
+        s->sealed_count = 0;
+        s->ambiguous_batch = false;
+        s->grant.authorized &= fresh_response && committed && user && s->tools_allowed;
+    }
+    if ((action == QR_BEGIN || (same && (final || streamed || equals(type, "response.created")))) &&
+        (!rid || !optional_string(root, "response_id", rid) ||
+         !optional_string(root, "input_item_id", s->speech_id) ||
+         !optional_string(response, "input_item_id", s->speech_id))) {
+        s->grant.authorized = false;
+    }
+    if (event->revoke_tools || action == QR_INVALID ||
+        (action == QR_TRANSCRIPTION_ERROR && (matched || !item || !*item)) ||
+        (matched && equals(type, "input_audio_buffer.committed") &&
+         ((!stopped && !committed) || cJSON_GetObjectItemCaseSensitive(root, "error") ||
+          cJSON_GetObjectItemCaseSensitive(root, "reason") || !optional_string(root, "status", "completed"))) ||
+        (matched && equals(type, "input_audio_buffer.speech_stopped") &&
+         (cJSON_GetObjectItemCaseSensitive(root, "reason") || cJSON_GetObjectItemCaseSensitive(root, "error"))) ||
+        (matched && equals(type, "conversation.item.input_audio_transcription.completed") &&
+         (s->asr != QR_ASR_ACCEPTED || !optional_string(root, "role", "user") ||
+          !optional_string(root, "status", "completed") || cJSON_GetObjectItemCaseSensitive(root, "error") ||
+          !field(root, "transcript") || !*field(root, "transcript")))) {
+        s->grant.authorized = false;
+    }
+    if (history) {
+        // stage_call already reserved accepted IDs. Also burn those from
+        // hidden, cancelled, early and stale responses that it did not see.
+        const char *id = field(root, "call_id");
+        if (id && streamed) reserve_id(history->calls, id);
+        if (final) {
+            const cJSON *entry;
+            cJSON_ArrayForEach(entry, cJSON_GetObjectItemCaseSensitive(response, "output")) {
+                id = field(entry, "call_id");
+                if (id) reserve_id(history->calls, id);
+            }
+        }
+    }
+    return action;
+}
+#endif
+
+qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length, qr_event_t *event)
+{
+    *event = (qr_event_t){0};
+    const cJSON *root = event->root = s31_json_parse(json, length, QR_MESSAGE_MAX,
+                                                      JSON_DEPTH_LIMIT, JSON_NODE_LIMIT);
+    if (!unique_fields(root)) return QR_INVALID;
+    const char *type = field(root, "type");
+    if (!type) return QR_INVALID;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    return guarded_event(s, root, type, event);
+#else
+    return session_event(s, root, type, event);
+#endif
 }
 
 void qr_event_free(qr_event_t *event)

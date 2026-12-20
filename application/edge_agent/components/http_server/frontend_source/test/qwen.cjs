@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const realtime = process.argv.includes('--realtime');
 const dist = realtime ? '../dist-realtime' : '../dist';
 const html = gunzipSync(readFileSync(join(__dirname, dist, 'index.html.gz'))).toString();
+const volumePath = '/api/qwen/volume';
 const endpoint = '/api/qwen-realtime';
 const omni38 = 'qwen3.8-omni-flash-realtime';
 const unsupportedModel = 'unsupported-test-model';
@@ -54,6 +55,8 @@ async function testApiGuard() {
     assert.throws(() => mod.namespace.saveQwenWifi({ wifi_ssid: 'example', wifi_password: 'test-only' }), /HTTPS/);
     assert.throws(() => mod.namespace.scanQwenWifi(), /HTTPS/);
     assert.throws(() => mod.namespace.postQwenProfile({ op: 'read' }), /HTTPS/);
+    assert.throws(() => mod.namespace.requestVolume(undefined), /HTTPS/);
+    assert.throws(() => mod.namespace.requestVolume(undefined, { level: 40 }), /HTTPS/);
     check(calls === 0, 'API guard prevents all requests over HTTP');
   } finally {
     dom.window.close();
@@ -73,11 +76,13 @@ async function testProfiles(w, main, input, text) {
   const notice = () => card.querySelector('[role=status]')?.textContent;
   const originalFetch = w.fetch;
   const requests = [];
-  let active = 1, revision = 0, failure = 0, allow = false, confirmations = 0;
+  let active = 1, revision = realtime ? '0' : 0, failure = 0, allow = false, confirmations = 0;
   let forgedRevision;
   let soul = 'private-soul';
   let styles = { Momo: '', Cici: '', Tina: '' };
   const empty = { relation: '', care: '', memory1: '', memory2: '', memory3: '', memory4: '' };
+  if (realtime) for (let i = 5; i <= 10; i++) empty['memory' + i] = '';
+  let nextReply;
   const people = [{ ...empty }, { ...empty, relation: 'private-one' }, { ...empty }, { ...empty }];
   w.confirm = () => { confirmations++; return allow; };
   w.fetch = async (url, init) => {
@@ -87,10 +92,17 @@ async function testProfiles(w, main, input, text) {
     check(url === 'https://esp-claw.local/api/qwen/profile' && init.method === 'POST' &&
       init.cache === 'no-store' && init.redirect === 'error' && init.headers['Content-Type'] === 'application/json',
       'Profiles stay on the device HTTPS origin and bypass caches');
+    if (nextReply) {
+      const reply = nextReply;
+      nextReply = undefined;
+      return reply(body, init);
+    }
     if (failure) return new Response('private-error', { status: failure });
     const slot = body.slot ?? active;
     if (body.op === 'save') {
-      const { revision: rev, activate, slot: target, soul: shared, styles: changes, op, ...person } = body;
+      const { revision: rev, sourceSlot, activate, slot: target, soul: shared, styles: changes, op, ...person } = body;
+      check(realtime ? sourceSlot === target && typeof rev === 'string' : !('sourceSlot' in body),
+        'Bind each write to the loaded slot and preserve the legacy wire format');
       if (styles) assert.deepEqual(Object.keys(changes).sort(), ['Cici', 'Momo', 'Tina']);
       else check(!('styles' in body), 'Older firmware receives no style fields');
       styles = changes;
@@ -101,13 +113,13 @@ async function testProfiles(w, main, input, text) {
       soul = shared;
       if (activate) active = slot;
       const next = BigInt(revision) + 1n;
-      revision = next > 0xffffffffn ? String(next) : Number(next);
+      revision = realtime ? String(next) : Number(next);
     }
     return Response.json({ slot, active, revision: forgedRevision ?? revision, soul, styles, ...people[slot] });
   };
   check(card && !controls().length, 'Closed card contains no profile fields');
   toggle();
-  await until(() => controls().length === 8, 'Profile did not load');
+  await until(() => controls().length === (realtime ? 14 : 8), 'Profile did not load');
   const more = card.querySelector('.qc-profile-more');
   check(card.closest('.qc-persona') && !more.open && !entry('relation').closest('details') &&
     !entry('name') && more.contains(entry('care')) && more.contains(entry('soul')) &&
@@ -140,7 +152,7 @@ async function testProfiles(w, main, input, text) {
   allow = true;
   tab(2);
   await until(() => activate() && !entry('relation').value, 'Empty profile cannot be viewed');
-  check(active === 1 && !revision, 'Viewing a profile does not activate or write it');
+  check(active === 1 && BigInt(revision) === 0n, 'Viewing a profile does not activate or write it');
   input(entry('Tina'), 'private-energy');
   selectVoice('Cici');
   input(entry('Cici'), 'private-gentle');
@@ -151,6 +163,15 @@ async function testProfiles(w, main, input, text) {
   input(entry('memory2'), 'tea');
   check(save().disabled, 'Duplicate memories require a correction');
   input(entry('memory2'), 'other');
+  if (realtime) {
+    check(!card.textContent.includes('四条') && card.textContent.includes('128'), 'Explain ten full-size records');
+    input(entry('memory10'), 'tea');
+    check(save().disabled, 'Detect duplicates across the first and last memory');
+    input(entry('memory10'), '🍵'.repeat(32) + 'a');
+    check(save().disabled && card.textContent.includes('129 / 128'), 'Count UTF-8, including surrogate pairs');
+    input(entry('memory10'), '🍵'.repeat(32));
+    check(!save().disabled && card.textContent.includes('128 / 128'), 'Accept exactly 32 four-byte characters');
+  }
   failure = 503;
   save().click();
   await until(() => notice()?.includes(text('设备正忙', 'Device busy')), 'Missing busy notice');
@@ -158,14 +179,14 @@ async function testProfiles(w, main, input, text) {
     'Retry keeps edits and hides server error bodies');
   failure = 0;
   save().click();
-  await until(() => revision === 1 && save().disabled, 'Independent save did not finish');
+  await until(() => BigInt(revision) === 1n && save().disabled, 'Independent save did not finish');
   assert.deepEqual(styles, { Momo: '', Cici: 'private-gentle', Tina: 'private-energy' });
   check(active === 1 && people[2].care === 'listen first' && people[2].relation === 'private-two',
     'Saving an inactive profile keeps the active profile and separate care preference');
   allow = false;
   entry('memory1').closest('.qc-profile-entry').querySelector('button').click();
   save().click();
-  check(revision === 1 && !save().disabled && people[2].memory1 === 'tea', 'Deletion needs confirmation');
+  check(BigInt(revision) === 1n && !save().disabled && people[2].memory1 === 'tea', 'Deletion needs confirmation');
   allow = true;
   failure = 409;
   save().click();
@@ -178,6 +199,40 @@ async function testProfiles(w, main, input, text) {
   activate().click();
   await until(() => !activate(), 'Failed to activate profile');
   check(active === 2 && !people[2].memory1 && people[2].memory2 === 'other', 'Clear only the requested memory');
+  if (realtime) {
+    check(people[2].memory10 === '🍵'.repeat(32), 'Other edits preserve the last item');
+    entry('memory10').closest('.qc-profile-entry').querySelector('button').click();
+    save().click();
+    await until(() => !people[2].memory10 && save().disabled, 'Clear memory 10');
+    check(people[2].memory2 === 'other', 'Clearing the last memory leaves earlier items untouched');
+    let release, aborted;
+    nextReply = (_, init) => new Promise((resolve) => {
+      aborted = init.signal;
+      release = () => resolve(Response.json({ slot: 1, active, revision, soul, styles, ...people[1] }));
+    });
+    tab(1);
+    await until(() => release, 'Missing deferred read');
+    toggle();
+    toggle();
+    await until(() => entry('relation')?.value === 'private-two', 'Read the active slot on reopen');
+    release();
+    await sleep(20);
+    check(aborted.aborted && entry('relation').value === 'private-two', 'Ignore late replies after closing');
+    nextReply = () => Response.json({ slot: 1, active, revision, soul, styles, ...people[1] });
+    tab(3);
+    await until(() => notice().includes(text('无法确认档案内容', 'Could not verify')), 'Reject reply from wrong slot');
+    check(entry('relation').value === 'private-two', 'Bad switch preserves previous loaded slot');
+    nextReply = () => Response.json({ slot: 3, active, revision: '0', soul, styles, ...people[3] });
+    tab(3);
+    await until(() => notice().includes(text('无法确认档案内容', 'Could not verify')), 'Reject a regressed revision');
+    check(entry('relation').value === 'private-two', 'A stale read cannot roll the editor back');
+    tab(3);
+    await until(() => activate() && !entry('relation').value, 'Read third slot');
+    for (let i = 1; i <= 10; i++) input(entry('memory' + i), '记录 ' + i);
+    save().click();
+    await until(() => people[3].memory10 === '记录 10' && save().disabled, 'Write all ten fields to slot three');
+    check(active === 2 && people[2].memory2 === 'other' && people[1].memory1 === '', 'Slot three stays isolated');
+  }
   tab(0);
   await until(() => controls().length === 2, 'Guest should only edit shared notes and voice style');
   check(entry('soul').value === soul && entry('Tina').value === 'private-energy', 'Shared notes survive guest selection');
@@ -192,19 +247,21 @@ async function testProfiles(w, main, input, text) {
   check(!controls().length && !card.textContent.includes('private-') &&
     ![w.location.href, JSON.stringify(w.localStorage), JSON.stringify(w.sessionStorage)].join().includes('private-'),
     'Collapse clears personal fields and avoids persistent browser state');
-  styles = undefined;
-  toggle();
-  await until(() => controls().length === 1 && entry('soul'), 'Older firmware omits style editing');
-  input(entry('soul'), 'updated');
-  save().click();
-  await until(() => soul === 'updated' && save().disabled, 'Save profiles on firmware without styles');
-  toggle();
+  if (!realtime) {
+    styles = undefined;
+    toggle();
+    await until(() => controls().length === 1 && entry('soul'), 'Older firmware omits style editing');
+    input(entry('soul'), 'updated');
+    save().click();
+    await until(() => soul === 'updated' && save().disabled, 'Save profiles on firmware without styles');
+    toggle();
+  }
   const saved = () => notice()?.includes(text('已保存，下次唤醒生效', 'Saved. Changes apply'));
   const rejected = () => notice()?.includes(text('无法确认档案内容', 'Could not verify the profile'));
   const limit = realtime ? 128 : 96;
   const exact = '一'.repeat(32) + 'a'.repeat(limit - 96);
   active = 1;
-  revision = realtime ? 0xffffffff : 0xfffffffe;
+  revision = realtime ? '4294967295' : 0xfffffffe;
   people[1].memory1 = 'b'.repeat(realtime ? 97 : 96);
   people[1].memory4 = exact;
   toggle();
@@ -237,13 +294,25 @@ async function testProfiles(w, main, input, text) {
   people[1].memory4 = exact + 'x';
   await rejectRead();
   people[1].memory4 = exact;
-  for (revision of [-1, 1.5, 4294967296, '4294967295', '04294967296', '+4294967296', '4294967296e0',
+  for (revision of [-1, 1.5, 4294967296, ...(realtime ? [0, 1, 4294967295, '00', ''] : ['4294967295']), '04294967296', '+4294967296', '4294967296e0',
     '18446744073709551616', ...(realtime ? [] : ['4294967296'])]) await rejectRead();
-  revision = 8;
+  revision = realtime ? '8' : 8;
+  if (realtime) {
+    active = 0;
+    people[0].memory10 = 'unexpected';
+    await rejectRead();
+    people[0].memory10 = '';
+    active = 1;
+    delete people[1].memory10;
+    await rejectRead();
+    people[1].memory10 = '';
+    nextReply = () => Response.json({ slot: 1, active, revision, soul, ...people[1] });
+    await rejectRead();
+  }
   toggle();
   await until(() => entry('memory4')?.value === exact, 'Reload a valid profile');
   input(entry('memory3'), 'retain draft');
-  forgedRevision = 10;
+  forgedRevision = realtime ? '10' : 10;
   save().click();
   await until(rejected, 'Reject a forged save revision');
   check(entry('memory3').value === 'retain draft' && !save().disabled, 'Unconfirmed saves keep the draft');
@@ -253,6 +322,117 @@ async function testProfiles(w, main, input, text) {
   toggle();
   await until(() => notice()?.includes(text('当前固件不支持', 'does not support')), 'Explain unsupported firmware');
   check(!controls().length, 'Read failure cannot create a blank editable profile');
+}
+
+async function testVolume(w, main, input, respond, requests) {
+  const panel = main.querySelector('.qc-volume');
+  const slider = panel.querySelector('input[type=range]');
+  const [mute, refresh] = panel.querySelectorAll('button');
+  const status = () => panel.querySelector('[role=status]').textContent;
+  const calls = () => requests.filter((r) => r.target.pathname === volumePath);
+  const level = () => panel.querySelector('strong').textContent;
+  await until(() => level() === '100%' && status().includes('当前音量尚未确认保存'), 'Show unsaved device defaults');
+  await sleep(750);
+  check(calls().length === 1 && !slider.disabled && !mute.disabled && !refresh.disabled,
+    'A fresh device has no pending write and needs no automatic GET');
+  refresh.click();
+  await until(() => !refresh.disabled && status().includes('当前音量尚未确认保存'), 'Manual read of unsaved defaults');
+  await sleep(750);
+  check(calls().length === 2 && calls().every((call) => call.method === 'GET') && !status().includes('等待保存'),
+    'Manual GET does not start persistence polling');
+  check(slider.min === '0' &&
+    slider.max === '100' && slider.step === '1' && slider.getAttribute('aria-labelledby') &&
+    mute.getAttribute('aria-pressed') === 'false', 'Accessible range and independent mute state');
+  const writes = [];
+  let release;
+  let reads = 0;
+  respond((init) => {
+    if (init.method !== 'POST') {
+      reads++;
+      return Response.json({ level: 100, muted: true, saved: reads > 1 });
+    }
+    writes.push(JSON.parse(init.body));
+    if (writes.length === 1) return new Promise((resolve) => {
+      release = () => resolve(Response.json({ level: 0, muted: false, saved: false }));
+    });
+    return Response.json({ level: 100, muted: true, saved: false });
+  });
+  input(slider, '0');
+  await until(() => release, 'Missing zero level POST');
+  input(slider, '30');
+  input(slider, '100');
+  mute.click();
+  check(level() === '100%' && slider.value === '100' && mute.getAttribute('aria-pressed') === 'true' &&
+    refresh.disabled && writes.length === 1, 'Show the newest edits without concurrent writes');
+  release();
+  await until(() => writes.length === 2 && status().includes('等待保存'), 'No merged follow-up');
+  assert.deepEqual(writes, [{ level: 0 }, { level: 100, muted: true }]);
+  check(level() === '100%' && !reads && !status().includes('并保存'), 'Old ACK cannot move the slider or confirm storage');
+  await until(() => reads === 1, 'Read back after the device debounce interval');
+  check(status().includes('等待保存'), 'An unsaved readback is not success');
+  await until(() => reads === 2 && status().includes('并保存'), 'Confirm durable state by GET');
+  respond((init) => {
+    if (init.method === 'POST') {
+      writes.push(JSON.parse(init.body));
+      return Response.json({ level: 100, muted: false, saved: true });
+    }
+    return Response.json({ level: 22, muted: true, saved: true });
+  });
+  mute.click();
+  await until(() => status().includes('等待保存'), 'Verify even an immediate saved ACK');
+  assert.deepEqual(writes.at(-1), { muted: false });
+  await until(() => status().includes('已变化'), 'An external adjustment supersedes the previous target');
+  check(level() === '22%' && mute.getAttribute('aria-pressed') === 'true', 'Use actual readback on conflict');
+  respond((init) => init.method === 'POST' ? Response.json({ level: 41, muted: true, saved: false }) :
+    new Response('private-error', { status: 503 }));
+  input(slider, '41');
+  await until(() => status().includes('回读失败'), 'Report readback failure separately');
+  check(level() === '41%' && !panel.textContent.includes('private-error'), 'Keep last applied level on failed verification');
+  respond(() => Response.json({ level: 56, muted: true, saved: true }));
+  input(slider, '55');
+  await until(() => status().includes('无法确认'), 'Reject wrong ACK level');
+  check(slider.disabled && mute.disabled && !refresh.disabled && level() === '—', 'Unknown state requires refresh');
+  for (const reply of [new Response('private-error', { status: 500 }), Response.json({ level: 101, muted: false, saved: true }),
+    Response.json({ level: 1.5, muted: true, saved: true }), Response.json({ level: 45, muted: 0, saved: true }),
+    Response.json({ level: 45, muted: false, saved: 'true' })]) {
+    respond(() => reply);
+    refresh.click();
+    await until(() => !refresh.disabled, 'Refresh completion');
+    check(slider.disabled && status().includes('无法确认'), 'Invalid readback cannot enable writes');
+  }
+  respond(() => Response.json({ level: 45, muted: false, saved: true }));
+  refresh.click();
+  await until(() => !slider.disabled && level() === '45%', 'Recover by explicit refresh');
+  let rejectWrite;
+  respond(() => new Promise((resolve) => {
+    rejectWrite = () => resolve(new Response('private-error', { status: 503 }));
+  }));
+  mute.click();
+  await until(() => rejectWrite, 'Start a delayed mute write');
+  input(slider, '12');
+  const before = calls().length;
+  rejectWrite();
+  await until(() => slider.disabled, 'POST failure is visible');
+  check(calls().length === before, 'Do not mask a failed mute with an unrelated queued level');
+  check(!panel.textContent.includes('private-error') && !status().includes('并保存') &&
+    requests.every((r) => r.method !== 'POST' || r.target.pathname === volumePath) && w.location.hash === '#qwen',
+    'No settings save, restart, error body or navigation for runtime changes');
+  let late, signal;
+  respond((init) => new Promise((resolve) => {
+    signal = init.signal;
+    late = () => resolve(Response.json({ level: 7, muted: true, saved: true }));
+  }));
+  refresh.click();
+  await until(() => late, 'Start a delayed refresh');
+  main.querySelector('.qc-open-persona').click();
+  await until(() => !main.querySelector('.qc-volume'), 'Remove runtime controls on navigation');
+  respond(() => Response.json({ level: 88, muted: false, saved: true }));
+  main.querySelector('.qc-back-setup').click();
+  await until(() => main.querySelector('.qc-volume strong')?.textContent === '88%', 'Refresh the remounted controls');
+  late();
+  await sleep(20);
+  check(signal.aborted && main.querySelector('.qc-volume strong').textContent === '88%',
+    'Late readback after navigation cannot update the new panel');
 }
 
 async function test(supported, secure = false, available = true, scenario = 'advanced', lang = 'zh-cn') {
@@ -314,6 +494,10 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       psram: { total: 16777216, free: 12582912, min_free: 10485760, largest: 8388608 },
     };
   }
+  if (scenario === 'volume') {
+    status.qwen_state = 'ready';
+    status.qwen_reason = '';
+  }
   let settings = {
     enabled: false,
     api_key: '',
@@ -357,11 +541,19 @@ async function test(supported, secure = false, available = true, scenario = 'adv
   const calls = [];
   const posts = [];
   const requests = [];
+  let volumeReply = () => Response.json(scenario === 'volume'
+    ? { level: 100, muted: false, saved: false }
+    : { level: 61, muted: false, saved: true });
   w.fetch = async (resource, init = {}) => {
     const target = new URL(resource, w.location.href);
     const url = target.pathname;
     requests.push({ target, method: init.method || 'GET' });
     calls.push(url);
+    if (url === volumePath) {
+      check(realtime && secure && available && target.origin === w.location.origin &&
+        init.cache === 'no-store' && init.redirect === 'error', 'Volume stays on the dedicated HTTPS origin');
+      return volumeReply(init);
+    }
     if (url === '/api/restart') return Response.json({ ok: true });
     if (url === '/api/status') return Response.json(status);
     if (url === '/api/qwen-wifi/scan') {
@@ -454,7 +646,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     await until(
       () => d.querySelector('main')?.textContent.includes(sleeping
         ? text('等待唤醒 · 大小姐', 'Waiting for wake word · 大小姐')
-        : scenario === 'oldServer' ? status.qwen_reason : text('未配置 API Key', 'API key not configured')),
+        : scenario === 'volume' ? '已就绪' : scenario === 'oldServer' ? status.qwen_reason : text('未配置 API Key', 'API key not configured')),
       'Qwen status not visible',
     );
     if (!secure || !available) {
@@ -529,6 +721,11 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       !main.textContent.includes('业务空间 ID') && !main.textContent.includes('dashscope.aliyuncs.com'),
       'Only the model endpoint appears in quick setup');
     check(!calls.includes('/api/qwen/profile'), 'No profile request before explicit expansion');
+    if (scenario === 'volume') {
+      check(main.textContent.includes('已就绪'), 'Runtime audio controls are available during a conversation');
+      await testVolume(w, main, input, (reply) => { volumeReply = reply; }, requests);
+      return;
+    }
     if (scenario === 'profile') {
       const card = (id) => main.querySelector('.qc-voice-card[data-voice="' + id + '"]');
       const open = async () => {
@@ -1147,7 +1344,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       requests.every(
         (r) =>
           r.target.origin === 'https://esp-claw.local' &&
-          ['/api/status', endpoint, '/api/restart'].includes(r.target.pathname),
+          ['/api/status', endpoint, '/api/restart', ...(realtime ? [volumePath] : [])].includes(r.target.pathname),
       ),
       'Dedicated view only calls device HTTPS APIs',
     );
@@ -1159,7 +1356,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     w.close();
     if (realtime) {
       check(calls.every((path) => path === '/api/status' ||
-        (secure && [endpoint, '/api/qwen-wifi', '/api/qwen-wifi/scan', '/api/restart'].includes(path))),
+        (secure && [endpoint, volumePath, '/api/qwen-wifi', '/api/qwen-wifi/scan', '/api/restart'].includes(path))),
         'Realtime build uses only supported device routes');
     }
   }
@@ -1167,7 +1364,11 @@ async function test(supported, secure = false, available = true, scenario = 'adv
 
 testApiGuard()
   .then(() => {
-    if (!realtime) return test(false);
+    if (!realtime) {
+      check(!html.includes(volumePath) && !html.includes('memory10') && !html.includes('sourceSlot:'),
+        'Legacy bundle excludes dedicated APIs and profile extensions');
+      return test(false);
+    }
     for (const url of ['/api/capabilities', '/api/lua-modules', '/api/webim', '/api/config']) {
       check(!html.includes(url), 'Unexpected legacy API in realtime bundle: ' + url);
     }
@@ -1207,6 +1408,7 @@ testApiGuard()
   .then(() => test(true, true, false, 'persona'))
   .then(() => test(true, true, true, 'persona'))
   .then(() => test(true, true, true, 'persona', 'en'))
+  .then(() => realtime && test(true, true, true, 'volume'))
   .then(() => test(true, true, true, 'profile'))
   .then(() => test(true, true, true, 'profile', 'en'))
   .then(() => {

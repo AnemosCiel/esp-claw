@@ -17,7 +17,7 @@ if(CONFIG_QWEN_REALTIME_ONLY)
        OR CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG OR CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG)
         message(FATAL_ERROR "S31 requires UART0 logs and exclusive USB Serial/JTAG control")
     endif()
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE S31_WAVE3=1)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE S31_WAVE3=1 S31_WAVE4=1)
     # Keep IDF's automatic main dependencies during early expansion. Resolve
     # the dedicated targets only after sdkconfig has selected the application.
     target_link_libraries(${COMPONENT_LIB} PRIVATE

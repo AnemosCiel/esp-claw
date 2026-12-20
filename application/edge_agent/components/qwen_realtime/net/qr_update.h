@@ -15,6 +15,9 @@
 bool qr_prefetch_update(char *dst, size_t cap, const char *model, const char *voice);
 
 // Live conversation, optionally holding VAD until the synthetic wake is committed.
+// Wave 4 keeps the fixed tools and current profile intact. The persona owner
+// retries without history before optional skills are reduced. On failure the
+// writable destination is empty and no dynamic skills are offered.
 bool qr_session_update_context(
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
                                qr_skill_set_t *skills,

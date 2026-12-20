@@ -13,6 +13,7 @@
 
 #include "data_store.h"
 #include "nvs.h"
+#include "qr_profile_memory.h"
 #include "s31_json.h"
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
@@ -244,13 +245,33 @@ done:
     return text;
 }
 
-static qr_profile_result_t persist(const qr_profile_t *p, uint64_t revision, bool create_only, char *buf)
+typedef struct mutation mutation_t;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+struct mutation {
+    uint8_t slot;
+    qr_profile_revision_t revision;
+    const qr_memory_request_t *req;
+    bool (*current)(void *);
+    void *ctx;
+};
+#endif
+
+static qr_profile_result_t persist(const qr_profile_t *p, uint64_t revision, bool create_only,
+                                   char *buf, const mutation_t *mutation)
 {
     char *text = encode_json(p, revision);
     if (!text) return fail(QR_PROFILE_ERROR, "no_memory");
     size_t len = strlen(text);
-    data_status_t status = len > DATA_FILE_MAX ? DATA_LIMIT :
-                           data_write(PROFILE_PATH, text, len, revision, create_only);
+    data_status_t status = DATA_LIMIT;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (mutation) {
+        status = data_write_guarded(PROFILE_PATH, text, len, revision, false,
+                                    mutation->current, mutation->ctx);
+    }
+#endif
+    if (!mutation && len <= DATA_FILE_MAX) {
+        status = data_write(PROFILE_PATH, text, len, revision, create_only);
+    }
     qr_profile_result_t result = QR_PROFILE_OK;
     if (status != DATA_OK) {
         result = store_failure(status);
@@ -269,11 +290,14 @@ static qr_profile_result_t persist(const qr_profile_t *p, uint64_t revision, boo
 /* The durable marker is independent of the file's lifetime. A committed
  * file without a marker means power may have failed before data_mark().
  * In that case validate DATA and finish marking without ever opening NVS. */
-static qr_profile_result_t current(qr_profile_t *p, char *buf)
+static qr_profile_result_t current(qr_profile_t *p, char *buf, bool allow_migration)
 {
     bool marked = false;
     data_status_t status = data_marked(DATA_QRP1_DONE, &marked);
     if (status != DATA_OK) return store_failure(status);
+    // A voice edit may only operate on a previously loaded DATA snapshot.
+    // Never let a rejected or cancelled tool bootstrap an import or marker.
+    if (!marked && !allow_migration) return fail(QR_PROFILE_ERROR, "migration_incomplete");
     size_t len = 0;
     status = data_read(PROFILE_PATH, buf, DATA_FILE_MAX, &len);
     if (status == DATA_OK) {
@@ -286,7 +310,7 @@ static qr_profile_result_t current(qr_profile_t *p, char *buf)
         qr_profile_result_t result = legacy(p, buf);
         if (result != QR_PROFILE_OK) return result;
         if (p->revision) {
-            result = persist(p, p->revision, true, buf);
+            result = persist(p, p->revision, true, buf, NULL);
             if (result != QR_PROFILE_OK) return result;
         }
     } else {
@@ -312,9 +336,43 @@ static bool same_values(const qr_profile_t *a, const qr_profile_t *b)
     return true;
 }
 
-typedef enum { MIGRATE, LOAD, VOICE_SAVE, IDLE_SAVE } operation_t;
+typedef enum { MIGRATE, LOAD, VOICE_SAVE, IDLE_SAVE, MEMORY_EDIT } operation_t;
 
-static qr_profile_result_t access_record(qr_profile_t *p, operation_t op)
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// Legacy records remain readable and deletable. Editing another field must
+// neither rewrite nor revalidate unchanged text under the new input policy.
+static bool memory_changes_allowed(const qr_profile_t *stored, const qr_profile_t *edited)
+{
+    for (unsigned i = 0; i < QR_PROFILE_COUNT; ++i) {
+        for (unsigned j = 0; j < QR_MEMORY_COUNT; ++j) {
+            const char *text = edited->people[i].memories[j];
+            if (*text && strcmp(text, stored->people[i].memories[j]) &&
+                !qr_profile_memory_text(text, NULL)) return false;
+        }
+    }
+    return true;
+}
+
+static qr_profile_result_t mutate_record(qr_profile_t *stored, char *buf, const mutation_t *m,
+                                         qr_profile_t *verified)
+{
+    // The profile reservation excludes all management changes between this
+    // DATA read and PREPARE. Never persist fields supplied by the model.
+    if (stored->active != m->slot || stored->revision != m->revision) {
+        return fail(QR_PROFILE_CONFLICT, "revision_conflict");
+    }
+    if (stored->revision == UINT64_MAX) return fail(QR_PROFILE_ERROR, "revision_limit");
+    if (!qr_memory_edit(stored, m->req)) return fail(QR_PROFILE_INVALID, "memory_invalid");
+    ++stored->revision;
+    qr_profile_result_t result = persist(stored, stored->revision, false, buf, m);
+    // After PREPARE only persistence and exact readback decide the outcome.
+    // A stale session must suppress its ACK separately.
+    if (result == QR_PROFILE_OK) *verified = *stored;
+    return result;
+}
+#endif
+
+static qr_profile_result_t access_record(qr_profile_t *p, operation_t op, const mutation_t *mutation)
 {
     bool writing = op == VOICE_SAVE || op == IDLE_SAVE;
     if (op != MIGRATE && (!p || (writing && !qr_profile_valid(p)))) return QR_PROFILE_INVALID;
@@ -333,11 +391,22 @@ static qr_profile_result_t access_record(qr_profile_t *p, operation_t op)
         if (!stored || !buf) {
             result = fail(QR_PROFILE_ERROR, "no_memory");
         } else {
-            result = current(stored, buf);
+            result = current(stored, buf, op != MEMORY_EDIT);
             if (result == QR_PROFILE_OK && op == LOAD) *p = *stored;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            if (result == QR_PROFILE_OK && op == MEMORY_EDIT) {
+                result = mutate_record(stored, buf, mutation, p);
+            }
+#else
+            (void)mutation;
+#endif
             if (result == QR_PROFILE_OK && writing) {
                 if (p->revision != stored->revision) {
                     result = fail(QR_PROFILE_CONFLICT, "revision_conflict");
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+                } else if (!memory_changes_allowed(stored, p)) {
+                    result = fail(QR_PROFILE_INVALID, "memory_invalid");
+#endif
                 } else if (!same_values(stored, p)) {
                     if (p->revision == UINT64_MAX) {
                         result = fail(QR_PROFILE_ERROR, "revision_limit");
@@ -346,7 +415,7 @@ static qr_profile_result_t access_record(qr_profile_t *p, operation_t op)
                         /* Under the profile lock and revision check, an explicit
                          * save may replace a tombstone (also read as revision 0).
                          * Only legacy import must require a never-used path. */
-                        result = persist(p, next, false, buf);
+                        result = persist(p, next, false, buf, NULL);
                         if (result == QR_PROFILE_OK) p->revision = next;
                     }
                 }
@@ -364,22 +433,36 @@ static qr_profile_result_t access_record(qr_profile_t *p, operation_t op)
 
 qr_profile_result_t qr_profile_migrate(void)
 {
-    return access_record(NULL, MIGRATE);
+    return access_record(NULL, MIGRATE, NULL);
 }
 
 qr_profile_result_t qr_profile_load(qr_profile_t *p)
 {
-    return access_record(p, LOAD);
+    return access_record(p, LOAD, NULL);
 }
 
 qr_profile_result_t qr_profile_save(qr_profile_t *p)
 {
-    return access_record(p, VOICE_SAVE);
+    return access_record(p, VOICE_SAVE, NULL);
 }
 
 qr_profile_result_t qr_profile_save_when_idle(qr_profile_t *p)
 {
-    return access_record(p, IDLE_SAVE);
+    return access_record(p, IDLE_SAVE, NULL);
 }
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+qr_profile_result_t qr_memory_mutate(uint8_t slot, qr_profile_revision_t revision,
+                                     const qr_memory_request_t *req,
+                                     bool (*current)(void *), void *ctx,
+                                     qr_profile_t *verified)
+{
+    if (!slot || slot > QR_PROFILE_COUNT || !revision || !req || !current || !verified) {
+        return QR_PROFILE_INVALID;
+    }
+    const mutation_t mutation = {slot, revision, req, current, ctx};
+    return access_record(verified, MEMORY_EDIT, &mutation);
+}
+#endif
 
 #endif /* QR_PROFILE_DATA */

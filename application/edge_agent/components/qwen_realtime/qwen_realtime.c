@@ -10,6 +10,11 @@
 #include "qr_config.h"
 #include "qr_diag.h"
 #include "qr_net.h"
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include "data_store.h"
+#include "engine.h"
+#include "qr_indicator.h"
+#endif
 
 static const char *TAG = "qwen_realtime";
 
@@ -23,6 +28,9 @@ static struct {
     qr_audio_handle_t audio;
     qr_diag_t diag;
     qr_interrupt_totals_t totals;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    bool health_fault, indicator_fault, publishing;
+#endif
 } s_service = {
     .lock = portMUX_INITIALIZER_UNLOCKED,
     .state = "standby",
@@ -62,6 +70,10 @@ void qr_diag_wake(void)
     portENTER_CRITICAL(&s_service.lock);
     s_service.diag = (qr_diag_t){.wake_state = QR_WAKE_PENDING};
     portEXIT_CRITICAL(&s_service.lock);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    // RX calls this once per accepted local wake, outside its retry loop.
+    qr_indicator_wake();
+#endif
 }
 
 static bool wake_active(const qr_diag_t *d)
@@ -208,12 +220,53 @@ const char *qr_status_get(char *state, size_t state_len, char *reason, size_t re
     return model;
 }
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// Changes can race between RX and maintenance. One publisher drains the
+// latest aggregate without nesting the service and indicator locks.
+static void publish_fault(void)
+{
+    portENTER_CRITICAL(&s_service.lock);
+    bool next = s_service.health_fault || !strcmp(s_service.state, "error");
+    if (s_service.publishing || next == s_service.indicator_fault) {
+        portEXIT_CRITICAL(&s_service.lock);
+        return;
+    }
+    s_service.publishing = true;
+    do {
+        s_service.indicator_fault = next;
+        portEXIT_CRITICAL(&s_service.lock);
+        qr_indicator_fault(next);
+        portENTER_CRITICAL(&s_service.lock);
+        next = s_service.health_fault || !strcmp(s_service.state, "error");
+    } while (next != s_service.indicator_fault);
+    s_service.publishing = false;
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_service_poll_fault(void)
+{
+    portENTER_CRITICAL(&s_service.lock);
+    qr_audio_handle_t audio = s_service.audio;
+    portEXIT_CRITICAL(&s_service.lock);
+    // Only the successful boot path publishes a handle, valid until reset.
+    // Phase 1 means worker startup failed. Later odd epochs are user stops.
+    bool fault = engine_epoch() <= 1 || !data_store_ready() || (audio && qr_audio_faulted(audio));
+    portENTER_CRITICAL(&s_service.lock);
+    s_service.health_fault = fault;
+    portEXIT_CRITICAL(&s_service.lock);
+    publish_fault();
+}
+#endif
+
 void qr_status_set(const char *state, const char *reason)
 {
     portENTER_CRITICAL(&s_service.lock);
     strlcpy(s_service.state, state ? state : "error", sizeof(s_service.state));
     strlcpy(s_service.reason, reason ? reason : "", sizeof(s_service.reason));
     portEXIT_CRITICAL(&s_service.lock);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    publish_fault();
+#endif
 }
 
 static void free_config(qr_config_t *cfg)

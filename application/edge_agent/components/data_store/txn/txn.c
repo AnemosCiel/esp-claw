@@ -85,6 +85,9 @@ bool ds_public_path(const char *rel)
         if (n == DS_NAME_CAP - 1) return false;
     }
     return !strcmp(rel, "profile/people.json") ||
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+           !strcmp(rel, "profile/volume.json") ||
+#endif
            matches(rel, "scripts/", ".lua") ||
            matches(rel, "scripts/lib/", "/init.lua") ||
            matches(rel, "skills/", ".json");
@@ -610,12 +613,20 @@ static data_status_t recover_slots(slot_t *pair)
         DS_TRY(marker_bits(&known_flags));
         if (have_baseline && known_flags != baseline_flags) return ds_fault("marker_conflict");
         if (known_flags & (1u << DATA_QRP1_DONE)) return ds_fault("migration_missing_journal");
-        paths_t paths;
-        rc = paths_for("profile/people.json", &paths, false);
-        if (rc == DATA_NOT_FOUND) return DATA_OK;
-        if (rc != DATA_OK || ds_type(paths.live) != DS_ABSENT ||
-            ds_type(paths.tomb) != DS_ABSENT || ds_type(paths.backup) != DS_ABSENT) {
-            return ds_fault("profile_missing_journal");
+        static const char *const profiles[] = {
+            "profile/people.json",
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            "profile/volume.json",
+#endif
+        };
+        for (size_t i = 0; i < sizeof(profiles) / sizeof(*profiles); ++i) {
+            paths_t paths;
+            rc = paths_for(profiles[i], &paths, false);
+            if (rc == DATA_NOT_FOUND) continue;
+            if (rc != DATA_OK || ds_type(paths.live) != DS_ABSENT ||
+                ds_type(paths.tomb) != DS_ABSENT || ds_type(paths.backup) != DS_ABSENT) {
+                return ds_fault("profile_missing_journal");
+            }
         }
         return DATA_OK;
     }

@@ -28,11 +28,13 @@ void qr_persona_stage(qr_persona_t *p, const char *transcript)
     }
     // A matching final ASR can precede response.created or follow response.done.
     qr_profile_excerpt(p->pending.user, sizeof(p->pending.user), transcript);
+#if !defined(S31_WAVE4) || S31_WAVE4 != 1
     if (!p->profile.active || p->staged) {
         return;
     }
     p->before = p->profile.people[p->profile.active - 1];
     p->staged = qr_profile_apply(&p->profile, transcript);
+#endif
 }
 
 void qr_persona_discard_turn(qr_persona_t *p)
@@ -40,6 +42,20 @@ void qr_persona_discard_turn(qr_persona_t *p)
     p->collecting = false;
     memset(&p->pending, 0, sizeof(p->pending));
 }
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+void qr_persona_refresh(qr_persona_t *p, const qr_profile_t *verified)
+{
+    if (!p) return;
+    if (!p->loaded || !qr_profile_valid(verified) || verified->active != p->profile.active) {
+        memset(p, 0, sizeof(*p));
+        return;
+    }
+    p->profile = *verified;
+    memset(&p->prior, 0, sizeof(p->prior));
+    qr_persona_discard_turn(p);
+}
+#endif
 
 void qr_persona_begin(qr_persona_t *p, const qr_session_t *s)
 {
@@ -67,11 +83,14 @@ void qr_persona_settle(qr_persona_t *p, const qr_session_t *s, bool drained)
 {
     bool completed = s && s->turn_completed && drained && s->asr == QR_ASR_ACCEPTED;
     if (completed) {
+#if !defined(S31_WAVE4) || S31_WAVE4 != 1
         if (p->staged) {
             // Do not reintroduce a forgotten fact or replay an edit request.
             memset(&p->prior, 0, sizeof(p->prior));
-        } else if (p->collecting && s->has_audio && !s->call_count &&
-                   p->pending.user[0] && p->pending.reply[0]) {
+        } else
+#endif
+        if (p->collecting && s->has_audio && !s->call_count &&
+            p->pending.user[0] && p->pending.reply[0]) {
             p->prior = p->pending;
         }
     }
@@ -79,6 +98,7 @@ void qr_persona_settle(qr_persona_t *p, const qr_session_t *s, bool drained)
         (p->collecting || p->pending.user[0])) {
         qr_persona_discard_turn(p);
     }
+#if !defined(S31_WAVE4) || S31_WAVE4 != 1
     if (!p->staged) {
         return;
     }
@@ -90,6 +110,7 @@ void qr_persona_settle(qr_persona_t *p, const qr_session_t *s, bool drained)
         return;
     }
     p->staged = false;
+#endif
 }
 
 bool qr_persona_prepare(qr_persona_t *p,
@@ -114,7 +135,9 @@ bool qr_persona_prepare(qr_persona_t *p,
                 history ? p->prior.user : NULL, history ? p->prior.reply : NULL, manual)) return true;
         // Never sacrifice the profile or its edit permissions for optional history.
         if (history) history = false;
+#if !defined(S31_WAVE4) || S31_WAVE4 != 1
         else if (p->loaded) memset(p, 0, sizeof(*p));
+#endif
         else return false;
     }
 }
@@ -122,7 +145,11 @@ bool qr_persona_prepare(qr_persona_t *p,
 qr_profile_result_t qr_persona_close(qr_persona_t *p)
 {
     qr_persona_settle(p, NULL, false);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    qr_profile_result_t result = QR_PROFILE_OK;
+#else
     qr_profile_result_t result = p->loaded && p->dirty ? qr_profile_save(&p->profile) : QR_PROFILE_OK;
+#endif
     // In particular, never retry a revision conflict against a newer profile.
     memset(p, 0, sizeof(*p));
     return result;

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_cache.h"
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include "qr_audio_dsp.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
 #ifdef ESP_PLATFORM
@@ -60,6 +63,35 @@ bool qr_cache_prepare(const qr_profile_t *p)
     return true;
 }
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// Called only for a validated 80..2000 ms clip. Prime once, discarding
+// the 10 delayed outputs, then consume exactly count inputs including the
+// 15 zero samples after the clip. Each full block starts on phase zero.
+static size_t encode_cloud(const int16_t *pcm, size_t count)
+{
+    enum { DELAY = (QR_FIR_TAPS - 1) / 2, INPUT = QR_ADPCM_FRAME * 3 / 2 };
+    _Static_assert(DELAY == 15 && INPUT % 3 == 0, "FIR phase alignment");
+    static const int16_t zeros[DELAY] = {0};
+    qr_resampler_t state = {0};
+    // Reserve the extra sample allowed by independently rounding up the
+    // capacities of the two calls at the PCM/zero boundary.
+    int16_t frame[QR_ADPCM_FRAME + 1];
+    qr_resample_24_to_16(&state, pcm, DELAY, frame, 100);
+    size_t samples = 0;
+    for (size_t base = 0; base < count; base += INPUT) {
+        size_t n = count - base < INPUT ? count - base : INPUT;
+        size_t available = count - base > DELAY ? count - base - DELAY : 0;
+        size_t real = available < n ? available : n;
+        size_t used = 0;
+        if (real) used = qr_resample_24_to_16(&state, pcm + base + DELAY, real, frame, 100);
+        if (real < n) used += qr_resample_24_to_16(&state, zeros, n - real, frame + used, 100);
+        qr_adpcm_encode(bank->data + base / INPUT * QR_ADPCM_BLOCK, frame, used);
+        samples += used;
+    }
+    return samples;
+}
+#endif
+
 bool qr_cache_put(const int16_t *pcm, size_t count, unsigned hz)
 {
     if (!prepared || !pcm || !count || (hz != 16000 && hz != 24000) || count > 2 * hz) return false;
@@ -78,6 +110,17 @@ bool qr_cache_put(const int16_t *pcm, size_t count, unsigned hz)
     start = onset > pad ? onset - pad : 0;
     end = end + pad < count ? end + pad : count;
     // No operation below can fail. Audio has released the previous snapshot.
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    size_t samples = end - start;
+    if (hz == 24000) {
+        samples = encode_cloud(pcm + start, samples);
+    } else {
+        for (size_t base = 0; base < samples; base += QR_ADPCM_FRAME) {
+            size_t n = samples - base < QR_ADPCM_FRAME ? samples - base : QR_ADPCM_FRAME;
+            qr_adpcm_encode(bank->data + base / QR_ADPCM_FRAME * QR_ADPCM_BLOCK, pcm + start + base, n);
+        }
+    }
+#else
     size_t samples = hz == 16000 ? end - start : (end - start) * 2 / 3;
     for (size_t base = 0; base < samples; base += QR_ADPCM_FRAME) {
         int16_t frame[QR_ADPCM_FRAME];
@@ -93,6 +136,7 @@ bool qr_cache_put(const int16_t *pcm, size_t count, unsigned hz)
         }
         qr_adpcm_encode(bank->data + base / QR_ADPCM_FRAME * QR_ADPCM_BLOCK, frame, n);
     }
+#endif
     bank->samples = samples;
 #ifdef ESP_PLATFORM
     ESP_LOGI("qr_cache", "head_trim_ms=%u weak_kept_ms=%u",

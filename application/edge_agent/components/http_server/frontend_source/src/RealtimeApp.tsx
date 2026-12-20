@@ -1,4 +1,6 @@
 import { createSignal, onMount, Show } from 'solid-js';
+import './pages/QwenRealtime.css';
+import { QwenVolume } from './pages/QwenVolume';
 import type { HeapInfo } from './api/client';
 import { Banner } from './components/ui/Banner';
 import { t } from './i18n';
@@ -39,7 +41,7 @@ function HeapCard(props: { title: string; heap?: HeapInfo }) {
 
 export default function RealtimeApp() {
   const { handleRestartRequest, SessionOverlays } = useDeviceSession();
-  const [persona, setPersona] = createSignal(false);
+  const [persona, setPersona] = createSignal(window.location.hash === '#persona');
   onMount(() => {
     if (window.location.protocol !== 'https:' || window.location.hash !== '#persona') window.location.hash = '#qwen';
   });
@@ -53,6 +55,10 @@ export default function RealtimeApp() {
               <fieldset class="min-w-0 border-0 m-0 p-0" disabled={!deviceConnected()}>
                 <Show when={!appStatus()?.readonly_reason}
                   fallback={<Banner kind="error" message={t('qwenStorageReadonly')} />}>
+                  <Show when={!persona() && window.location.protocol === 'https:' &&
+                    appStatus()?.qwen_state && appStatus()?.qwen_https === true && deviceConnected()}>
+                    <div class="q-console"><QwenVolume /></div>
+                  </Show>
                   <QwenPage
                     onPersonaChange={setPersona}
                     onRestartRequest={(wifiChange) => void handleRestartRequest({ reloadOnSuccess: true, wifiChange })}

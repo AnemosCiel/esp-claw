@@ -8,10 +8,17 @@ enum { DS_NAME_CAP = 96, DS_JOURNAL_SIZE = 4096, DS_RATE_MS = 250 };
 typedef struct {
     data_kv_guard_t current;
     uint64_t id;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    bool (*file_current)(void *);
+    void *ctx;
+#endif
 } ds_guard_t;
 
 static inline bool ds_active(ds_guard_t guard)
 {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (guard.file_current) return guard.file_current(guard.ctx);
+#endif
     return !guard.current || guard.current(guard.id);
 }
 

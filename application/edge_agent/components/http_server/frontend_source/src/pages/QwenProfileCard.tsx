@@ -6,25 +6,30 @@ import { t, tf, type TKey } from '../i18n';
 import { configGeneration, reloadStatus } from '../state/config';
 
 const fields = Object.keys(profileLimits) as ProfileField[];
-const memories = ['memory1', 'memory2', 'memory3', 'memory4'] as const;
+const memories = import.meta.env.MODE === 'realtime'
+  ? fields.filter((key) => key.startsWith('memory'))
+  : ['memory1', 'memory2', 'memory3', 'memory4'] as const;
 const slots = [1, 2, 3, 0];
 const voices: ProfileVoice[] = ['Momo', 'Cici', 'Tina'];
 const slotName = (slot: number) => slot ? tf('qwenProfileSlot', { slot }) : t('qwenProfileGuest');
 const bytes = (value: string) => new TextEncoder().encode(value).length;
-const limit = (key: ProfileField | ProfileVoice) => key in profileLimits ? profileLimits[key as ProfileField] : 96;
+const limit = (key: ProfileField | ProfileVoice) => key in profileLimits
+  ? profileLimits[key as keyof typeof profileLimits] : 96;
 const valid = (key: ProfileField | ProfileVoice, value: string) =>
   typeof value === 'string' && bytes(value) <= limit(key) &&
   !/[\x00-\x1f\x7f-\x9f\xad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ud800-\udfff\ufeff]/u.test(value);
 
-// Keep DATA revisions above uint32 as decimal strings on both sides of JSON.
+// DATA always uses canonical decimal strings, including zero. NVS uses uint32.
 function validRevision(value: unknown) {
+  if (import.meta.env.MODE === 'realtime') {
+    return typeof value === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= 0xffffffffffffffffn;
+  }
   if (typeof value === 'number') return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
-  if (import.meta.env.MODE !== 'realtime' || typeof value !== 'string' || !/^[1-9][0-9]{9,19}$/.test(value)) return false;
-  const revision = BigInt(value);
-  return revision > 0xffffffffn && revision <= 0xffffffffffffffffn;
+  return false;
 }
 
 function validReply(p: QwenProfile, request: ProfileRequest, active?: number) {
+  if (import.meta.env.MODE === 'realtime' && !p?.styles) return false;
   return p && Object.keys(p).length === fields.length + (p.styles ? 4 : 3) &&
     (p.styles === undefined || (p.styles && Object.keys(p.styles).length === voices.length &&
       voices.every((voice) => valid(voice, p.styles![voice])))) &&
@@ -98,6 +103,8 @@ export const QwenProfileCard: Component<{
       const next: QwenProfile = await response.json();
       if (pending !== controller || generation !== configGeneration()) return;
       if (!validReply(next, request, saved()?.active)) throw new Error();
+      if (import.meta.env.MODE === 'realtime' &&
+          (controller.signal.aborted || BigInt(next.revision) < BigInt(saved()?.revision ?? 0))) throw new Error();
       batch(() => {
         setSaved(next);
         setDraft(next);
@@ -152,6 +159,12 @@ export const QwenProfileCard: Component<{
       voices.some((voice) => saved()?.styles?.[voice] && !record.styles?.[voice]);
     if (erased && !window.confirm(t('qwenProfileErase'))) return;
     if (activate && !window.confirm(tf('qwenProfileConfirm', { slot: slotName(record.slot) }))) return;
+    if (import.meta.env.MODE === 'realtime') {
+      const sourceSlot = saved()!.slot;
+      if (record.slot !== sourceSlot) return;
+      void send({ op: 'save', ...record, sourceSlot, activate });
+      return;
+    }
     void send({ op: 'save', ...record, activate });
   };
 

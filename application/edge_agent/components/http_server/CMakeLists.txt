@@ -72,4 +72,7 @@ idf_component_register(
 # Rebuild the component whenever the bundled UI asset changes on disk.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FRONTEND_DIST_HTML_GZ}")
 
+if(CONFIG_QWEN_REALTIME_ONLY AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE S31_WAVE4=1)
+endif()
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-missing-field-initializers)

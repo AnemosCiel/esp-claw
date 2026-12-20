@@ -177,7 +177,9 @@ export const en = {
   qwenProfileCare: 'Emotional support',
   qwenProfileCareHint: 'For example, “When I feel sad, listen first.” Only feelings or preferences you specify are saved as past context. They say nothing about how you feel now.',
   qwenProfileDuplicate: 'Two memories are the same. Keep just one.',
-  qwenProfileRemember: 'Try saying “请记住我喜欢喝茶” or “请忘记第2条记忆”. The assistant tries to save supported commands when the conversation ends normally. Reload here to check. Casual chat is excluded and full memories are never overwritten automatically.',
+  qwenProfileRemember: import.meta.env.MODE === 'realtime'
+    ? 'Each personal profile holds 10 memories of up to 128 bytes each. Clear and save to delete. Reload after a conversation to check voice edits.'
+    : 'Try saying “请记住我喜欢喝茶” or “请忘记第2条记忆”. The assistant tries to save supported commands when the conversation ends normally. Reload here to check. Casual chat is excluded and full memories are never overwritten automatically.',
   qwenProfileMemory: 'Memory {index}',
   qwenProfileSoul: 'Shared personality notes (all profiles and guests)',
 
@@ -192,7 +194,9 @@ export const en = {
 
   qwenProfileInvalid: 'Use a single line within the byte limit. Remove hidden control characters.',
   qwenProfileBusy: 'Device busy. Try again after the conversation ends.',
-  qwenProfileConflict: 'The profile changed elsewhere. Keep a copy of your edits before reloading.',
+  qwenProfileConflict: import.meta.env.MODE === 'realtime'
+    ? 'The profile changed elsewhere or a conversation is in progress. Copy your edits and reload after the conversation.'
+    : 'The profile changed elsewhere. Keep a copy of your edits before reloading.',
   qwenProfileOld: 'This firmware does not support profiles. Update the firmware to use them.',
   qwenProfileError: 'Could not verify the profile. Check the connection and reload to confirm.',
   qwenCombinedSave: 'Starting below saves both Wi-Fi and voice settings.',

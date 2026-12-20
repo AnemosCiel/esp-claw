@@ -8,3 +8,7 @@ if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME_ONLY)
 else()
     idf_component_register()
 endif()
+
+if(CONFIG_QWEN_REALTIME_ONLY AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE S31_WAVE4=1)
+endif()

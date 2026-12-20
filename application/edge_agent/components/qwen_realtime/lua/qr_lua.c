@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include <stdatomic.h>
+#include "qr_time.h"
+#endif
 #include "lua.h"
 #include "lauxlib.h"
 #include "engine_caps.h"
@@ -209,17 +213,38 @@ static int psram_free(lua_State *L)
     return 1;
 }
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+static atomic_bool clock_synced;
+
+void qr_time_mark_synced(void)
+{
+    atomic_store(&clock_synced, true);
+}
+#endif
+
 static int local_time(lua_State *L)
 {
-    time_t t = time(NULL);
     lua_pushnil(L);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    // A retained RTC value alone cannot confirm synchronization this boot.
+    if (!atomic_load(&clock_synced)) return 1;
+#endif
+    time_t t = time(NULL);
     if (t < 1704067200) return 1; // Same clock-validity threshold as qr_net.
-    t += 8 * 3600;
     struct tm tm;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#ifdef _WIN32
+    if (localtime_s(&tm, &t)) return 1;
+#else
+    if (!localtime_r(&t, &tm)) return 1;
+#endif
+#else
+    t += 8 * 3600;
 #ifdef _WIN32
     if (gmtime_s(&tm, &t)) return 1;
 #else
     if (!gmtime_r(&t, &tm)) return 1;
+#endif
 #endif
     char text[20];
     if (strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &tm) != 19) return 1;

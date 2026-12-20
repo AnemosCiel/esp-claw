@@ -15,7 +15,7 @@ _Static_assert(DATA_CATALOG_PATH >= sizeof("scripts/lib//init.lua") + DATA_SCRIP
 
 bool ds_catalog_path(const char *rel)
 {
-    return ds_public_path(rel) && strcmp(rel, "profile/people.json");
+    return ds_public_path(rel) && strncmp(rel, "profile/", 8);
 }
 
 // Called only after the full relative path has passed the public grammar.

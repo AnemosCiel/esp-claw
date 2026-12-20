@@ -41,6 +41,14 @@ const char *data_status_name(data_status_t status);
 data_status_t data_read(const char *rel, void *buf, size_t cap, size_t *len);
 data_status_t data_write(const char *rel, const void *buf, size_t len,
                          uint64_t revision, bool create_only);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// Synchronous. The DATA owner checks current(ctx) before PREPARE. This
+// callback must not wait or submit store work. Neither callback nor ctx is
+// retained after return. Cancellation cannot undo an issued PREPARE.
+data_status_t data_write_guarded(const char *rel, const void *buf, size_t len,
+                                 uint64_t revision, bool create_only,
+                                 bool (*current)(void *), void *ctx);
+#endif
 data_status_t data_delete(const char *rel, uint64_t revision);
 
 // Independent, monotonic. Only late, explicit data_mark() ends a first-run

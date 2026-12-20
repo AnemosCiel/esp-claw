@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "qr_profile.h"
+#include "qr_profile_memory.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -105,6 +106,66 @@ void qr_profile_excerpt(char *dst, size_t cap, const char *text)
     if (spaces(text) < text + n) memcpy(dst, text, n);
 }
 
+#if QR_PROFILE_DATA && defined(S31_WAVE4) && S31_WAVE4 == 1
+static bool whitespace(unsigned c)
+{
+    return c == ' ' || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+           c == 0x202f || c == 0x205f || c == 0x3000;
+}
+
+// Keep the original wording. Fold spacing, case and full-width ASCII only
+// for credential detection, never to decide whether this is a user intent.
+bool qr_profile_memory_text(const char *text, char out[QR_MEMORY_BYTES + 1])
+{
+    static const char *const credentials[] = {
+        "密码", "密碼", "口令", "密钥", "密鑰", "秘钥", "密匙", "私钥", "验证码", "驗證碼",
+        "授权码", "动态码", "令牌", "助记词", "身份證號", "身份证号", "银行卡号",
+        "password", "passwd", "passphrase", "token", "secret", "bearer", "authorization",
+        "apikey", "accesskey", "privatekey", "sessionid", "cookie=", "pwd=", "pwd:",
+        "key=", "key:", "pin=", "pin:", "pin码", "pin是", "pin为", "sk-", "ghp_", "xoxb-", "ssh-rsa",
+    };
+    if (!valid_line(text, QR_MEMORY_BYTES + 1)) return false;
+    const unsigned char *p = (const unsigned char *)text, *end = p + strlen(text);
+    const unsigned char *first = NULL, *last = NULL;
+    char folded[QR_MEMORY_BYTES + 1];
+    size_t used = 0;
+    while (p < end) {
+        const unsigned char *start = p;
+        unsigned c;
+        if (!next_scalar(&p, end, &c) || c == 0x180e || (c >= 0xfff9 && c <= 0xfffb) ||
+            (c >= 0xe0001 && c <= 0xe007f)) return false;
+        if (whitespace(c)) continue;
+        if (!first) first = start;
+        last = p;
+        if (c >= 0xff01 && c <= 0xff5e) c -= 0xfee0;
+        if (c < 128) {
+            folded[used++] = (char)(c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c);
+        } else {
+            memcpy(folded + used, start, p - start);
+            used += p - start;
+        }
+    }
+    if (!first) return false;
+    folded[used] = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < sizeof(credentials) / sizeof(*credentials); ++i) {
+            if (strstr(folded, credentials[i])) return false;
+        }
+        if (pass == 0) {
+            size_t n = 0;
+            for (size_t i = 0; i < used; ++i) {
+                if (folded[i] != '_' && folded[i] != '-') folded[n++] = folded[i];
+            }
+            folded[n] = 0;
+        }
+    }
+    if (out) {
+        memcpy(out, first, last - first);
+        out[last - first] = 0;
+    }
+    return true;
+}
+#else
 static const char *argument(const char *s)
 {
     s = spaces(s);
@@ -320,3 +381,4 @@ bool qr_profile_apply(qr_profile_t *p, const char *transcript)
     }
     return false;
 }
+#endif

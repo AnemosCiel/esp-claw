@@ -14,16 +14,25 @@ typedef struct {
 // RX owns one PSRAM snapshot from local wake through all WSS retries.
 typedef struct {
     qr_profile_t profile;
+#if !defined(S31_WAVE4) || S31_WAVE4 != 1
     qr_person_t before;
+#endif
     char endpoint[sizeof(((qr_config_t *)0)->ws_url)];
     qr_exchange_t prior;
     qr_exchange_t pending;
     bool collecting;
     bool loaded;
+#if !defined(S31_WAVE4) || S31_WAVE4 != 1
     bool staged;
     bool dirty;
+#endif
 } qr_persona_t;
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// RX supplies the verified same-slot snapshot, including after cancellation.
+// No I/O or cache mutation while audio may still borrow the greeting.
+void qr_persona_refresh(qr_persona_t *p, const qr_profile_t *verified);
+#endif
 void qr_persona_open(qr_persona_t *p, const qr_config_t *cfg);
 bool qr_persona_prepare(qr_persona_t *p,
 #if defined(S31_WAVE3) && S31_WAVE3 == 1

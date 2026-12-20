@@ -65,7 +65,7 @@ esp_err_t http_server_parse_json_body(httpd_req_t *req, cJSON **out_root)
         return ESP_ERR_NO_MEM;
     }
 
-    int received = 0;
+    size_t received = 0;
     while (received < req->content_len) {
         int ret = httpd_req_recv(req, body + received, req->content_len - received);
         if (ret <= 0) {

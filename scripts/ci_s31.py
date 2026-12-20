@@ -37,6 +37,8 @@ STORE = COMPONENTS / "data_store"
 S31_JSON = COMPONENTS / "s31_json"
 WAVE2 = ROOT / "tests/s31_wave2"
 WAVE3 = ROOT / "tests/s31_wave3"
+WAVE4 = ROOT / "tests/s31_wave4"
+WAVE4_SUITES = ("memory", "voice", "volume", "audio", "light", "fir", "http", "persona", "time", "integration")
 # Directory -> exact tally label. Keep Wave 2 store coverage alongside Wave 3 recovery.
 WAVE3_SUITES = {
     "manifest": "manifest", "commands": "commands", "usb": "usb", "runtime": "wave3_runtime",
@@ -65,6 +67,8 @@ TABLE_SHA256 = "46a6c00b7e1e00a9880e2c0dc458da5f1c33fe62d13ae838dfb8f944fa431024
 BASELINE = dict(commit="9a4a5151", app_bytes=5133984, diram_bytes=182760, flash_images_bytes=10974304)
 WAVE1_BASE = dict(commit="a28d53ab", app_bytes=3927952, diram_bytes=111760)
 WAVE2_BASE = dict(commit="7ef381a3", app_bytes=3955104, diram_bytes=117978)
+WAVE3_BASE = dict(commit="d23dd70f", app_bytes=3983248, diram_bytes=120932)
+COMPAT_FREE = 4352
 INSTALL_IMAGES = {"0x2000": "bootloader/bootloader.bin", "0x9000": "partition_table/partition-table.bin",
                   "0x10000": "ota_data_initial.bin", "0x20000": "edge_agent.bin"}
 VERSION = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -386,6 +390,7 @@ def host():
     require(counts["engine_no_twdt"] >= 5, "Incomplete engine TWDT startup fault coverage")
     wave2_host(cc, env, counts)
     wave3_host(env, counts)
+    wave4_host(env, counts)
     REPORT["host_checks_passed"] = sum(counts.values())
 
 
@@ -450,6 +455,135 @@ def wave3_host(env, counts):
         passed = {key: value for key, value in counts.items() if key.startswith("wave3_")}
         require(passed.keys() == {"wave3_" + name for name in WAVE3_SUITES}, "Incomplete Wave 3 results")
         entry.update(summary=f"{len(passed)}/{len(WAVE3_SUITES)} suites PASS", checks_passed=sum(passed.values()))
+
+
+def wave4_host(env, counts):
+    with step("verify_wave4_suites") as entry:
+        legacy = set(("audio cache light lua skills script_store config profile app_config service net greeting "
+                      "config_api ack render_ack lua_cli engine engine_no_twdt board profile_compat wave2_store "
+                      "wave2_mount wave2_json wave2_runtime wave2_voice wave2_seed").split())
+        legacy.update("wave3_" + name for name in WAVE3_SUITES)
+        require(legacy <= counts.keys(), f"Missing earlier Host suites: {sorted(legacy - counts.keys())}")
+        found = {p.parent.name for p in WAVE4.glob("*/run.py") if p.is_file()}
+        expected = set(WAVE4_SUITES)
+        require(found == expected, f"Wave 4 runners missing={sorted(expected - found)}, "
+                f"unregistered={sorted(found - expected)}")
+        entry.update(suites=list(WAVE4_SUITES), suite_count=len(found), earlier_suite_count=len(counts))
+    evidence = REPORT["wave4_suites"] = {}
+    for name in WAVE4_SUITES:
+        key = "wave4_" + name
+        runner = WAVE4 / name / "run.py"
+        cmd = [PY, "-B", runner]
+        if name == "integration":
+            output = CI / "wave4-integration"
+            prepare_output_dir(output)
+            (output / "report.json").unlink(missing_ok=True)
+            cmd.extend(["--out", output])
+        result = run("test_" + key, cmd, env=env)
+        with step("verify_" + key) as entry:
+            # FIR also replays the original cache tests. Never count those lines twice.
+            labels = re.findall(r"(?m)^[ \t]*([a-zA-Z_]\w*4)[ \t]*:", result)
+            require(labels == [name + "4"], f"Missing or conflicting Wave 4 labels in {key}: {labels}")
+            require(not re.search(r"\bSKIP(?:PED)?\b", result, re.I), f"Skipped check in {key}")
+            count = host_tally(name + "4", result)
+            if name == "integration":
+                verify_wave4_integration(output, count)
+            counts[key] = entry["checks_passed"] = count
+            evidence[name] = dict(checks_passed=count, runner=artifact(runner),
+                                  log=artifact(LOGS / f"test_{key}.log"))
+    with step("wave4_summary") as entry:
+        require(evidence.keys() == expected, "Incomplete Wave 4 results")
+        entry.update(summary=f"{len(evidence)}/{len(expected)} suites PASS",
+                     checks_passed=sum(item["checks_passed"] for item in evidence.values()))
+
+
+def verify_wave4_integration(output, count):
+    path = output / "report.json"
+    report = read(path)
+    checks = report["checks"]
+    require(report["suite"] == "integration4" and report["ok"] is True
+            and type(report["passed"]) is int and type(report["total"]) is int
+            and isinstance(checks, list) and report["passed"] == report["total"] == len(checks) == count
+            and all(isinstance(name, str) and name.strip() for name in checks) and len(set(checks)) == count,
+            "Wave 4 integration evidence disagrees with PASS tally")
+    evidence = report["evidence"]
+    counters = ("erases", "writes", "programmed", "syncs")
+    files = ("people_sha256", "volume_sha256")
+
+    # The runner records cold/recovery as operations and keeps the
+    # scenario-specific labels in the assertion list.
+    labels = set(checks)
+
+    def boot(row, name, previous=None, *, label=None, readonly=False, snapshot=True):
+        label = label or name
+        require(f"{label} full NOR input and output" in labels, f"Missing Wave 4 boot label: {label}")
+        require(row["name"] == name, f"Missing Wave 4 boot: {name}")
+        for field in ("before", "after", *(files if snapshot else ())):
+            require(isinstance(row[field], str) and re.fullmatch("[0-9a-f]{64}", row[field]),
+                    f"Invalid Wave 4 {name} {field} digest")
+        require(previous is None or row["before"] == previous, f"Broken Wave 4 media chain at {name}")
+        require(all(type(row[k]) is int and row[k] >= 0 for k in counters), f"Invalid media counters at {name}")
+        if readonly:
+            require(f"{label} zero writes and unchanged SHA256" in labels
+                    and row["before"] == row["after"] and not any(row[k] for k in counters),
+                    f"Unexpected Wave 4 media activity at {name}")
+        return row["after"]
+
+    boots, cuts, faults = (evidence[key] for key in ("boots", "cuts", "faults"))
+    require(all(isinstance(rows, list) and rows for rows in (boots, cuts, faults)),
+            "Missing Wave 4 boot, cut or fault evidence")
+    sequence = ("populate", "read-1", "read-2", "read-3", "edit-tenth", "read-tenth", "stale-revision",
+                "wrong-source", "activate-0", "guest", "activate-3", "reject", "cancel", "cold")
+    previous = evidence["factory"]
+    require(len(boots) == len(sequence) and previous and previous != evidence["final"],
+            "Incomplete Wave 4 boot sequence")
+    for index, (row, name) in enumerate(zip(boots, sequence)):
+        readonly = name not in ("populate", "edit-tenth", "activate-0", "activate-3", "cancel")
+        previous = boot(row, name, previous, readonly=readonly)
+        if readonly or name == "cancel":
+            require(all(row[k] == boots[index - 1][k] for k in files), f"Unexpected file mutation at {name}")
+        else:
+            require(row["before"] != previous and row["syncs"] > 0, f"Missing durable write at {name}")
+    require(previous == evidence["final"], "Wave 4 final NOR digest mismatch")
+
+    # Compare both files to independent successful writes from the same NOR
+    # image. A consistent SHA chain alone could still accept a mixed snapshot.
+    controls = evidence["controls"]
+    require(controls.keys() == {"people", "volume"}, "Missing Wave 4 write controls")
+    for target, (write, confirm) in controls.items():
+        updated = boot(write, target, previous)
+        boot(confirm, "cold", updated, label=target + "-confirmed", readonly=True)
+        require(updated != previous and write["syncs"] == 3
+                and all(write[k] == confirm[k] and (write[k] != boots[-1][k]) == (k == target + "_sha256")
+                        for k in files), f"Invalid independent {target} write")
+    old = {"before_data", "after_data", "prepare_torn"}
+    new = {"prepare_sync", "after_prepare", "after_backup", "after_publish", "after_verify",
+           "commit_torn", "commit_sync", "after_commit", "after_cleanup"}
+    remaining = {(target, stage) for target in controls for stage in old | new}
+    for case in cuts:
+        target, stage = case["target"], case["stage"]
+        require((target, stage) in remaining, f"Unknown or repeated Wave 4 cut: {target}/{stage}")
+        remaining.remove((target, stage))
+        prefix = f"{target}-{stage}"
+        cut, recovery, cold = (case[key] for key in ("cut", "recovery", "cold"))
+        after = boot(cut, prefix, previous, snapshot=False)
+        after = boot(recovery, "recovery", after, label=prefix + "-recovery")
+        boot(cold, "cold", after, label=prefix + "-cold", readonly=True)
+        expected = boots[-1] if stage in old else controls[target][0]
+        require((stage == "before_data" or cut["syncs"] > 0)
+                and case["expected"] == ("old" if stage in old else "new")
+                and all(cold[k] == recovery[k] == expected[k] for k in files),
+                f"Incorrect Wave 4 recovery snapshot at {prefix}")
+    require(not remaining, f"Missing Wave 4 cuts: {sorted(remaining)}")
+    reasons = {"blank": "storage_invalid_or_uninitialized", "profile_missing_journal": "profile_missing_journal",
+               "journal_corrupt": "journal_corrupt"}
+    for row in faults:
+        name = row["name"]
+        require(name in reasons and row["reason"] == reasons[name], f"Incorrect Wave 4 fault: {name}")
+        del reasons[name]
+        boot(row, name, readonly=True, snapshot=False)
+    require(not reasons, f"Missing Wave 4 faults: {sorted(reasons)}")
+    REPORT["wave4_integration"] = dict(report=artifact(path), checks_passed=count, evidence=evidence)
 
 
 def verify_wave3_faults(faults):
@@ -689,10 +823,11 @@ def verify_board_defaults(config):
         "LWIP_TCP_WND_DEFAULT": 17280,
         "LWIP_TCP_SND_BUF_DEFAULT": 17280,
         "LWIP_TCP_RECVMBOX_SIZE": 14,
+        "LWIP_SNTP_MAX_SERVERS": 2,
     }
     if not COMPAT:
         settings.update(SPI_FLASH_SUSPEND_TSUS_VAL_US=50, SPI_FLASH_SUSPEND_TRS_VAL_US=50,
-                        WL_SECTOR_SIZE=4096)
+                        WL_SECTOR_SIZE=4096, QR_PLAYBACK_GAIN_PERCENT=35)
     missing.extend(f"CONFIG_{key}={value} (got {config.get(key)})"
                    for key, value in settings.items() if config.get(key) != value)
     if config.get("ESP_BOARD_NAME") != BOARD:
@@ -813,14 +948,74 @@ def verify_embedded_wake(app_path):
                                    uncompressed_sha256=hashlib.sha256(raw).hexdigest(), files=hashes)
 
 
-def verify_compile_commands():
+def verify_wave4_build(objects, symbols, commands):
+    # Check allocated code, not just archives, discarded sections or cross references.
+    dedicated = {QR / "config/qr_memory.c", QR / "config/qr_volume.c", QR / "net/qr_tool_action.c",
+                 QR / "qr_indicator.c", *QR.glob("qr_indicator*.c")}
+    wave_objects = {("qwen_realtime", src.name + ".obj") for src in dedicated}
+    wave_symbols = {"qr_memory_id", "qr_memory_mutate", "qr_persona_refresh", "qr_action_parse", "qr_action_run",
+                    "qr_volume_init", "qr_volume_get", "qr_volume_set_guarded", "qr_volume_poll",
+                    "qr_indicator_start", "qr_indicator_network", "qr_indicator_voice", "qr_indicator_wake",
+                    "qr_light_transmit", "qr_time_mark_synced"}
+    required = wave_symbols | {"esp_netif_sntp_init", "esp_netif_sntp_start"}
+    checks = REPORT["runtime"]["wave4"] = dict(enabled=not COMPAT, symbols=sorted(symbols & required),
+                                               objects=sorted(obj for _, obj in objects & wave_objects))
+    if COMPAT:
+        require(not objects & wave_objects and not symbols & wave_symbols, "Wave 4 linked in compat firmware")
+    else:
+        wave_objects.update(("qwen_realtime", name + ".c.obj") for name in
+                            ("qr_audio", "qr_audio_dsp", "qr_cache", "qr_greeting", "qr_light", "qr_net"))
+        require(wave_objects <= objects, f"Missing Wave 4 objects: {sorted(wave_objects - objects)}")
+        require(required <= symbols, f"Missing Wave 4 entry points: {sorted(required - symbols)}")
+        require(not any(c == "cap_files" or obj == "http_server_files_api.c.obj" for c, obj in objects),
+                "Dormant file APIs linked in realtime firmware")
+
+    main = APP / "main"
+    http = COMPONENTS / "http_server"
+    consumers = {root.name for root in (main, QR, http, STORE)}
+    expected = {main / ("main.c" if COMPAT else "realtime_main.c"), QR / "qwen_realtime.c",
+                http / "http_server_qwen_api.c"}
+    if not COMPAT:
+        expected.update(dedicated | {STORE / "data_store.c", QR / "lua/qr_lua.c"})
+    compiled = set()
+    for entry in commands:
+        src = Path(entry["directory"]) / entry["file"]
+        if src.suffix != ".c":
+            continue
+        cmd = entry["command"].replace("\\", "/")
+        # main also owns claw_paths.c outside its source directory.
+        target = Path(entry["output"]).parts
+        owner = target[1] if len(target) > 1 and target[0] == "esp-idf" else None
+        require(COMPAT or owner != "cap_files", "cap_files compiled in realtime firmware")
+        if owner not in consumers and "S31_WAVE4" not in cmd:
+            continue
+        flags = re.findall(r'(?<!\S)(-[DU]\s*S31_WAVE4(?:=[^\s"]*)?)(?=\s|"|$)', cmd)
+        enabled = owner in consumers and not COMPAT
+        require(flags == (["-DS31_WAVE4=1"] if enabled else []), f"Wrong S31_WAVE4 flags: {src} {flags}")
+        if owner not in consumers:
+            continue
+        compiled.add(src)
+        if enabled and owner != STORE.name:
+            for directory in ("include", "config"):
+                path = re.escape((QR / directory).as_posix())
+                require(re.search(rf'(?:^|\s)-I\s*"?{path}"?(?=\s|$)', cmd, re.I),
+                        f"Missing Qwen {directory} include path for {src}")
+    checks.update(compiled_units=len(compiled), dedicated_units=sorted(src.name for src in compiled & dedicated))
+    require(expected <= compiled, f"Missing compile commands: {sorted(map(str, expected - compiled))}")
+    if COMPAT:
+        require(not compiled & dedicated, "Wave 4 sources compiled in compat firmware")
+    else:
+        require(http / "http_server_files_api.c" not in compiled, "Files API compiled in realtime firmware")
+
+
+def verify_compile_commands(commands):
     # The managed library exports LUA_32BITS publicly. Check each consumer,
     # including sources added after this list of mandatory units was written.
     database = BUILD / "compile_commands.json"
     expected = {LUA / f"{unit}.c" for unit in LUA_UNITS} | {QR / "lua/qr_lua.c"}
     expected.update(src for directory in ENGINE_DIRS for src in (ENGINE / directory).glob("*.c"))
     checked, invalid, board = set(), [], set()
-    for entry in read(database):
+    for entry in commands:
         source = Path(entry["directory"]) / entry["file"]
         if source.suffix != ".c":
             continue
@@ -874,11 +1069,14 @@ def verify_runtime():
     # The compat secondary VFS also pulls in helpers from usb_serial_jtag.c.
     # Check actual driver entry points, not just the presence of its archive.
     driver = {"usb_serial_jtag_driver_install", "usb_serial_jtag_read_bytes", "usb_serial_jtag_write_bytes"}
-    present = {name for addr, name in re.findall(
-        r"(?m)^[ \t]+0x([0-9a-f]+)[ \t]+(usb_serial_jtag_\w+)[ \t]*$", sections)
-        if name in driver and any(lo <= int(addr, 16) < hi for lo, hi in regions)}
+    symbols = {name for addr, name in re.findall(
+        r"(?m)^[ \t]+0x([0-9a-f]+)[ \t]+((?:usb_serial_jtag_|qr_|esp_netif_sntp_)\w+)[ \t]*$", sections)
+        if any(lo <= int(addr, 16) < hi for lo, hi in regions)}
+    present = symbols & driver
     REPORT["runtime"] = dict(profile=PROFILE, linked_components=linked, usb_driver_symbols=sorted(present),
                              http_objects=http_objects, legacy_code=legacy)
+    commands = read(BUILD / "compile_commands.json")
+    verify_wave4_build(objects, symbols, commands)
     skill_objects = {("qwen_realtime", name) for name in
                      ("qr_lua.c.obj", "qr_skills.c.obj", "qr_script_store.c.obj")}
     if COMPAT:
@@ -911,7 +1109,7 @@ def verify_runtime():
         require(present == driver, f"Missing native USB driver entry points: {sorted(driver - present)}")
         for obj in ("qr_transport.c.obj", "qr_voice_job.c.obj"):
             require(("qwen_realtime", obj) in objects, f"Missing realtime network object: {obj}")
-        verify_compile_commands()
+        verify_compile_commands(commands)
     require("http_server_qwen_api.c.obj" in http_objects, "Missing realtime provisioning")
     for obj in ("qr_protocol.c.obj", "qr_update.c.obj", "qr_persona.c.obj", "qr_profile.c.obj", "qr_profile_nvs.c.obj"):
         require(("qwen_realtime", obj) in objects, f"Missing realtime dialogue object: {obj}")
@@ -1084,6 +1282,8 @@ def resource_budget(flash_bytes):
             delta_from_wave1={k: metrics[k] - WAVE1_BASE[k] for k in ("app_bytes", "diram_bytes")},
             wave2_reference=WAVE2_BASE,
             delta_from_wave2={k: metrics[k] - WAVE2_BASE[k] for k in ("app_bytes", "diram_bytes")},
+            wave3_reference=WAVE3_BASE,
+            delta_from_wave3={k: metrics[k] - WAVE3_BASE[k] for k in ("app_bytes", "diram_bytes")},
             room_to_85_bytes=app["partition_bytes"] * 85 // 100 - metrics["app_bytes"])
         if warning:
             print(f"WARNING: ota_0 at {REPORT['resource_budget']['app_slot_percent']}% (threshold 80%)")
@@ -1091,6 +1291,10 @@ def resource_budget(flash_bytes):
         require(metrics["diram_bytes"] <= limit, f"Realtime DIRAM {metrics['diram_bytes']} exceeds {limit} B")
         require(total < BASELINE["flash_images_bytes"], "No total image saving over full firmware")
         require(metrics["diram_bytes"] <= BASELINE["diram_bytes"], "Static DIRAM exceeds full firmware")
+    else:
+        free = app["partition_bytes"] - metrics["app_bytes"]
+        REPORT["resource_budget"].update(min_free_bytes=COMPAT_FREE, free_bytes=free)
+        require(free >= COMPAT_FREE, f"Compat OTA headroom {free} B below {COMPAT_FREE} B")
 
 
 def inspect_build():

@@ -7,6 +7,13 @@
 #include "s31_json.h"
 #include "wifi_manager.h"
 
+#if CONFIG_QWEN_REALTIME_ONLY && defined(S31_WAVE4) && S31_WAVE4 == 1
+#define QWEN_HTTP_W4 1
+#include "qr_volume.h"
+#else
+#define QWEN_HTTP_W4 0
+#endif
+
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdatomic.h>
@@ -176,7 +183,7 @@ static cJSON *receive_settings(httpd_req_t *req, size_t max_size, unsigned max_d
         }
         offset += (size_t)n;
     }
-    /* Only slot and revision use JSON numbers. Reject rounded fractions
+    /* Only unsigned integer literals are used. Reject rounded fractions
      * and exponents before conversion. Field types are checked by the route. */
     cJSON *root = offset == req->content_len ?
                   s31_json_parse_uint(buf, offset, max_size, max_depth, 24, NULL) : NULL;
@@ -403,11 +410,22 @@ static bool scan_allowed(void)
            (status.ap_active || status.wifi_connected) && service_idle();
 }
 
+#if QWEN_HTTP_W4
+/* 2024 payload bytes (240 + 120 + 96 + 3*96 + 10*128) at six wire
+ * bytes each for JSON Unicode escapes, plus escaped keys and envelope. */
+enum { PAGE_MEMORIES = 10, PROFILE_BODY_LIMIT = 16 * 1024 };
+_Static_assert(PAGE_MEMORIES == QR_MEMORY_COUNT, "Expose every DATA position");
+static const char *const memory_keys[PAGE_MEMORIES] = {
+    "memory1", "memory2", "memory3", "memory4", "memory5",
+    "memory6", "memory7", "memory8", "memory9", "memory10"
+};
+#else
 /* The shipped page edits four fields. Overlay them on the loaded revision
  * so a legacy save cannot clear or disclose the other six DATA entries. */
-enum { PAGE_MEMORIES = 4 };
+enum { PAGE_MEMORIES = 4, PROFILE_BODY_LIMIT = 2816 };
 _Static_assert(PAGE_MEMORIES <= QR_MEMORY_COUNT, "Legacy form requires four memories");
 static const char *const memory_keys[PAGE_MEMORIES] = {"memory1", "memory2", "memory3", "memory4"};
+#endif
 
 static bool unsigned_field(const cJSON *item, uint32_t max)
 {
@@ -427,7 +445,7 @@ static bool person_field(cJSON *body, const char *key, char *field, size_t size)
     return value && !*value;
 }
 
-static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned slot)
+static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned slot, unsigned memories)
 {
     const cJSON *revision = cJSON_GetObjectItemCaseSensitive(body, "revision");
     const cJSON *activate = cJSON_GetObjectItemCaseSensitive(body, "activate");
@@ -438,12 +456,22 @@ static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned
         /* QRP1 revisions fit in uint32_t. Never round a DATA revision
          * through a JSON double or accept a prefix of its decimal string. */
         const char *rev = cJSON_GetStringValue(revision);
+#if QWEN_HTTP_W4
+        if (!rev || !*rev || (rev[0] == '0' && rev[1]) || rev[strspn(rev, "0123456789")] ||
+            strlen(rev) > 20 || (strlen(rev) == 20 && strcmp(rev, "18446744073709551615") > 0)) {
+            return QR_PROFILE_INVALID;
+        }
+        char current[21];
+        snprintf(current, sizeof(current), "%" PRIu64, p->revision);
+        if (strcmp(rev, current)) return QR_PROFILE_CONFLICT;
+#else
         if (!rev || *rev < '1' || *rev > '9' || strlen(rev) > 20 ||
             rev[strspn(rev, "0123456789")]) return QR_PROFILE_INVALID;
         uint64_t stored = p->revision;
         char current[21];
         snprintf(current, sizeof(current), "%" PRIu64, stored);
         if (stored <= UINT32_MAX || strcmp(rev, current)) return QR_PROFILE_CONFLICT;
+#endif
     }
     /* Older clients submit only soul and person fields. The optional object
      * replaces all three supplements together, including explicit clears. */
@@ -464,7 +492,7 @@ static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned
         !person_field(body, "care", person ? person->care : NULL, sizeof(person->care))) {
         return QR_PROFILE_INVALID;
     }
-    for (unsigned i = 0; i < PAGE_MEMORIES; ++i) {
+    for (unsigned i = 0; i < memories; ++i) {
         if (!person_field(body, memory_keys[i], person ? person->memories[i] : NULL, sizeof(person->memories[i]))) {
             return QR_PROFILE_INVALID;
         }
@@ -486,8 +514,12 @@ static cJSON *profile_reply(const qr_profile_t *p, unsigned slot)
     snprintf(revision, sizeof(revision), "%" PRIu64, stored);
     bool ok = reply && cJSON_AddNumberToObject(reply, "slot", slot) &&
               cJSON_AddNumberToObject(reply, "active", p->active) &&
+#if QWEN_HTTP_W4
+              cJSON_AddStringToObject(reply, "revision", revision) &&
+#else
               (stored <= UINT32_MAX ? cJSON_AddNumberToObject(reply, "revision", stored) :
                                       cJSON_AddStringToObject(reply, "revision", revision)) &&
+#endif
               cJSON_AddStringToObject(reply, "soul", p->soul) &&
               cJSON_AddStringToObject(reply, "relation", person ? person->relation : "") &&
               cJSON_AddStringToObject(reply, "care", person ? person->care : "");
@@ -506,9 +538,7 @@ static cJSON *profile_reply(const qr_profile_t *p, unsigned slot)
 
 static esp_err_t profile_handler(httpd_req_t *req)
 {
-    /* Accommodate all four 128-byte values, doubled visible escapes,
-     * and a decimal uint64 revision with its enclosing quotes. */
-    cJSON *body = receive_settings(req, 2816, 2);
+    cJSON *body = receive_settings(req, PROFILE_BODY_LIMIT, 2);
     if (!cJSON_IsObject(body)) {
         free_settings(body);
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid profile request");
@@ -517,10 +547,23 @@ static esp_err_t profile_handler(httpd_req_t *req)
     const cJSON *index = cJSON_GetObjectItemCaseSensitive(body, "slot");
     const cJSON *styles = cJSON_GetObjectItemCaseSensitive(body, "styles");
     bool save = op && !strcmp(op, "save");
+    int memories = PAGE_MEMORIES;
+    int fields = 7 + !!styles;
+#if QWEN_HTTP_W4
+    const cJSON *source = cJSON_GetObjectItemCaseSensitive(body, "sourceSlot");
+    fields += !!source;
+    /* Only the legacy four-position form can omit the loaded slot.
+     * Always overlay it on the current snapshot, preserving slots 5..10. */
+    if (cJSON_GetArraySize(body) == fields + 4) memories = 4;
+    if (save && (source || memories == PAGE_MEMORIES) && !unsigned_field(source, QR_PROFILE_COUNT)) {
+        free_settings(body);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid source slot");
+    }
+#endif
     /* Requiring every field and the exact count also rejects duplicate keys. */
     if (!op || (!save && strcmp(op, "read")) ||
         ((save || index) && !unsigned_field(index, QR_PROFILE_COUNT)) ||
-        cJSON_GetArraySize(body) != (save ? 7 + PAGE_MEMORIES + !!styles : (index ? 2 : 1))) {
+        cJSON_GetArraySize(body) != (save ? fields + memories : (index ? 2 : 1))) {
         free_settings(body);
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid profile request");
     }
@@ -530,7 +573,10 @@ static esp_err_t profile_handler(httpd_req_t *req)
     if (result == QR_PROFILE_OK) {
         unsigned slot = index ? (unsigned)index->valuedouble : p->active;
         if (!qr_profile_valid(p)) result = QR_PROFILE_ERROR;
-        else if (save) result = update_profile(body, p, slot);
+#if QWEN_HTTP_W4
+        else if (save && source && source->valuedouble != slot) result = QR_PROFILE_CONFLICT;
+#endif
+        else if (save) result = update_profile(body, p, slot, memories);
         if (result == QR_PROFILE_OK) reply = profile_reply(p, slot);
     }
     free_settings(body);
@@ -542,11 +588,46 @@ static esp_err_t profile_handler(httpd_req_t *req)
     if (result == QR_PROFILE_INVALID) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid profile");
     if (result == QR_PROFILE_BUSY || result == QR_PROFILE_CONFLICT) {
         httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+#if QWEN_HTTP_W4
+        httpd_resp_set_status(req, "409 Conflict");
+#else
         httpd_resp_set_status(req, result == QR_PROFILE_BUSY ? "503 Service Unavailable" : "409 Conflict");
+#endif
         return httpd_resp_send(req, NULL, 0);
     }
     return httpd_resp_send_500(req);
 }
+
+#if QWEN_HTTP_W4
+static esp_err_t volume_handler(httpd_req_t *req)
+{
+    if (req->method == HTTP_POST) {
+        cJSON *body = receive_settings(req, 256, 1);
+        const cJSON *level = cJSON_GetObjectItemCaseSensitive(body, "level");
+        const cJSON *muted = cJSON_GetObjectItemCaseSensitive(body, "muted");
+        if (!cJSON_IsObject(body) || (!level && !muted) || cJSON_GetArraySize(body) != !!level + !!muted ||
+            (level && !unsigned_field(level, 100)) || (muted && !cJSON_IsBool(muted))) {
+            free_settings(body);
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid volume");
+        }
+        int next_level = level ? (int)level->valuedouble : -1;
+        int next_muted = muted ? cJSON_IsTrue(muted) : -1;
+        free_settings(body);
+        if (!qr_volume_set_guarded(next_level, next_muted, NULL, NULL)) return httpd_resp_send_500(req);
+    } else if (req->content_len) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unexpected body");
+    }
+    qr_volume_state_t state = qr_volume_get();
+    cJSON *reply = cJSON_CreateObject();
+    if (!reply || !cJSON_AddNumberToObject(reply, "level", state.level) ||
+        !cJSON_AddBoolToObject(reply, "muted", state.muted) ||
+        !cJSON_AddBoolToObject(reply, "saved", state.saved)) {
+        cJSON_Delete(reply);
+        return httpd_resp_send_500(req);
+    }
+    return http_server_send_json_response(req, reply);
+}
+#endif
 
 static esp_err_t wifi_scan_handler(httpd_req_t *req)
 {
@@ -616,5 +697,15 @@ esp_err_t http_server_register_qwen_routes(httpd_handle_t server)
     }
     route.uri = "/api/qwen/profile";
     route.handler = profile_handler;
+#if QWEN_HTTP_W4
+    err = httpd_register_uri_handler(server, &route);
+    if (err != ESP_OK) return err;
+    route.uri = "/api/qwen/volume";
+    route.handler = volume_handler;
+    route.method = HTTP_GET;
+    err = httpd_register_uri_handler(server, &route);
+    if (err != ESP_OK) return err;
+    route.method = HTTP_POST;
+#endif
     return httpd_register_uri_handler(server, &route);
 }

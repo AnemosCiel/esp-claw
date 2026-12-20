@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include "qr_tool_action.h"
+#endif
 #ifdef QR_SCRIPT_SKILLS
 #include "qr_skills.h"
 #endif
@@ -46,7 +49,15 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
 
 typedef struct {
     char id[QR_ID_CAP];
-    enum { QR_REJECT, QR_LIGHT, QR_END, QR_SKILL } kind;
+    enum { QR_REJECT, QR_LIGHT, QR_END, QR_SKILL,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+           QR_ACTION,
+#endif
+    } kind;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    qr_tool_action_t action;
+    bool in_output;
+#endif
     uint8_t red, green, blue;
 #ifdef QR_SCRIPT_SKILLS
     qr_skill_call_t skill;
@@ -83,6 +94,13 @@ typedef struct {
     unsigned next_speech;
     uint32_t speech_history[256];
     bool speech_only;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    qr_action_history_t *history; // Borrowed from the wake. NULL for prefetch.
+    qr_action_grant_t grant;
+    unsigned sealed_count; // RX retains calls[] to check retries after response.done.
+    bool ambiguous_batch;
+    int64_t action_deadline_us;
+#endif
     bool active;
     bool audio_finished;
     bool has_audio;
@@ -145,6 +163,9 @@ typedef struct {
     qr_call_t calls[QR_CALL_LIMIT];
     unsigned count;
     bool authorized;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    qr_action_grant_t grant;
+#endif
 } qr_tool_batch_t;
 
 #ifdef QR_SCRIPT_SKILLS

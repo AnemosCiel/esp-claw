@@ -15,6 +15,10 @@
 
 typedef struct {
     qr_tool_batch_t batch;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    qr_profile_t profile;
+    bool updated;
+#endif
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     skill_snapshot_t *snapshot;
     unsigned running; // Only the serial VM worker and its synchronous guard.
@@ -29,6 +33,9 @@ struct qr_voice_job {
     qr_voice_lane_t *lane;
     atomic_uint refs;
     atomic_int state;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    atomic_bool revoked;
+#endif
     uint32_t epoch;
     int64_t deadline_us;
     int64_t resume_us;
@@ -47,6 +54,10 @@ void qr_voice_init(qr_voice_lane_t *lane, const atomic_int *fault, const atomic_
     lane->fault = fault;
     lane->packets = packets;
     lane->now_us = now_us;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    lane->persona = NULL;
+    lane->reload_profile = false;
+#endif
 }
 
 uint32_t qr_voice_epoch(void)
@@ -73,6 +84,70 @@ static bool current(const qr_voice_job_t *job)
     return lane->now_us() < job->deadline_us && valid_epoch(job->epoch) &&
            atomic_load(lane->fault) == NET_OK && atomic_load(&lane->active) == job;
 }
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// RX display only. A physical clip takes precedence over the network.
+// Never treat synthetic cache traffic as a foreground user turn.
+qr_indicator_voice_t qr_voice_indicator(const qr_session_t *s, bool ready,
+                                        bool refreshing, bool playing, int64_t now_us)
+{
+    if (playing) return QR_IND_SPEAKING;
+    if (!s->history) return QR_IND_IDLE; // Boot prefetch has no live wake.
+    if (s->speaking || refreshing || s->silent_wake) return QR_IND_LISTENING;
+    if (!ready) return QR_IND_CONNECTING;
+
+    // VAD alone cannot hold blue past the 30 s inactivity limit.
+    // Tool processing and continuation have their own bounded lifetimes.
+    bool waiting = s->user_turn && now_us < s->action_deadline_us;
+    bool answering = s->active && (s->tools_allowed || s->speech_only || s->followup.tool_reply) &&
+                     (!s->audio_finished || s->call_count);
+    bool tools = (s->tools_allowed && s->turn_completed && s->call_count) || s->voice_pending;
+    return waiting || answering || tools || s->awaiting_reply ? QR_IND_CONNECTING : QR_IND_LISTENING;
+}
+
+void qr_voice_bind(qr_voice_lane_t *lane, qr_session_t *s, qr_action_history_t *history,
+                   qr_persona_t *persona)
+{
+    lane->persona = persona;
+    s->history = history;
+    s->grant = (qr_action_grant_t){0};
+    if (persona && persona->loaded) {
+        s->grant.slot = persona->profile.active;
+        s->grant.revision = persona->profile.revision;
+    }
+}
+
+void qr_voice_observe(qr_voice_lane_t *lane, const qr_session_t *s)
+{
+    qr_voice_job_t *job = atomic_load(&lane->active);
+    if (job && !s->grant.authorized) atomic_store(&job->revoked, true);
+}
+
+void qr_voice_reload(qr_voice_lane_t *lane, const qr_config_t *cfg)
+{
+    if (!lane->reload_profile) return;
+    lane->reload_profile = false;
+    qr_persona_t *p = lane->persona;
+    if (!p || !p->loaded) return;
+    // A cancelled worker can already be past PREPARE. A busy read, new
+    // endpoint or changed slot must degrade to guest for this wake.
+    uint8_t slot = p->profile.active;
+    if (strcmp(p->endpoint, cfg->ws_url)) {
+        qr_persona_close(p);
+        return;
+    }
+    qr_persona_open(p, cfg);
+    if (p->profile.active != slot) qr_persona_close(p);
+}
+
+// Also runs on the DATA owner immediately before durable intent. Do not
+// consult worker TLS from that task, or borrow RX's session/profile.
+static bool action_current(void *ctx)
+{
+    const qr_voice_job_t *job = ctx;
+    return !atomic_load(job->lane->packets) && !atomic_load(&job->revoked) && current(job);
+}
+#endif
 
 static void release(qr_voice_job_t *job)
 {
@@ -130,8 +205,17 @@ static void execute(void *ctx, uint32_t epoch)
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
         p->running = i;
 #endif
-        job->light_ok &= qr_tool_run(&p->batch.calls[i], p->batch.authorized,
-                                     guarded_light, p->results[i]);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (p->batch.calls[i].kind == QR_ACTION) {
+            job->light_ok = false;
+            p->updated |= qr_action_run(&p->batch.calls[i].action, p->batch.grant, action_current,
+                                        job, &p->profile, p->results[i], sizeof(p->results[i]));
+        } else
+#endif
+        {
+            job->light_ok &= qr_tool_run(&p->batch.calls[i], p->batch.authorized,
+                                         guarded_light, p->results[i]);
+        }
         valid = current(job);
     }
     executing = NULL;
@@ -143,6 +227,11 @@ static void execute(void *ctx, uint32_t epoch)
 qr_voice_state_t qr_voice_submit(qr_voice_lane_t *lane, qr_session_t *s,
                                  uint32_t epoch, int64_t deadline_us)
 {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (s->sealed_count && s->action_deadline_us && deadline_us > s->action_deadline_us) {
+        deadline_us = s->action_deadline_us;
+    }
+#endif
     if (atomic_load(&lane->active) || !valid_epoch(epoch) || atomic_load(lane->fault) != NET_OK ||
         lane->now_us() >= deadline_us) return QR_VOICE_STALE;
 #ifdef ESP_PLATFORM
@@ -162,6 +251,19 @@ qr_voice_state_t qr_voice_submit(qr_voice_lane_t *lane, qr_session_t *s,
         release(job);
         return QR_VOICE_STALE;
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    atomic_init(&job->revoked, false);
+    voice_payload_t *p = job->payload;
+    for (unsigned i = 0; i < p->batch.count; ++i) {
+        if (p->batch.grant.authorized && p->batch.calls[i].kind == QR_ACTION &&
+            p->batch.calls[i].action.type == QR_ACTION_MEMORY && lane->persona && lane->persona->loaded) {
+            p->profile = lane->persona->profile;
+            // A disconnected worker may be past PREPARE even when no ACK
+            // reached the model. Reload before preparing the next socket.
+            lane->reload_profile = true;
+        }
+    }
+#endif
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     // RX may retire a socket and the entire wake before the VM or TX
     // returns. The last owner drops this reference, including on cancellation.
@@ -197,6 +299,9 @@ qr_voice_state_t qr_voice_poll(qr_voice_lane_t *lane, qr_session_t *s, int64_t a
 {
     qr_voice_job_t *job = atomic_load(&lane->active);
     if (!job) return QR_VOICE_IDLE;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    qr_voice_observe(lane, s);
+#endif
     int state = atomic_load(&job->state);
     if (!s->voice_pending || !current(job) || state == DROPPED) {
         qr_voice_cancel(lane);
@@ -213,6 +318,15 @@ qr_voice_state_t qr_voice_poll(qr_voice_lane_t *lane, qr_session_t *s, int64_t a
         // TX owns its own reference and is joined before socket replacement.
         s->voice_pending = false;
         s->awaiting_reply = true;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (job->payload->updated && lane->persona) {
+            qr_persona_refresh(lane->persona, &job->payload->profile);
+            s->grant.revision = lane->persona->profile.revision;
+            s->grant.slot = lane->persona->profile.active;
+            lane->reload_profile = false;
+        }
+        s->grant.authorized = false;
+#endif
         s->followup.light_ok = job->light_ok;
         release(atomic_exchange(&lane->active, NULL));
         return QR_VOICE_RESUMED;
@@ -251,6 +365,15 @@ bool qr_voice_transmit(qr_voice_lane_t *lane, bool (*send)(void *, const char *,
         // Deletion can race execution, queueing, a paused write or encoding.
         // Refresh a stale catalog or replace a stale success, never rerun Lua.
         qr_call_t *call = &p->batch.calls[i];
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        // PREPARE may have won the race with a late retraction. The
+        // mutation cannot be rolled back, but its map must not be exposed.
+        if (call->kind == QR_ACTION && atomic_load(&job->revoked)) {
+            if (call->action.type == QR_ACTION_MEMORY) p->updated = false;
+            len = qr_tool_encode(call, "{\"ok\":false,\"error\":\"voice_unconfirmed\"}",
+                                 p->reply, sizeof(p->reply));
+        }
+#endif
         if (call->kind == QR_SKILL && qr_skill_recheck(&call->skill, p->results[i], QR_RESULT_CAP)) {
             len = qr_tool_encode(call, p->results[i], p->reply, sizeof(p->reply));
             if (!current(job)) goto done;

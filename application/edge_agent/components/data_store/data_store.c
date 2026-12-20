@@ -212,7 +212,8 @@ data_status_t data_test_reboot(void)
 #endif
 
 static data_status_t file_request(op_t op, const char *rel, const void *input, void *output,
-                                  size_t n, size_t *len, uint64_t rev, bool create_only)
+                                  size_t n, size_t *len, uint64_t rev, bool create_only,
+                                  ds_guard_t guard)
 {
     if (len) *len = 0;
     if (!ds_public_path(rel)) return DATA_INVALID;
@@ -223,6 +224,7 @@ static data_status_t file_request(op_t op, const char *rel, const void *input, v
     strcpy(r->path, rel);
     r->revision = rev;
     r->flag = create_only;
+    r->guard = guard;
     if (input && n) memcpy(r->bytes, input, n);
     data_status_t rc = wait_result(r);
     if (rc == DATA_OK && len) {
@@ -237,19 +239,30 @@ data_status_t data_read(const char *rel, void *buf, size_t cap, size_t *len)
 {
     if (!buf || !len) return DATA_INVALID;
     return file_request(READ_FILE, rel, NULL, buf, cap > DATA_FILE_MAX ? DATA_FILE_MAX : cap,
-                        len, 0, false);
+                        len, 0, false, (ds_guard_t){0});
 }
 
 data_status_t data_write(const char *rel, const void *buf, size_t len,
                          uint64_t revision, bool create_only)
 {
     if (!buf || !len) return DATA_INVALID;
-    return file_request(WRITE_FILE, rel, buf, NULL, len, NULL, revision, create_only);
+    return file_request(WRITE_FILE, rel, buf, NULL, len, NULL, revision, create_only, (ds_guard_t){0});
 }
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+data_status_t data_write_guarded(const char *rel, const void *buf, size_t len,
+                                 uint64_t revision, bool create_only,
+                                 bool (*current)(void *), void *ctx)
+{
+    if (!buf || !len || !current) return DATA_INVALID;
+    return file_request(WRITE_FILE, rel, buf, NULL, len, NULL, revision, create_only,
+                        (ds_guard_t){.file_current = current, .ctx = ctx});
+}
+#endif
 
 data_status_t data_delete(const char *rel, uint64_t revision)
 {
-    return file_request(DELETE_FILE, rel, NULL, NULL, 0, NULL, revision, false);
+    return file_request(DELETE_FILE, rel, NULL, NULL, 0, NULL, revision, false, (ds_guard_t){0});
 }
 
 data_status_t data_catalog_list(data_catalog_entry_t *entries, size_t cap,
@@ -382,7 +395,7 @@ static data_status_t kv_request(bool write, uint8_t slot, const char *script, co
     strcpy(r->domain.key, key);
     if (write && n) memcpy(r->bytes, input, n);
     if (done) {
-        r->guard = (ds_guard_t){atomic_load(&kv_guard), id};
+        r->guard = (ds_guard_t){.current = atomic_load(&kv_guard), .id = id};
         r->done = done;
         if (xQueueSend(mailbox, &r, 0) == pdTRUE) return DATA_OK;
         release(r);
