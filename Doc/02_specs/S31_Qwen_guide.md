@@ -1,6 +1,6 @@
 # S31 Qwen Realtime 使用指南
 
-[Wave 4 实施说明](S31_wave4.md) 描述启用该功能的专用版，离线研发内验待 PM/用户验收，尚未上板。功能基准、隐私与能力边界见 [功能规格](S31_requirements.md)。逐项验证见 [现场清单](../03_qa/S31_field_checklist.md)。
+[Wave 4 实施说明](S31_wave4.md) 描述启用该功能的专用版，离线研发内验待 PM/用户验收，已授权试用烧录并完成启动检查，尚未完成实板验收。功能基准、隐私与能力边界见 [功能规格](S31_requirements.md)。逐项验证见 [现场清单](../03_qa/S31_field_checklist.md)。
 
 1. 在可信隔离环境通过手机连接设备热点。使用串口查看 `HTTPS certificate SHA-256`，在浏览器证书详情逐位核对。不一致或无法确认时停止，勿输入 Key。打开 `https://192.168.4.1/#qwen`。不要切换开发电脑 Wi-Fi。
 2. 填写 Wi-Fi、百炼北京工作空间专属完整 WSS 地址和 Key，选择音色，保存并重启。地址示例：`wss://<业务空间ID>.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime`。也可填写专属域名。更换主机须重填 Key。网络与语音保存、重启并非事务，失败后核对页面状态。

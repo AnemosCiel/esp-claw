@@ -1,6 +1,6 @@
 # S31 Wave 4：记忆、音量与状态反馈
 
-状态：实施版，限专用版离线研发内验，功能受 `S31_WAVE4=1` 限定；离线核验已完成，待 PM/用户验收。Wave 3 已由用户验收；Wave 4 未上板，Wave 5 实板及 PM 双异构外审尚未进行，不宣称听感、时延或硬件通过。项目状态见 [STATUS](../01_project/STATUS.md)。
+状态：实施版，限专用版，功能受 `S31_WAVE4=1` 限定；离线核验已完成，待 PM/用户验收。Wave 3 已由用户验收；Wave 4 已授权试用烧录并完成启动检查，尚未完成实板验收；Wave 5 实板及 PM 双异构外审尚未进行，不宣称听感、时延或硬件通过。项目状态见 [STATUS](../01_project/STATUS.md)。
 
 ## 记忆与档案
 
@@ -35,4 +35,4 @@
 
 LED 任务 Core 0、优先级 3、3072 B 内部任务栈；维护任务 Core 0、优先级 2、4096 B 内部任务栈，约每 200 ms 轮询，音量写入合并窗口 500 ms。正常两项新增任务栈合计 7 KiB，TCB、队列等另计；维护任务创建失败记录 WARN 并回退到主任务，板级约 20480 B 主栈继续占用。静态 DIRAM 和脚本分项不代表动态低水位；当前诊断不提供 PSRAM 最大连续块及逐任务栈 HWM，需上板补充观测。[灯任务](../../application/edge_agent/components/qwen_realtime/qr_indicator.c#L348)、[轮询](../../application/edge_agent/main/realtime_main.c#L50)、[维护任务](../../application/edge_agent/main/realtime_main.c#L237)、[板级主栈](../../application/edge_agent/boards/espressif/esp32_s31_coreboard1/sdkconfig.defaults.board#L5)。
 
-Wave 4 离线研发内验待 PM/用户验收；未上板，Wave 5 跨供应商双审和实板尚未启动。干净目录 QA 结果见[离线核验记录](../03_qa/bench/S31_wave4.md)。离线检查不能证明声音、时延或硬件表现。现场操作见[验收清单](../03_qa/S31_field_checklist.md)。
+Wave 4 离线研发内验待 PM/用户验收；已授权试用烧录并完成启动检查，尚未完成实板验收；Wave 5 跨供应商双审和实板尚未启动。干净目录 QA 结果见[离线核验记录](../03_qa/bench/S31_wave4.md)。离线检查不能证明声音、时延或硬件表现。现场操作见[验收清单](../03_qa/S31_field_checklist.md)。
