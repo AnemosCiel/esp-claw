@@ -1,6 +1,6 @@
 # S31 专用版架构
 
-需求见 [功能规格](S31_requirements.md)，现场状态见 [项目状态](../01_project/STATUS.md)。[Wave 4 专用版增量](S31_wave4.md) 仍在研发，其中普通静音的渐弱及 DMA 零帧排空与打断立即关断分别处理。现板状态与验证结果以项目状态为准。
+需求见 [功能规格](S31_requirements.md)，现场状态见 [项目状态](../01_project/STATUS.md)。[Wave 4 专用版增量](S31_wave4.md) 处于离线研发内验、待 PM/用户验收，其中普通静音的渐弱及 DMA 零帧排空与打断立即关断分别处理。现板状态与验证结果以项目状态为准。
 
 ```mermaid
 flowchart LR
