@@ -41,7 +41,8 @@ def verify(lines, legacy_checks):
                      "不追问", "不辩解", "不断电", "不关灯", "等一下", "暂停", "我要睡了给我讲个故事",
                      "否定", "转述", "讨论他人", "询问词义", "不调用"):
             check(term in session["instructions"] and term in end[0]["description"])
-        check("千问大小姐" in session["instructions"] and "自称“我”" in session["instructions"])
+        check("“大小姐”是你的固定唤醒词" in session["instructions"] and "自称“我”" in session["instructions"])
+        check("千问大小姐" not in session["instructions"])
     turns = json.loads(resumed["instructions"].split("当前对话背景：", 1)[1])["本次唤醒内已结束的对话节选"]
     check(turns == [{"用户": f"{i}:" + "中" * 39, "助手": f"{i}:" + "中" * 63} for i in (1, 2, 3)])
     check(len(tools(worst)) == 16)

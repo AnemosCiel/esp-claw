@@ -695,12 +695,12 @@ static void conflicts(void)
 
 static void wake_and_idle(void)
 {
-    static const char *const phrases[] = {"qian wen da xiao jie", "deng yi xia", "zan ting", "ting yi xia"};
+    static const char *const phrases[] = {"da xiao jie", "deng yi xia", "zan ting", "ting yi xia"};
     CHECK(QR_WAKE_WORD_COUNT == 4);
     for (int i = 0; i < 4; ++i) {
         int ranked[] = {i + 1, i ? 1 : 2};
         CHECK(qr_wake_words[i].id == i + 1 && !strcmp(qr_wake_words[i].syllables, phrases[i]));
-        CHECK(strcmp(qr_wake_words[i].syllables, "da xiao jie"));
+        CHECK(strcmp(qr_wake_words[i].syllables, "qian wen da xiao jie"));
         CHECK(qr_wake_matches(2, ranked, i != 0) && !qr_wake_matches(2, ranked, i == 0));
     }
     CHECK(!qr_wake_matches(1, (int[]){5}, false) && !qr_wake_matches(0, NULL, true));

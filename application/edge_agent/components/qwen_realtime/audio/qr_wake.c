@@ -115,7 +115,20 @@ qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, boo
             ESP_LOGI(TAG, "candidate score=%.4f bg=%u recent=%u threshold_pct=%u accepted=%u",
                      (double)score, d.background, d.recent, d.threshold_pct, (unsigned)d.accepted);
         }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (outcome == QR_MN_OTHER) {
+            ESP_LOGI(TAG, "mn_other command_id=%d score=%.4f interrupt=%u",
+                     result->command_id[0], (double)result->prob[0], (unsigned)interrupt);
+        }
+#endif
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (!interrupt && outcome == QR_MN_TIMEOUT) {
+        // Read the existing amplitude windows without resetting their history.
+        qr_wake_decision_t levels = qr_wake_decide(&w->filter, 0.0f);
+        ESP_LOGI(TAG, "standby_timeout bg=%u recent=%u", levels.background, levels.recent);
+    }
+#endif
     w->iface->clean(w->data);
     return outcome;
 }

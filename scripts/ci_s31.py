@@ -889,13 +889,10 @@ def verify_embedded_ack(app_path):
     app = app_path.read_bytes()
     offset = app.find(bundle)
     require(offset >= 0, "Missing embedded acknowledgment pack")
-    legacy, dedicated = "qr_wake_input.pcm", "qr_wake_s31.pcm"
-    selected, other = (legacy, dedicated) if COMPAT else (dedicated, legacy)
-    wake = (audio / selected).read_bytes()
+    wake = (audio / "qr_wake_input.pcm").read_bytes()
     wake_hash = hashlib.sha256(wake).hexdigest()
-    expected = ("bc80afbd20e4509f84e044a14839678dfa1ff4ade87192d8a2273e24f105561c" if COMPAT else
-                "5e0cdbe49b4bec44f70f5d9da3564c43d0c9be3528c70724b7f8d41b82975b7c")
-    require(wake_hash == expected and (audio / other).read_bytes() not in app,
+    require(wake_hash == "bc80afbd20e4509f84e044a14839678dfa1ff4ade87192d8a2273e24f105561c"
+            and (audio / "qr_wake_s31.pcm").read_bytes() not in app,
             "Unexpected or mixed synthetic wake input")
     wake_offset = app.find(wake)
     require(wake_offset >= 0 and wake_offset % 4 == 0, "Missing or unaligned synthetic wake input")
@@ -922,7 +919,7 @@ def verify_embedded_wake(app_path):
     source = ESP_SR / "model/multinet_model"
     expected = {f"mn7_cn/{p.name}": p.read_bytes() for p in (source / "mn7_cn").iterdir() if p.is_file()}
     # Independently require one wake phrase, three interrupts, a NUL and word alignment.
-    commands = [dict(id=1, phrase="da xiao jie" if COMPAT else "qian wen da xiao jie"), dict(id=2, phrase="deng yi xia"),
+    commands = [dict(id=1, phrase="da xiao jie"), dict(id=2, phrase="deng yi xia"),
                 dict(id=3, phrase="zan ting"), dict(id=4, phrase="ting yi xia")]
     text = "".join(f"{c['id']},{c['phrase']}\n" for c in commands).encode("ascii") + b"\0"
     expected["fst/commands_cn.txt"] = text.ljust((len(text) + 3) & ~3, b"\0")
@@ -1441,11 +1438,11 @@ def package(names):
         "“自定义”下手动选档，保存后下次唤醒生效。档案保存在设备上，当前档案会随会话背景发给百炼。\n"
         "访客不发送私人档案。管理页无需登录，仅在可信隔离网络使用，勿在档案中填写敏感信息。\n"
         "首次启用、切换服务开关、更换主机或 Key 及更改 Wi-Fi 需重启。可在联网空闲时测试连接。待机时只做本地唤醒识别，不上传麦克风音频。\n"
-        "所有音色统一说“千问大小姐”唤醒，可以直接接着说。若停顿，千问会用所选音色自然回应。仅聆听时上传麦克风音频。\n"
+        "所有音色统一说“大小姐”唤醒，可以直接接着说。若停顿，千问会用所选音色自然回应。仅聆听时上传麦克风音频。\n"
         "回答时可直接插话，也可说“等一下”“暂停”或“停一下”后接着说。\n"
         "打断词后停顿时她会用当前音色回“你说”，提示响起后请听完再说。背景声音仍可能误打断。\n"
         f"固件预制反馈语音 {REPORT['embedded_ack']['clip_count']} 条。没有匹配音色时使用 80 毫秒短提示音。\n"
-        "试说“千问大小姐，把灯改成蓝色”。网络不稳定时可能听到短提示音。\n"
+        "试说“大小姐，把灯改成蓝色”。网络不稳定时可能听到短提示音。\n"
         "普通回答后默认约 15 秒无交谈回待机，可选 10、15 或 30 秒。灯控整批成功且续答后约 8 秒。\n"
         "部分失败按普通回答计时，初始唤醒、打断和问句回答后约 30 秒，问句优先。\n"
         "说“晚安”或“我先去忙了”，她会根据语境回应并决定是否待机。设备不断电。普通超时安静待机。\n"
@@ -1465,7 +1462,7 @@ def package(names):
         "Choose a profile under Customize. Saved profiles take effect on the next wake. The device stores them\n"
         "locally and sends the active profile to Bailian during chat. Guest omits personal details. There is no\n"
         "admin login. Use only on a trusted, isolated network and keep sensitive information out of profiles.\n"
-        "Say 千问大小姐 (qian wen da xiao jie) and keep speaking. If you pause, Qwen responds naturally in the selected voice.\n"
+        "Say 大小姐 (da xiao jie) and keep speaking. If you pause, Qwen responds naturally in the selected voice.\n"
         "Speak during a reply, or say deng yi xia, zan ting or ting yi xia and continue speaking.\n"
         "If you pause after a stop phrase, she replies 你说. Wait until it finishes. Background sounds may interrupt.\n"
         "You may hear a short tone if the connection is unstable.\n"

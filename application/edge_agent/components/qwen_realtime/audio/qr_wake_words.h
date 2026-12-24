@@ -10,11 +10,7 @@ static const struct {
     const char *syllables;
     bool interrupt;
 } qr_wake_words[] = {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
-    {1, "qian wen da xiao jie", false},
-#else
     {1, "da xiao jie", false},
-#endif
     {2, "deng yi xia", true},
     {3, "zan ting", true},
     {4, "ting yi xia", true},

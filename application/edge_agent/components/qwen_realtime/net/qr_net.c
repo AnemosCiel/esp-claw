@@ -1281,11 +1281,7 @@ static void rx_worker(void *arg)
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
         if (!n->keep_error) {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
-            qr_status_set("sleeping", "Say 千问大小姐 to start");
-#else
             qr_status_set("sleeping", "Say 大小姐 to start");
-#endif
         }
         while (!qr_audio_take_wake(n->audio, boot ? 250 : 1000)) {
             if (boot && sta_up() && time(NULL) >= 1704067200) {

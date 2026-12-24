@@ -68,18 +68,12 @@ export const en = {
   navLlm: 'LLM',
   navQwen: 'Qwen Realtime',
   qwenDescription: 'Mic uploads pause in standby and during playback. Once an interruption is confirmed, its buffered beginning is sent. When listening, the device sends audio to Model Studio and can buffer up to 1.28 seconds while connecting. Charges may apply. Get consent from others nearby and use a trusted network.',
-  qwenSleeping: import.meta.env.MODE === 'realtime'
-    ? 'Waiting for wake word · 千问大小姐'
-    : 'Waiting for wake word · 大小姐',
+  qwenSleeping: 'Waiting for wake word · 大小姐',
   qwenConversation: 'Last conversation',
-  qwenWakeNone: import.meta.env.MODE === 'realtime'
-    ? 'No wake word detected since startup. Check that voice chat is enabled, then say “千问大小姐” near the device.'
-    : 'No wake word detected since startup. Check that voice chat is enabled, then say “大小姐” near the device.',
+  qwenWakeNone: 'No wake word detected since startup. Check that voice chat is enabled, then say “大小姐” near the device.',
   qwenWakePending: 'Wake word detected. Connecting or reconnecting. Refresh shortly.',
   qwenWakeReady: 'Ready for conversation at last refresh.',
-  qwenWakeIdle: import.meta.env.MODE === 'realtime'
-    ? 'Returned to standby automatically. Say “千问大小姐” to wake again.'
-    : 'Returned to standby automatically. Say “大小姐” to wake again.',
+  qwenWakeIdle: 'Returned to standby automatically. Say “大小姐” to wake again.',
   qwenWakeCommand: 'Ended by voice command. The device remains on standby.',
   qwenWakeFailed: 'Could not connect or reconnect. Check the settings and wake the device again.',
   qwenWakeUnknown: 'Wake status unavailable. Refresh shortly.',
@@ -97,9 +91,7 @@ export const en = {
   qwenIssueReceive: 'Unexpected message or receive backlog. Check the service address and network.',
   qwenIssueLocal: 'Device could not prepare the connection. Restart the device and retry.',
   qwenIssueEndpoint: 'Service address redirected. Use the final WSS address for the workspace.',
-  qwenNoConversation: import.meta.env.MODE === 'realtime'
-    ? 'No connection has been ready yet. Say “千问大小姐”, ask your question right away, then refresh.'
-    : 'No connection has been ready yet. Say “大小姐”, ask your question right away, then refresh.',
+  qwenNoConversation: 'No connection has been ready yet. Say “大小姐”, ask your question right away, then refresh.',
   qwenStatsRefresh: 'Refresh stats',
   qwenStatsError: 'Refresh failed. Previous stats are still shown. Try again later.',
   qwenStatsHint: 'Refresh manually. Stats last until the next wake or restart and contain no recordings. Local interruptions include normal interjections using a stop phrase.',
@@ -119,14 +111,10 @@ export const en = {
   qwenMaxGap: 'Longest incoming audio gap',
   qwenOverflows: 'Playback buffer overflows',
   qwenWakeGuide: import.meta.env.MODE === 'realtime'
-    ? 'Say “千问大小姐” and ask your question right away. If you pause, Qwen responds naturally in the selected voice. You may hear a short tone if the connection is unstable. The default follow-up window is 15 seconds after a reply, 8 seconds after a successful light change, or 30 seconds after waking, interrupting or hearing a question. Try “turn the light blue”. Say “晚安”, “我先去忙了”, “就聊到这吧”, “关机” or “没叫你” and she can respond and decide whether to enter standby. The device stays powered on. Ordinary timeout enters standby quietly.'
+    ? 'Say “大小姐” and ask your question right away. If you pause, Qwen responds naturally in the selected voice. You may hear a short tone if the connection is unstable. The default follow-up window is 15 seconds after a reply, 8 seconds after a successful light change, or 30 seconds after waking, interrupting or hearing a question. Try “turn the light blue”. Say “晚安”, “我先去忙了”, “就聊到这吧”, “关机” or “没叫你” and she can respond and decide whether to enter standby. The device stays powered on. Ordinary timeout enters standby quietly.'
     : 'Say “大小姐” and ask your question right away. If you pause, Qwen responds naturally in the selected voice. You may hear a short tone if the connection is unstable. Follow up within 8 seconds of a reply, 3 seconds of a successful light change, or 30 seconds after waking, interrupting or hearing a question. Try “turn the light blue”. Say “晚安”, “我先去忙了”, “就聊到这吧” or “关机” and she can respond and decide whether to enter standby. The device stays powered on. Ordinary timeout enters standby quietly.',
-  qwenConsole: import.meta.env.MODE === 'realtime'
-    ? '千问大小姐 · Wi-Fi & voice'
-    : '大小姐 · Wi-Fi & voice',
-  qwenPersonaTitle: import.meta.env.MODE === 'realtime'
-    ? '千问大小姐 · Persona'
-    : '大小姐 · Persona',
+  qwenConsole: '大小姐 · Wi-Fi & voice',
+  qwenPersonaTitle: '大小姐 · Persona',
   qwenPersonaOpen: 'Persona & memories →',
   qwenPersonaBack: '← Back to setup',
   qwenPersonaDiscard: 'Discard the pending voice choice and any unsaved customizations?',
@@ -139,9 +127,7 @@ export const en = {
   qwenProfileTitle: 'Expression & memories',
   qwenProfileOpen: 'Customize',
   qwenProfileClose: 'Close customizations',
-  qwenProfileVoices: import.meta.env.MODE === 'realtime'
-    ? 'Say “千问大小姐” to wake. All voices share the same personality and memories.'
-    : 'Say “大小姐” to wake. All voices share the same personality and memories.',
+  qwenProfileVoices: 'Say “大小姐” to wake. All voices share the same personality and memories.',
   qwenProfileMore: 'More · Emotions, memories and shared personality',
   qwenProfileStyle: '{voice} expression notes (optional)',
   qwenProfileStyleHint: 'Only affects how {voice} speaks, for everyone. Leave blank for the default. Saving includes edits for all voices.',
@@ -243,9 +229,7 @@ export const en = {
   qwenSaveError: 'Could not confirm voice settings. Check the key and try again.',
   qwenPartial: 'Wi-Fi was saved. Voice settings could not be confirmed. No restart was requested. Check the key and connection, then retry.',
   qwenAdvancedWifi: 'Finish network setup or undo Wi-Fi edits before saving advanced settings separately.',
-  qwenReconnect: import.meta.env.MODE === 'realtime'
-    ? 'Settings saved. Waiting for the device to come back online. If the hotspot disconnects, reconnect to it or open the device on the same LAN. Once online, say “千问大小姐” and ask your question right away.'
-    : 'Settings saved. Waiting for the device to come back online. If the hotspot disconnects, reconnect to it or open the device on the same LAN. Once online, say “大小姐” and ask your question right away.',
+  qwenReconnect: 'Settings saved. Waiting for the device to come back online. If the hotspot disconnects, reconnect to it or open the device on the same LAN. Once online, say “大小姐” and ask your question right away.',
   qwenVerify: 'This device uses a self-signed certificate. On first use or after a certificate change, compare the SHA-256 fingerprint in your browser’s certificate details with the one printed on the board’s serial console. Enter passwords and keys only if they match. If you cannot verify it, close the page.',
   qwenOpenHttps: 'Configure Qwen Realtime over HTTPS',
   qwenStorageReadonly: 'Configuration storage failed to initialize or its format is incompatible. The device is read-only. Existing data has not been erased. Review the serial log, back up the configuration partition, then restore compatible firmware or a backup. Wi-Fi setup, key entry and voice chat are unavailable until recovery.',

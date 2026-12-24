@@ -131,7 +131,7 @@ static void reconnect(void)
     puts(wire);
     CHECK(qr_prefetch_update(wire, sizeof(wire), &cfg, &p.profile));
     CHECK(!strstr(wire, "tools") && !strstr(wire, "new-record") && !strstr(wire, "memory_manage"));
-    CHECK(strstr(wire, "千问大小姐") && strstr(wire, "自称"));
+    CHECK(strstr(wire, "大小姐是你的唤醒词") && !strstr(wire, "千问大小姐") && strstr(wire, "自称"));
     qr_persona_close(&p);
 }
 

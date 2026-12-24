@@ -12,7 +12,7 @@ const dist = realtime ? '../dist-realtime' : '../dist';
 const html = gunzipSync(readFileSync(join(__dirname, dist, 'index.html.gz'))).toString();
 const volumePath = '/api/qwen/volume';
 const probePath = '/api/qwen/test-connection';
-const wakeWord = realtime ? '千问大小姐' : '大小姐';
+const wakeWord = '大小姐';
 const endpoint = '/api/qwen-realtime';
 const omni38 = 'qwen3.8-omni-flash-realtime';
 const unsupportedModel = 'unsupported-test-model';
@@ -1622,7 +1622,8 @@ testApiGuard()
         'Legacy bundle excludes dedicated APIs and profile extensions');
       return test(false);
     }
-    check(!html.includes('“大小姐”') && !html.includes('· 大小姐'), 'Retired wake instructions excluded');
+    check(html.includes('“大小姐”') && html.includes('· 大小姐') && !html.includes('千问大小姐'),
+      'Dedicated bundle uses only the three-syllable wake instructions');
     for (const url of ['/api/capabilities', '/api/lua-modules', '/api/webim', '/api/config']) {
       check(!html.includes(url), 'Unexpected legacy API in realtime bundle: ' + url);
     }
