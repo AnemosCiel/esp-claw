@@ -1,9 +1,9 @@
 # 项目状态
 
-2026-12-24（UTC+8）｜`feat/s31-voice-ux-sprint-a`｜候选 `bd32d450` 完成离线核验，独立复审 GO，尚未上板。专用版固定唤醒词为“千问大小姐”。正式 full 124/124、compat 19/19、frontend 12/12。兼容版余 4,384 B，较基线多 16 B。
+2026-12-24（UTC+8）｜`feat/s31-voice-ux-sprint-a`｜Sprint A 与 A+ 统一试用候选 `4cb72220` 完成离线核验，独立复审 GO、越界核查通过，尚未上板。专用版固定唤醒词为“千问大小姐”，支持可选百炼复刻音色 ID。空目录净树 full 124/124、compat 19/19、frontend 12/12。专用 APP 4,022,320 B，占 OTA 76.7197%，兼容版余 4,384 B，与 Sprint A 持平。实板、真实百炼复刻及动态内存尚待验证。
 
-- [专项规格](../../openspec/changes/20261224-s31-voice-ux-sprint-a/delta-spec.md)与[任务实耗](../../openspec/changes/20261224-s31-voice-ux-sprint-a/tasks.md)
-- [离线核验和产物哈希](../03_qa/bench/S31_voice_ux_sprint_a.md)、[使用指南](../02_specs/S31_Qwen_guide.md)与[待授权现场清单](../03_qa/S31_field_checklist.md)
+- [Sprint A 规格](../../openspec/changes/20261224-s31-voice-ux-sprint-a/delta-spec.md)、[A+ 规格](../../openspec/changes/20261224-s31-custom-voice-id/delta-spec.md)与[A+ 任务实耗](../../openspec/changes/20261224-s31-custom-voice-id/tasks.md)
+- [统一离线核验与产物哈希](../03_qa/bench/S31_voice_ux_sprint_aplus.md)、[Sprint A 历史核验](../03_qa/bench/S31_voice_ux_sprint_a.md)、[使用指南](../02_specs/S31_Qwen_guide.md)与[待授权现场清单](../03_qa/S31_field_checklist.md)
 
 ## 历史状态
 
