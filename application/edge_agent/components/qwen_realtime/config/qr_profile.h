@@ -81,6 +81,11 @@ qr_profile_result_t qr_profile_load(qr_profile_t *p);
 qr_profile_result_t qr_profile_save(qr_profile_t *p);
 
 /* The single session owner sets this before loading, and clears it only
- * after the last voice save. Management writes must use save_when_idle. */
+ * after the last voice save. Full management edits require idle. */
 void qr_profile_session_active(bool active);
 qr_profile_result_t qr_profile_save_when_idle(qr_profile_t *p);
+#if QR_PROFILE_DATA && defined(S31_WAVE4) && S31_WAVE4 == 1
+/* HTTPS supplies its own service status. Under the reservation compare
+ * against DATA and also enforce the independent RX session flag. */
+qr_profile_result_t qr_profile_save_web(qr_profile_t *p, bool service_idle);
+#endif

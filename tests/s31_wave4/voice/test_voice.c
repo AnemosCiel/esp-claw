@@ -646,12 +646,33 @@ static void conflicts(void)
     CHECK(qr_profile_save_when_idle(&disk) == QR_PROFILE_BUSY);
     begin();
     strcpy(disk.soul, "fixture-management");
-    CHECK(qr_profile_save(&disk) == QR_PROFILE_OK);
+    for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) strcpy(disk.styles[i], "fixture-tone");
+    CHECK(qr_profile_save_web(&disk, false) == QR_PROFILE_OK);
     stage(turn, MEMORY, "{\"op\":\"add\",\"text\":\"fixture-C\"}");
     execute(1, false);
     CHECK(!strcmp(TEXT(results[0], "error"), "profile_conflict"));
     qr_voice_reload(&lane, &cfg);
     CHECK(persona.loaded && !lane.reload_profile && persona.profile.revision == disk.revision);
+    CHECK(qr_persona_prepare(&persona, &skills, &cfg, update, sizeof(update), false));
+    CHECK(!strstr(update, "fixture-management") && !strstr(update, "fixture-tone"));
+
+    // A later memory write must keep the saved tone on disk without
+    // exposing it in this wake's successful tool ACK or WSS retry.
+    begin();
+    stage(turn, MEMORY, "{\"op\":\"add\",\"text\":\"fixture-live-memory\"}");
+    execute(1, true);
+    CHECK(qr_profile_load(&disk) == QR_PROFILE_OK && disk.revision == persona.profile.revision);
+    CHECK(!strcmp(disk.soul, "fixture-management"));
+    for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
+        CHECK(!strcmp(disk.styles[i], "fixture-tone") && !persona.profile.styles[i][0]);
+    }
+    CHECK(qr_persona_prepare(&persona, &skills, &cfg, update, sizeof(update), false));
+    CHECK(strstr(update, "fixture-live-memory") && !strstr(update, "fixture-management") &&
+          !strstr(update, "fixture-tone"));
+    CHECK(qr_persona_close(&persona) == QR_PROFILE_OK);
+    qr_persona_open(&persona, &cfg);
+    CHECK(qr_persona_prepare(&persona, &skills, &cfg, update, sizeof(update), false));
+    CHECK(strstr(update, "fixture-management") && strstr(update, "fixture-tone"));
     begin();
     disk.active = 2;
     CHECK(qr_profile_save(&disk) == QR_PROFILE_OK);

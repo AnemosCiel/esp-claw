@@ -51,7 +51,10 @@ void qr_persona_refresh(qr_persona_t *p, const qr_profile_t *verified)
         memset(p, 0, sizeof(*p));
         return;
     }
-    p->profile = *verified;
+    // A voice edit returns the full DATA record. Its tone may already be
+    // pending for the next wake. Adopt only the people and new memory IDs.
+    p->profile.revision = verified->revision;
+    memcpy(p->profile.people, verified->people, sizeof(p->profile.people));
     memset(&p->prior, 0, sizeof(p->prior));
     qr_persona_discard_turn(p);
 }

@@ -135,6 +135,44 @@ static void reconnect(void)
     qr_persona_close(&p);
 }
 
+static void deferred_tone(void)
+{
+    qr_profile_defaults(&disk);
+    disk.revision = 20;
+    unsigned voice = qr_voice_id(cfg.voice);
+    CHECK(voice < QR_STYLE_COUNT);
+    strcpy(disk.soul, "old-soul");
+    strcpy(disk.styles[voice], "old-style");
+    qr_persona_open(&p, &cfg);
+    qr_cache_init(cfg.voice);
+    int16_t pcm[1600];
+    for (size_t i = 0; i < 1600; ++i) pcm[i] = 1400;
+    CHECK(qr_cache_prepare(&p.profile) && qr_cache_put(pcm, 1600, 16000));
+    qr_cache_clip_t clip;
+    CHECK(qr_cache_pick(&clip) && clip.data[0] == 1400);
+
+    // Even a verified memory response can include a management save. Neither
+    // it nor a retry may replace this wake's tone or the borrowed greeting.
+    ++disk.revision;
+    strcpy(disk.soul, "next-soul");
+    strcpy(disk.styles[voice], "next-style");
+    qr_persona_refresh(&p, &disk);
+    prepare(QR_UPDATE_CAP, 5);
+    CHECK(strstr(wire, "old-soul") && strstr(wire, "old-style"));
+    CHECK(!strstr(wire, "next-soul") && !strstr(wire, "next-style"));
+    CHECK(clip.data[0] == 1400 && clip.data[1599] == 1400);
+    clip = (qr_cache_clip_t){0}; // audio returned the borrowed clip
+    CHECK(qr_cache_prepare(&p.profile) && qr_cache_pick(&clip));
+    clip = (qr_cache_clip_t){0};
+    CHECK(qr_persona_close(&p) == QR_PROFILE_OK);
+    qr_persona_open(&p, &cfg);
+    prepare(QR_UPDATE_CAP, 5);
+    CHECK(strstr(wire, "next-soul") && strstr(wire, "next-style"));
+    CHECK(!strstr(wire, "old-soul") && !strstr(wire, "old-style"));
+    CHECK(qr_cache_prepare(&p.profile) && !qr_cache_pick(&clip));
+    CHECK(qr_persona_close(&p) == QR_PROFILE_OK);
+}
+
 static void history(void)
 {
     disk.active = 1;
@@ -286,6 +324,7 @@ int main(void)
     strcpy(cfg.ws_url, "wss://offline.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=" QR_DEFAULT_MODEL);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     reconnect();
+    deferred_tone();
     history();
     budget();
 #else

@@ -66,7 +66,7 @@ async function testApiGuard() {
   }
 }
 
-async function testProfiles(w, main, input, text) {
+async function testProfiles(w, main, input, text, status) {
   const card = main.querySelector('.qc-profile');
   const toggle = () => card.querySelector('[aria-expanded]').click();
   const tab = (slot) => card.querySelectorAll('[aria-pressed]')[slot ? slot - 1 : 3].click();
@@ -108,10 +108,14 @@ async function testProfiles(w, main, input, text) {
         'Bind each write to the loaded slot and preserve the legacy wire format');
       if (styles) assert.deepEqual(Object.keys(changes).sort(), ['Cici', 'Momo', 'Tina']);
       else check(!('styles' in body), 'Older firmware receives no style fields');
-      styles = changes;
       check(rev === revision && Object.keys(person).sort().join() === Object.keys(empty).sort().join(),
         'Save only the selected profile and its expected revision');
       if (!target) assert.deepEqual(person, empty);
+      if (realtime && status.qwen_state === 'ready' &&
+          (activate || Object.keys(empty).some((key) => person[key] !== people[target][key]))) {
+        return new Response('private-error', { status: 409 });
+      }
+      styles = changes;
       people[target] = person;
       soul = shared;
       if (activate) active = slot;
@@ -261,6 +265,53 @@ async function testProfiles(w, main, input, text) {
   }
   const saved = () => notice()?.includes(text('已保存，下次唤醒生效', 'Saved. Changes apply'));
   const rejected = () => notice()?.includes(text('无法确认档案内容', 'Could not verify the profile'));
+  if (realtime) {
+    const previous = status.qwen_state;
+    status.qwen_state = 'ready';
+    active = 2;
+    toggle();
+    await until(() => entry('relation')?.value === 'private-two', 'Open the active profile during speech');
+    check(card.textContent.includes(text('对话中只能保存共同底色和音色的表达补充', 'save only shared personality and voice notes')) &&
+      card.textContent.includes(text('关系、陪伴、记忆或切换档案', 'relationship, emotional support or memory edits')),
+    'Explain the active and idle save boundaries');
+    const original = { ...people[2] };
+    input(entry('soul'), 'shared during speech');
+    input(entry('Tina'), 'style during speech');
+    save().click();
+    check(card.querySelector('fieldset').disabled && card.querySelector('[aria-expanded]').disabled,
+      'Lock editing and collapse while an active save is pending');
+    await until(saved, 'Shared and voice notes can be saved for the next wake during speech');
+    check(soul === 'shared during speech' && styles.Tina === 'style during speech' &&
+      styles.Cici === 'private-gentle' && active === 2 && !requests.at(-1).activate,
+    'Active edits preserve other voices and the selected slot');
+    assert.deepEqual(people[2], original);
+    const committed = revision;
+    const conflict = () => notice()?.includes(text('待机后重新读取档案', 'reload the profile and try again when the device is idle'));
+    for (const key of Object.keys(empty)) {
+      input(entry('soul'), 'unsaved shared');
+      input(entry(key), 'unsaved personal');
+      save().click();
+      await until(conflict, 'Reject a mixed active write to ' + key);
+      check(save().disabled && entry('soul').value === 'unsaved shared' && entry(key).value === 'unsaved personal' &&
+        !card.textContent.includes('private-error') && revision === committed && soul === 'shared during speech',
+      'Keep both drafts and require a reload after rejection of ' + key);
+      assert.deepEqual(people[2], original);
+      tab(2);
+      await until(() => entry(key).value === original[key] && !notice(), 'Reload after conflict on ' + key);
+    }
+    tab(1);
+    await until(() => activate() && entry('relation').value === 'private-one', 'Read an inactive slot during speech');
+    activate().click();
+    await until(conflict, 'Reject an active switch without other edits');
+    check(activate().disabled && active === 2 && revision === committed, 'A rejected switch cannot alter the active profile');
+    status.qwen_state = 'sleeping';
+    tab(1);
+    await until(() => !activate().disabled && !notice(), 'Reload the slot when idle');
+    activate().click();
+    await until(() => saved() && active === 1, 'The switch may be retried when idle');
+    toggle();
+    status.qwen_state = previous;
+  }
   const limit = realtime ? 128 : 96;
   const exact = '一'.repeat(32) + 'a'.repeat(limit - 96);
   active = 1;
@@ -902,7 +953,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       await open();
       check(!card('Cici').disabled && !requests.some((r) => r.method === 'POST'),
         'Switching routes never opens profiles or saves drafts');
-      await testProfiles(w, main, input, text);
+      await testProfiles(w, main, input, text, status);
       check(!posts.length && !wifiPosts.length && !calls.includes('/api/restart'),
         'Profile edits never save network or voice settings or restart the device');
       return;

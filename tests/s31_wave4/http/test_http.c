@@ -106,8 +106,9 @@ bool qr_volume_set_guarded(int level, int muted, bool (*current)(void *), void *
     return true;
 }
 qr_profile_result_t qr_profile_load(qr_profile_t *p) { *p = profile; return load_result; }
-qr_profile_result_t qr_profile_save_when_idle(qr_profile_t *p)
+qr_profile_result_t qr_profile_save_web(qr_profile_t *p, bool idle)
 {
+    assert(idle == !strcmp(voice, "standby"));
     assert(p->revision == profile.revision && qr_profile_valid(p));
     if (save_result) return save_result;
     ++p->revision;
@@ -243,9 +244,9 @@ static void test_profile(void)
     CHECK(call(PROFILE, NULL, 16385, "application/json") == 400);
     CHECK(call(PROFILE, NULL, 13, "application/json") == 400);
     voice = "listening";
+    save_result = QR_PROFILE_BUSY;
     CHECK(request(PROFILE, SAVE("2","3") "}") == 409);
     voice = "standby";
-    save_result = QR_PROFILE_BUSY;
     CHECK(request(PROFILE, SAVE("2","3") "}") == 409);
     save_result = QR_PROFILE_CONFLICT;
     CHECK(request(PROFILE, SAVE("2","3") "}") == 409);
@@ -253,6 +254,10 @@ static void test_profile(void)
     CHECK(request(PROFILE, SAVE("2","3") SOURCE TAIL "}") == 400 && profile.revision == 3);
     save_result = QR_PROFILE_OK;
     CHECK(profile.revision == 3 && !strcmp(profile.people[0].relation, "other"));
+    voice = "listening";
+    CHECK(request(PROFILE, SAVE("2","3") ",\"styles\":{\"Momo\":\"new\",\"Tina\":\"\",\"Cici\":\"\"}}") == 200);
+    CHECK(!strcmp(profile.styles[0], "new") && profile.revision == 4);
+    voice = "standby";
     profile.revision = UINT32_MAX;
     CHECK(request(PROFILE, SAVE("2","4294967295") "}") == 200 &&
           strstr(response, "\"revision\":\"4294967296\""));

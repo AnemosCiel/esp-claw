@@ -133,6 +133,33 @@ class Suite:
         self.check(first["syncs"] == 3 * (1 + 42 + 1), "migration, 42 profile transactions, one slider save")
         for slot in range(1, 4):
             step("web", label=f"read-{slot}", request=dict(op="read", slot=slot), readonly=True)
+        # The service status and RX reservation can disagree at the edges.
+        # Test both independently, including mixed edits to inactive people.
+        hot = image
+        self.ev["live_profiles"] = []
+        update = dict(save(p, 1, False), soul="new shared")
+        for mode, key, value in (("web-live", "relation", "person2"), ("web-live", "care", "different"),
+                                 ("web-rx", "memory10", "changed"), ("web-status", "memory1", ""),
+                                 ("web-live", "activate", True), ("web-live", "revision", "41")):
+            hot, rec = self.boot(hot, mode, (p, v), label=f"{mode}-{key}", request=dict(update, **{key: value}),
+                                 status=409, readonly=True)
+            self.ev["live_profiles"].append(rec)
+        # Use a separate image so power-cut tests retain their original baseline.
+        live = copy.deepcopy(p)
+        for label in ("legacy-soul", "style", "both"):
+            body = save(live, 1, False)
+            if label != "style":
+                live["soul"] = body["soul"] = label
+            if label == "legacy-soul":
+                for key in ["styles", "sourceSlot", *(f"memory{i}" for i in range(5, 11))]:
+                    del body[key]
+            else:
+                live["styles"][1] = body["styles"]["Cici"] = label
+            live["revision"] = str(int(live["revision"]) + 1)
+            hot, rec = self.boot(hot, "web-live", (live, v),
+                                 label=f"live-{label}", request=body)
+            self.ev["live_profiles"].append(rec)
+            self.check(rec["syncs"] == 3, f"live-{label} one atomic profile transaction")
         change = save(p, 1, False)
         change.update(memory10="晚饭散步", care="web")
         p["people"][0]["memories"][9] = change["memory10"]

@@ -149,7 +149,9 @@ export const zhCn: Dict = {
   qwenProfileStyleHint: '只影响 {voice} 的说话方式，对所有人有效。留空使用默认风格。保存时一并保存各音色的补充。',
   qwenProfileStyleInvalid: '请检查 {voice} 的表达补充，限单行 96 字节，不含控制符。',
   qwenProfileGuestHint: '访客对话不带入个人档案，也不新增私人记忆。原有档案会保留。',
-  qwenProfileCloud: '保存在本机，无需重启。下次唤醒时，共同底色、所用音色的表达补充和当前档案会随提示发送给百炼。访客不发送个人档案。',
+  qwenProfileCloud: import.meta.env.MODE === 'realtime'
+    ? '对话中只能保存共同底色和音色的表达补充。修改关系、陪伴、记忆或切换档案，请等设备待机后再保存。修改保存在本机，下次唤醒生效，无需重启。届时共同底色、所用音色的表达补充和当前档案会随提示发送给百炼。访客不发送个人档案。'
+    : '保存在本机，无需重启。下次唤醒时，共同底色、所用音色的表达补充和当前档案会随提示发送给百炼。访客不发送个人档案。',
   qwenDeviceOnline: '设备在线',
   qwenDeviceOffline: '设备离线',
   qwenNetworkStatus: '无线状态',
@@ -217,7 +219,7 @@ export const zhCn: Dict = {
   qwenProfileInvalid: '请用单行文字，去掉隐藏控制符，并留意字节上限。',
   qwenProfileBusy: '设备正忙，请等对话结束后重试。',
   qwenProfileConflict: import.meta.env.MODE === 'realtime'
-    ? '档案已在别处更新，或设备正在对话。请保留需要的修改，等对话结束后重新读取。'
+    ? '本次未保存。档案已在别处更新，或本次修改需要设备待机。请先复制需要保留的修改，待机后重新读取档案再试。'
     : '档案已在别处更新。请先保留需要的修改，再重新加载。',
   qwenProfileOld: '当前固件不支持档案管理，请升级固件后再试。',
   qwenProfileError: '无法确认档案内容。请检查设备连接，再重新加载核对。',

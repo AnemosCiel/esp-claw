@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // Use the firmware's parser, revision checks, DATA save and response builder.
-// Only the HTTP transport and the idle service status are supplied by the Host.
+// Only the HTTP transport and the service status are supplied by the Host.
 #include <assert.h>
 #include "http_server_qwen_api.c"
 
 _Static_assert(QWEN_HTTP_W4 && PAGE_MEMORIES == 10, "dedicated W4 handler");
 
-void qr_service_profile_saved(uint64_t revision) { assert(revision); }
+static bool speaking;
+static uint64_t pending;
+void qr_service_profile_saved(uint64_t revision) { assert(revision); pending = revision; }
 
 const char *qr_status_get(char *state, size_t cap, char *reason, size_t n)
 {
     assert(!reason && !n && cap >= sizeof("standby"));
-    strcpy(state, "standby");
+    strcpy(state, speaking ? "speaking" : "standby");
     return "";
 }
 
@@ -70,11 +72,18 @@ esp_err_t http_server_send_json_response(httpd_req_t *req, cJSON *root)
     return ESP_OK;
 }
 
-__attribute__((externally_visible)) void web_request(void)
+__attribute__((externally_visible)) void web_request(const char *mode)
 {
+    speaking = !strcmp(mode, "web-live") || !strcmp(mode, "web-status");
+    qr_profile_session_active(!strcmp(mode, "web-live") || !strcmp(mode, "web-rx"));
     char body[PROFILE_BODY_LIMIT + 1];
     assert(fgets(body, sizeof(body), stdin));
     httpd_req_t req = {.body = body, .content_len = strlen(body), .method = HTTP_POST};
     assert(profile_handler(&req) == ESP_OK && req.pos == req.content_len);
+    if (strcmp(mode, "web")) {
+        if (req.status == 200) assert(pending);
+        else assert(!pending);
+    }
+    qr_profile_session_active(false);
     printf("{\"status\":%d,\"reply\":%s}\n", req.status, req.reply[0] ? req.reply : "null");
 }

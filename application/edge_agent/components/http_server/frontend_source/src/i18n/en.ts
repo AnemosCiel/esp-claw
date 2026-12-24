@@ -147,7 +147,9 @@ export const en = {
   qwenProfileStyleHint: 'Only affects how {voice} speaks, for everyone. Leave blank for the default. Saving includes edits for all voices.',
   qwenProfileStyleInvalid: 'Check {voice} expression notes. Use one line without control characters, up to 96 bytes.',
   qwenProfileGuestHint: 'Guest conversations use no personal profile and save no new memories. Existing profiles are preserved.',
-  qwenProfileCloud: 'Saved on this device without a restart. On the next wake, Bailian receives the shared personality, current voice notes and active profile in the prompt. Guest mode omits the personal profile.',
+  qwenProfileCloud: import.meta.env.MODE === 'realtime'
+    ? 'During a conversation, you can save only shared personality and voice notes. Wait until the device is idle to save relationship, emotional support or memory edits, or to switch profiles. Changes are saved locally and apply on the next wake without a restart. Bailian then receives the shared personality, current voice notes and active profile in the prompt. Guest mode omits the personal profile.'
+    : 'Saved on this device without a restart. On the next wake, Bailian receives the shared personality, current voice notes and active profile in the prompt. Guest mode omits the personal profile.',
   qwenDeviceOnline: 'Device online',
   qwenDeviceOffline: 'Device offline',
   qwenNetworkStatus: 'Wireless status',
@@ -213,7 +215,7 @@ export const en = {
   qwenProfileInvalid: 'Use a single line within the byte limit. Remove hidden control characters.',
   qwenProfileBusy: 'Device busy. Try again after the conversation ends.',
   qwenProfileConflict: import.meta.env.MODE === 'realtime'
-    ? 'The profile changed elsewhere or a conversation is in progress. Copy your edits and reload after the conversation.'
+    ? 'Nothing was saved. The profile changed elsewhere or these edits require an idle device. Copy your edits, then reload the profile and try again when the device is idle.'
     : 'The profile changed elsewhere. Keep a copy of your edits before reloading.',
   qwenProfileOld: 'This firmware does not support profiles. Update the firmware to use them.',
   qwenProfileError: 'Could not verify the profile. Check the connection and reload to confirm.',

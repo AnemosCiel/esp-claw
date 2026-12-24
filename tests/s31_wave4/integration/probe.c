@@ -16,7 +16,7 @@
 _Static_assert(QR_PROFILE_COUNT == 3 && QR_MEMORY_COUNT == 10 && QR_MEMORY_BYTES == 128, "W4 ABI");
 void nor_load(void);
 void nor_save(void);
-void web_request(void);
+void web_request(const char *mode);
 unsigned txn_syncs(void);
 
 static const char people[] = "profile/people.json", volume[] = "profile/volume.json";
@@ -161,6 +161,18 @@ static void reject(qr_profile_t *p)
     tick(1000000);
     state(47, true, true);
     qr_profile_session_active(true);
+    wrong = *p;
+    strcpy(wrong.soul, "pending");
+    --wrong.revision;
+    assert(qr_profile_save_web(&wrong, true) == QR_PROFILE_CONFLICT);
+    ++wrong.revision;
+    for (unsigned i = 0; i < QR_PROFILE_COUNT; ++i) {
+        for (unsigned j = 0; j < QR_MEMORY_COUNT; ++j) {
+            wrong.people[i].memories[j][0] = 0;
+            assert(qr_profile_save_web(&wrong, true) == QR_PROFILE_BUSY);
+            wrong.people[i] = p->people[i];
+        }
+    }
     p->active = 2;
     assert(qr_profile_save_when_idle(p) == QR_PROFILE_BUSY);
     qr_profile_session_active(false);
@@ -265,7 +277,7 @@ int main(int argc, char **argv)
     qr_profile_t p = load();
     if (argc == 3) cut = argv[2];
     if (!strcmp(op, "populate")) populate();
-    else if (!strcmp(op, "web")) web_request();
+    else if (!strncmp(op, "web", 3)) web_request(op);
     else if (!strcmp(op, "reject")) reject(&p);
     else if (!strcmp(op, "guest")) guest(&p);
     else if (!strcmp(op, "cancel")) late_cancel(&p);

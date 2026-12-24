@@ -320,12 +320,9 @@ static qr_profile_result_t current(qr_profile_t *p, char *buf, bool allow_migrat
     return QR_PROFILE_OK;
 }
 
-static bool same_values(const qr_profile_t *a, const qr_profile_t *b)
+static bool same_people(const qr_profile_t *a, const qr_profile_t *b)
 {
-    if (a->active != b->active || strcmp(a->soul, b->soul)) return false;
-    for (int i = 0; i < QR_STYLE_COUNT; ++i) {
-        if (strcmp(a->styles[i], b->styles[i])) return false;
-    }
+    if (a->active != b->active) return false;
     for (int i = 0; i < QR_PROFILE_COUNT; i++) {
         const qr_person_t *x = &a->people[i], *y = &b->people[i];
         if (strcmp(x->relation, y->relation) || strcmp(x->care, y->care)) return false;
@@ -336,7 +333,21 @@ static bool same_values(const qr_profile_t *a, const qr_profile_t *b)
     return true;
 }
 
-typedef enum { MIGRATE, LOAD, VOICE_SAVE, IDLE_SAVE, MEMORY_EDIT } operation_t;
+static bool same_values(const qr_profile_t *a, const qr_profile_t *b)
+{
+    if (strcmp(a->soul, b->soul)) return false;
+    for (int i = 0; i < QR_STYLE_COUNT; ++i) {
+        if (strcmp(a->styles[i], b->styles[i])) return false;
+    }
+    return same_people(a, b);
+}
+
+typedef enum {
+    MIGRATE, LOAD, VOICE_SAVE, IDLE_SAVE, MEMORY_EDIT,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    WEB_SAVE, PERSONA_SAVE,
+#endif
+} operation_t;
 
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
 // Legacy records remain readable and deletable. Editing another field must
@@ -375,10 +386,18 @@ static qr_profile_result_t mutate_record(qr_profile_t *stored, char *buf, const 
 static qr_profile_result_t access_record(qr_profile_t *p, operation_t op, const mutation_t *mutation)
 {
     bool writing = op == VOICE_SAVE || op == IDLE_SAVE;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    writing = writing || op == WEB_SAVE || op == PERSONA_SAVE;
+#endif
     if (op != MIGRATE && (!p || (writing && !qr_profile_valid(p)))) return QR_PROFILE_INVALID;
     if (op == LOAD) memset(p, 0, sizeof(*p));
     if (atomic_flag_test_and_set(&busy)) return QR_PROFILE_BUSY;
     qr_profile_result_t result;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    // Capture both boundaries. An RX transition during the DATA read
+    // cannot turn an already restricted save into a full profile edit.
+    if (op == WEB_SAVE && atomic_load(&session_active)) op = PERSONA_SAVE;
+#endif
     /* If a wake starts after this check, its load sees BUSY (blank guest)
      * or the committed snapshot. No second profile is put on the RX stack. */
     if (op == IDLE_SAVE && atomic_load(&session_active)) {
@@ -404,6 +423,9 @@ static qr_profile_result_t access_record(qr_profile_t *p, operation_t op, const 
                 if (p->revision != stored->revision) {
                     result = fail(QR_PROFILE_CONFLICT, "revision_conflict");
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+                } else if ((op == PERSONA_SAVE || (op == WEB_SAVE && atomic_load(&session_active))) &&
+                           !same_people(stored, p)) {
+                    result = QR_PROFILE_BUSY;
                 } else if (!memory_changes_allowed(stored, p)) {
                     result = fail(QR_PROFILE_INVALID, "memory_invalid");
 #endif
@@ -452,6 +474,11 @@ qr_profile_result_t qr_profile_save_when_idle(qr_profile_t *p)
 }
 
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+qr_profile_result_t qr_profile_save_web(qr_profile_t *p, bool service_idle)
+{
+    return access_record(p, service_idle ? WEB_SAVE : PERSONA_SAVE, NULL);
+}
+
 qr_profile_result_t qr_memory_mutate(uint8_t slot, qr_profile_revision_t revision,
                                      const qr_memory_request_t *req,
                                      bool (*current)(void *), void *ctx,

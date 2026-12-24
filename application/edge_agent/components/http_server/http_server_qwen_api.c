@@ -567,9 +567,12 @@ static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned
     if (cJSON_IsTrue(activate)) p->active = slot;
     if (!qr_profile_valid(p)) return QR_PROFILE_INVALID;
     if (!http_server_config_try_lock()) return QR_PROFILE_BUSY;
-    qr_profile_result_t result = service_idle() ? qr_profile_save_when_idle(p) : QR_PROFILE_BUSY;
 #if QWEN_HTTP_W4
-    if (result == QR_PROFILE_OK) qr_service_profile_saved(p->revision);
+    uint64_t previous = p->revision;
+    qr_profile_result_t result = qr_profile_save_web(p, service_idle());
+    if (result == QR_PROFILE_OK && previous != p->revision) qr_service_profile_saved(p->revision);
+#else
+    qr_profile_result_t result = service_idle() ? qr_profile_save_when_idle(p) : QR_PROFILE_BUSY;
 #endif
     http_server_config_unlock();
     return result;
