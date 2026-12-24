@@ -134,6 +134,7 @@ export type QwenSettings = {
   ws_url: string;
   model: string;
   voice: string;
+  custom_voice?: string;
   vad_mode: 'semantic_vad' | 'server_vad';
   idle_seconds?: number;
 };
@@ -161,6 +162,7 @@ export type QwenResponse = QwenSettings & {
   recovery_required: boolean;
   diagnostics?: QwenDiagnostics;
   running_voice?: string;
+  running_custom_voice?: string;
   running_vad_mode?: QwenSettings['vad_mode'] | '';
   running_idle_seconds?: number;
   restart_required?: boolean;
@@ -181,6 +183,8 @@ export type StatusInfo = {
   qwen_state?: 'disabled' | 'unconfigured' | 'connecting' | 'ready' | 'error' | 'standby' | 'sleeping';
   /** Model selected at service start. Empty if inactive, absent on HTTP and older firmware. */
   qwen_model?: string;
+  qwen_voice?: string;
+  qwen_custom_voice?: string;
   qwen_wifi_modes?: boolean;
   qwen_reason?: string;
   qwen_https?: boolean;

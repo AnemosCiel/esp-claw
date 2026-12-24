@@ -226,7 +226,9 @@ export const zhCn: Dict = {
   qwenCombinedSave: '下方启动按钮会同时保存上方的 Wi-Fi 和语音配置。',
   qwenSaveVoice: '仅保存语音设置',
   qwenDiscardWifi: '撤销网络更改',
-  qwenInterrupt: '回答时可以直接插话，也可以说“等一下”“暂停”或“停一下”后接着说。说完打断词停顿时她会回“你说”，提示响起后请听完再说。Momo、Cici、Tina 使用本地语音应答。背景声音仍可能造成误打断。',
+  qwenInterrupt: import.meta.env.MODE === 'realtime'
+    ? '回答时可以直接插话，也可以说“等一下”“暂停”或“停一下”后接着说。说完打断词后如果停顿，内置音色 Momo、Cici、Tina 会回应“你说”，复刻音色则播放 80 ms 短提示音。提示响起后请听完再说。背景声音仍可能造成误打断。'
+    : '回答时可以直接插话，也可以说“等一下”“暂停”或“停一下”后接着说。说完打断词停顿时她会回“你说”，提示响起后请听完再说。Momo、Cici、Tina 使用本地语音应答。背景声音仍可能造成误打断。',
   qwenVadHint: '语义过滤结合语意判断一句话是否说完，常规检测根据声音和停顿断句。',
   qwenInvalidVoice: '请从当前模型支持的音色中选择。',
   qwenMomo: '茉兔 · Momo',

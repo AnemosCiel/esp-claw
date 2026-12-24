@@ -222,7 +222,9 @@ export const en = {
   qwenCombinedSave: 'Starting below saves both Wi-Fi and voice settings.',
   qwenSaveVoice: 'Save voice settings only',
   qwenDiscardWifi: 'Undo network edits',
-  qwenInterrupt: 'You can speak while she is answering, or say “等一下”, “暂停” or “停一下” and continue. If you pause after a stop phrase, she replies “你说”. Once the prompt starts, wait for it to finish. Momo, Cici and Tina use local voice prompts. Background sounds may still cause interruptions.',
+  qwenInterrupt: import.meta.env.MODE === 'realtime'
+    ? 'You can speak while she is answering, or say “等一下”, “暂停” or “停一下” and continue. If you pause after a stop phrase, the built-in voices Momo, Cici and Tina reply “你说”. A cloned voice uses a short 80 ms tone. Once the prompt starts, wait for it to finish. Background sounds may still cause interruptions.'
+    : 'You can speak while she is answering, or say “等一下”, “暂停” or “停一下” and continue. If you pause after a stop phrase, she replies “你说”. Once the prompt starts, wait for it to finish. Momo, Cici and Tina use local voice prompts. Background sounds may still cause interruptions.',
   qwenVadHint: 'Semantic filtering uses meaning to identify the end of a turn. Standard detection uses sound and pauses.',
   qwenInvalidVoice: 'Select a voice supported by this model.',
   qwenMomo: 'Momo · 茉兔',

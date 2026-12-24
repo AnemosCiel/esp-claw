@@ -645,10 +645,12 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         const { clear_api_key, ...fields } = obj;
         settings = {
           ...(runtime ? {
+            running_custom_voice: settings.running_custom_voice ?? '',
             running_voice: settings.running_voice, running_vad_mode: settings.running_vad_mode,
             running_idle_seconds: settings.running_idle_seconds, persona_pending: settings.persona_pending,
             restart_required: !!(obj.api_key || clear_api_key || !obj.enabled || obj.ws_url !== settings.ws_url),
-            wake_pending: obj.voice !== settings.running_voice || obj.vad_mode !== settings.running_vad_mode ||
+            wake_pending: obj.custom_voice !== (settings.running_custom_voice ?? '') ||
+              obj.voice !== settings.running_voice || obj.vad_mode !== settings.running_vad_mode ||
               obj.idle_seconds !== settings.running_idle_seconds,
           } : {}),
           ...fields,
@@ -811,12 +813,49 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       check(idle.value === '15' && quick().disabled && save().disabled &&
         snapshot().includes('Tina') && snapshot().includes('server_vad') && !snapshot().includes(pending),
         'Legacy settings default to 15 seconds with the reported runtime shown separately');
+      check(main.textContent.includes(text('内置音色 Momo、Cici、Tina 会回应“你说”',
+        'built-in voices Momo, Cici and Tina reply “你说”')) &&
+        main.textContent.includes(text('复刻音色则播放 80 ms 短提示音', 'A cloned voice uses a short 80 ms tone')),
+        'Explain the built-in and cloned interruption cues separately');
+      const custom = () => field(text('百炼复刻音色 ID', 'Model Studio voice ID'));
+      const shortId = 'aB-1_23z';
+      const longId = 'Z' + 'a'.repeat(254) + '0';
+      check(custom().value === '', 'Legacy settings show an empty ID');
+      for (const bad of ['abcdefg', longId + '1', '1abcdefg', '_abcdefg', '-abcdefg', 'abcdefg-',
+        'abcdefg_', 'abcdef g', 'abcdef"g', 'abc中文def', 'abc\tdefg', shortId + '\n', ' ' + shortId, shortId + ' ']) {
+        input(custom(), bad);
+        check(custom().value === bad && quick().disabled && save().disabled && !posts.length,
+          'Reject invalid voice ID without trimming or truncating');
+      }
+      input(custom(), shortId);
+      check(!save().disabled && !quick().disabled, 'Accept a mixed eight-character ID');
+      input(custom(), longId);
+      quick().click();
+      await until(() => snapshot().includes(longId) && snapshot().includes(pending) && save().disabled,
+        'Saved ID should appear in the next-wake snapshot');
+      check(posts.at(-1).obj.custom_voice === longId && posts.at(-1).obj.voice === 'Tina' &&
+        !snapshot().split(pending)[0].includes(longId), 'Preserve base style and active session');
+      const wake = async (id) => {
+        Object.assign(settings, { running_custom_voice: id, wake_pending: false });
+        button(text('刷新运行值', 'Refresh runtime')).click();
+        await until(() => !snapshot().includes(pending), 'Wake must apply the saved ID');
+      };
+      await wake(longId);
+      check(snapshot().includes(longId) && snapshot().includes('Tina'), 'Show active ID and base style');
+      button(text('清空复刻音色 ID', 'Clear voice ID')).click();
+      save().click();
+      await until(() => snapshot().includes(pending) && save().disabled, 'Clearing ID should be pending');
+      check(posts.at(-1).obj.custom_voice === '' && snapshot().split(pending)[0].includes(longId) &&
+        !snapshot().split(pending)[1].includes(longId), 'Clear ID explicitly without changing the current voice');
+      await wake('');
+      check(!snapshot().includes(longId) && snapshot().includes('Tina'), 'Restore built-in voice after wake');
+      const voicePosts = posts.length;
       chooseField(voice(), 'Cici');
       chooseField(vad, 'semantic_vad');
       for (const forged of ['0', '8', '16', '1e1', '10.5', 'NaN', '030']) {
         idle.add(new w.Option(forged, forged));
         chooseField(idle, forged);
-        check(save().disabled && quick().disabled && !posts.length, 'Reject non-preset standby time ' + forged);
+        check(save().disabled && quick().disabled && posts.length === voicePosts, 'Reject non-preset standby time ' + forged);
       }
       for (const seconds of [10, 30, 15]) {
         chooseField(idle, String(seconds));
@@ -826,7 +865,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
           'Hot save did not return a pending snapshot');
         assert.deepEqual(posts.at(-1).obj, {
           enabled: true, api_key: '', clear_api_key: false, ws_url: canonical, model: omni38,
-          voice: 'Cici', vad_mode: 'semantic_vad', idle_seconds: seconds,
+          voice: 'Cici', vad_mode: 'semantic_vad', idle_seconds: seconds, custom_voice: '',
         });
         check(!d.querySelector('[role=dialog]') && !calls.includes('/api/restart') &&
           snapshot().includes('Tina') && snapshot().includes('Cici') &&
@@ -844,9 +883,25 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       await until(() => !snapshot().includes(persona), 'Stale persona after wake');
       check(!snapshot().includes('Tina') && !snapshot().includes(pending) && snapshot().includes('Cici') &&
         voice().value === 'Momo' && !save().disabled, 'Refresh shows applied values and preserves edits');
+      let confirmations = 0;
+      let proceed = false;
+      w.confirm = () => { confirmations++; return proceed; };
+      input(custom(), shortId);
+      input(endpointField(), 'ws-test');
+      save().click();
+      await until(() => snapshot().includes(shortId) && save()?.disabled, 'Equivalent workspace should save');
+      check(!confirmations, 'Same host in another form requires no confirmation');
+      const beforeChange = posts.length;
+      input(endpointField(), 'ws-another');
       input(key(), 'new-secret');
       save().click();
+      check(confirmations === 1 && posts.length === beforeChange && custom().value === shortId &&
+        key().value === 'new-secret' && endpointField().value === 'ws-another', 'Cancel preserves draft');
+      proceed = true;
+      save().click();
       await until(() => d.querySelector('[role=dialog]'), 'Key changes still require a restart');
+      check(confirmations === 2 && posts.at(-1).obj.custom_voice === shortId,
+        'Confirmed workspace change retains the typed voice ID');
       check(snapshot().includes(text('待重启生效', 'require a restart')) && !calls.includes('/api/restart'),
         'Restart remains explicit for saved credentials');
       return;
@@ -1396,7 +1451,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         enabled: true, api_key: 'demo-val', clear_api_key: false,
         ws_url: 'wss://' + host + '/api-ws/v1/realtime?model=' + requestedModel,
         model: requestedModel, voice: 'Momo', vad_mode: 'semantic_vad',
-        ...(realtime ? { idle_seconds: 15 } : {}),
+        ...(realtime ? { idle_seconds: 15, custom_voice: '' } : {}),
       });
       check(key().value === '' && !main.textContent.includes('已就绪'), 'No secret or false ready');
       return;
@@ -1463,7 +1518,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     check(posts[0].init.redirect === 'error', 'No redirect');
     check(posts[0].init.headers['Content-Type'] === 'application/json', 'JSON content type');
     check(
-      Object.keys(posts[0].obj).length === (realtime ? 8 : 7) && !('recovery_required' in posts[0].obj),
+      Object.keys(posts[0].obj).length === (realtime ? 9 : 7) && !('recovery_required' in posts[0].obj),
       'POST excludes recovery metadata',
     );
     check(key().value === '' && key().placeholder === 'sk-****', 'Mask is placeholder only');
@@ -1562,7 +1617,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
 testApiGuard()
   .then(() => {
     if (!realtime) {
-      check(!html.includes(volumePath) && !html.includes(probePath) && !html.includes('idle_seconds') &&
+      check(!html.includes(volumePath) && !html.includes(probePath) && !html.includes('idle_seconds') && !html.includes('custom_voice') &&
           !html.includes('千问大小姐') && !html.includes('memory10') && !html.includes('sourceSlot:'),
         'Legacy bundle excludes dedicated APIs and profile extensions');
       return test(false);

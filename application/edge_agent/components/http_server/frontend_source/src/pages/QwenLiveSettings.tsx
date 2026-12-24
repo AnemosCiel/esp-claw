@@ -1,7 +1,7 @@
 import { createEffect, createSignal, on, onCleanup, Show, type ParentComponent } from 'solid-js';
 import { fetchQwenSettings, testQwenConnection, type QwenResponse } from '../api/client';
 import { Button } from '../components/ui/Button';
-import { SelectInput } from '../components/ui/FormField';
+import { SelectInput, TextArea } from '../components/ui/FormField';
 import { currentLocale, t } from '../i18n';
 import { configGeneration } from '../state/config';
 
@@ -17,11 +17,15 @@ const messages = {
 };
 type Result = keyof typeof messages;
 const zh = () => currentLocale() === 'zh-cn';
+export const validCustomVoice = (id: string) =>
+  id === '' || /^[A-Za-z][A-Za-z0-9_-]{6,254}[A-Za-z0-9]$/.test(id);
 export const idleChoices = [10, 15, 30];
 export const savedIdle = (value: number | undefined) => value ?? 15;
 
 export const QwenLiveSettings: ParentComponent<{
   saved: QwenResponse;
+  customVoice: string;
+  onVoiceId: (id: string) => void;
   idle?: number;
   onIdle: (seconds: number) => void;
   endpoint: string;
@@ -91,10 +95,11 @@ export const QwenLiveSettings: ParentComponent<{
       if (mounted) setRefreshing(false);
     }
   };
-  const describe = (voice?: string, vad?: string, seconds?: number) => {
+  const describe = (voice?: string, vad?: string, seconds?: number, custom?: string) => {
     if (!voice || !['Momo', 'Cici', 'Tina'].includes(voice) ||
         !['server_vad', 'semantic_vad'].includes(vad ?? '') || !idleChoices.includes(seconds ?? 0)) return '—';
-    return [voice, t(vad === 'server_vad' ? 'qwenServer' : 'qwenSemantic'),
+    return [custom ? custom + (zh() ? '（语气 ' : ' (style ') + voice + (zh() ? '）' : ')') : voice,
+      t(vad === 'server_vad' ? 'qwenServer' : 'qwenSemantic'),
       seconds + (zh() ? ' 秒' : ' s')].join(' · ');
   };
   return (
@@ -109,6 +114,17 @@ export const QwenLiveSettings: ParentComponent<{
         <span class="qc-note" role="status">{result() ? messages[result()!][zh() ? 0 : 1] : ''}</span>
       </div>
       {props.children}
+      <TextArea label={zh() ? '百炼复刻音色 ID（可选）' : 'Model Studio voice ID (optional)'}
+        rows={2} style={{ 'min-height': 'auto' }} autocomplete="off" autocapitalize="none"
+        value={props.customVoice} onInput={(event) => props.onVoiceId(event.currentTarget.value)}
+        hint={zh() ? '请填写当前北京业务空间为 qwen3.8-omni-flash-realtime 复刻的 voice_id。所选内置音色决定语气，留空恢复内置声音。保存后下次唤醒生效。'
+          : 'Use a voice_id cloned for qwen3.8-omni-flash-realtime in this Beijing workspace. The built-in voice sets the style. Leave blank to restore its sound. Changes apply on the next wake after saving.'}
+        error={!validCustomVoice(props.customVoice) && (zh()
+          ? '请输入 8–256 个英文字母、数字、短横线或下划线，以字母开头，以字母或数字结尾。'
+          : 'Use 8–256 letters (A-Z, a-z), digits, hyphens or underscores. Start with a letter and end with a letter or digit.')} />
+      <Button class="qc-tool" size="xs" disabled={!props.customVoice} onClick={() => props.onVoiceId('')}>
+        {zh() ? '清空复刻音色 ID' : 'Clear voice ID'}
+      </Button>
       <SelectInput label={zh() ? '普通回答后待机时长' : 'Standby after a reply'}
         value={String(props.idle)} onChange={(event) => {
           const value = event.currentTarget.value;
@@ -116,7 +132,7 @@ export const QwenLiveSettings: ParentComponent<{
         }}>
         {idleChoices.map((seconds) => <option value={seconds}>{seconds}{zh() ? ' 秒' : ' seconds'}</option>)}
       </SelectInput>
-      <div class="qc-note qc-runtime" aria-live="polite">
+      <div class="qc-note qc-runtime" style={{ "overflow-wrap": "anywhere" }} aria-live="polite">
         <div class="qc-row">
           <strong>{zh() ? '本次运行' : 'Running now'}</strong>
           <Button size="xs" class="qc-tool" disabled={refreshing()} onClick={() => void refresh()}>
@@ -124,10 +140,10 @@ export const QwenLiveSettings: ParentComponent<{
           </Button>
         </div>
         <p>{snapshot().running_voice === '' ? (zh() ? '语音服务未运行' : 'Voice service is inactive')
-          : describe(snapshot().running_voice, snapshot().running_vad_mode, snapshot().running_idle_seconds)}</p>
+          : describe(snapshot().running_voice, snapshot().running_vad_mode, snapshot().running_idle_seconds, snapshot().running_custom_voice)}</p>
         <Show when={snapshot().wake_pending && snapshot().running_voice}>
           <p>{zh() ? '已保存 · 下次唤醒' : 'Saved · Next wake'} · {describe(snapshot().voice,
-            snapshot().vad_mode, savedIdle(snapshot().idle_seconds))}</p>
+            snapshot().vad_mode, savedIdle(snapshot().idle_seconds), snapshot().custom_voice)}</p>
         </Show>
         <Show when={snapshot().persona_pending && snapshot().running_voice}>
           <p>{zh() ? '已保存人设，下次唤醒生效。' : 'Saved persona applies on the next wake.'}</p>
