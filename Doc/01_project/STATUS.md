@@ -1,9 +1,13 @@
 # 项目状态
 
-2026-12-24（UTC+8）｜`feat/s31-voice-ux-sprint-a`｜Sprint A 与 A+ 统一试用候选 `4cb72220` 完成离线核验，独立复审 GO、越界核查通过，尚未上板。专用版固定唤醒词为“千问大小姐”，支持可选百炼复刻音色 ID。空目录净树 full 124/124、compat 19/19、frontend 12/12。专用 APP 4,022,320 B，占 OTA 76.7197%，兼容版余 4,384 B，与 Sprint A 持平。实板、真实百炼复刻及动态内存尚待验证。
+2026-12-24（UTC+8）｜`feat/s31-voice-ux-sprint-a`｜Sprint A 与 A+ 统一专用版 `4cb72220` 已获授权在活动试用槽 `ota_1` 原位更新，启动和只读巡检通过。可喊“千问大小姐”开始实板语音试用。真人听感、真实百炼复刻音色和动态资源仍待现场验收。
+
+- COM4 两份独立 16 MiB 备份逐字节一致。按 PM 裁定将 `ota_1` 从 Wave 4 `a2c6a8b9` 更新到 `4cb72220`，第二条选择记录由 14 更新至 16。原 `ota_0`（`94244d19`）和序号 13 完整保留。复位前全片与预期逐字节一致，APP 和第二条选择记录以外差异 0 B。
+- 18:14（UTC+8）从 `0x520000` 启动，ELF 匹配。观察 26.03 s 无异常或重启，MN7 五字唤醒词和三条打断词正确。语音任务就绪，Wi-Fi 在线，问候预取成功。四次只读 HTTPS 指纹核验通过，`boot_id` 稳定，状态 `sleeping`，待机 15 s，复刻 ID 为空，音量 90、未静音。已确认系统时间达到预取要求，未直接观察 SNTP 成功回调。
+- 独立复审 GO、越界核查通过。空目录净树 full 124/124、compat 19/19、frontend 12/12。专用 APP 4,022,320 B，占 OTA 76.7197%，兼容版余 4,384 B，与 Sprint A 持平。
 
 - [Sprint A 规格](../../openspec/changes/20261224-s31-voice-ux-sprint-a/delta-spec.md)、[A+ 规格](../../openspec/changes/20261224-s31-custom-voice-id/delta-spec.md)与[A+ 任务实耗](../../openspec/changes/20261224-s31-custom-voice-id/tasks.md)
-- [统一离线核验与产物哈希](../03_qa/bench/S31_voice_ux_sprint_aplus.md)、[Sprint A 历史核验](../03_qa/bench/S31_voice_ux_sprint_a.md)、[使用指南](../02_specs/S31_Qwen_guide.md)与[待授权现场清单](../03_qa/S31_field_checklist.md)
+- [统一试烧、回读与启动证据](../03_qa/bench/S31_voice_ux_sprint_aplus.md)、[Sprint A 历史核验](../03_qa/bench/S31_voice_ux_sprint_a.md)、[使用指南](../02_specs/S31_Qwen_guide.md)与[现场清单](../03_qa/S31_field_checklist.md)
 
 ## 历史状态
 
