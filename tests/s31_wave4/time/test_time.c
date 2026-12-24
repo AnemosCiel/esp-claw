@@ -162,7 +162,7 @@ size_t test_strlcpy(char *dst, const char *src, size_t n) { return snprintf(dst,
 void test_log_info(const char *tag, const char *fmt, ...) {}
 #if S31_WAVE4
 static qr_config_t stored = {.enabled=true, .api_key="x", .ws_url="endpoint-a", .voice="Momo",
-                             .vad_mode="semantic_vad", .idle_seconds=15};
+                             .vad_mode="semantic_vad", .idle_seconds=15, .custom_voice="Boot-001"};
 static const qr_config_t *borrowed;
 static bool load_failed;
 int qr_config_load(qr_config_t *cfg)
@@ -181,6 +181,7 @@ int qr_audio_start(qr_audio_handle_t *out, const char *voice)
 {
 #if S31_WAVE4
     CHECK(volume && indicator);
+    CHECK(!strcmp(voice, stored.custom_voice));
 #endif
     *out = &sample;
     audio_live = true;
@@ -216,6 +217,26 @@ static void check_settings(void)
     qr_settings_status_t state;
     qr_service_settings(&stored, &state);
     CHECK(!state.wake_pending && !state.restart_required && state.idle_seconds == 10);
+    memset(stored.custom_voice, 'a', 256);
+    stored.custom_voice[256] = 0;
+    qr_service_settings(&stored, &state);
+    CHECK(state.wake_pending && !state.restart_required && !strcmp(state.custom_voice, "Boot-001"));
+    load_failed = true;
+    qr_service_apply_wake();
+    CHECK(!strcmp(qr_effective_voice(borrowed), "Boot-001"));
+    load_failed = false;
+    qr_service_apply_wake();
+    qr_service_settings(NULL, &state);
+    CHECK(!strcmp(state.custom_voice, stored.custom_voice) && !strcmp(state.voice, "Momo"));
+    stored.custom_voice[0] = 'A';
+    qr_service_settings(&stored, &state);
+    CHECK(state.wake_pending && state.custom_voice[0] == 'a');
+    stored.custom_voice[0] = 0;
+    qr_service_settings(&stored, &state);
+    CHECK(state.wake_pending && !state.restart_required && strlen(qr_effective_voice(borrowed)) == 256);
+    qr_service_apply_wake();
+    qr_service_settings(&stored, &state);
+    CHECK(!state.wake_pending && !state.custom_voice[0] && !strcmp(qr_effective_voice(borrowed), "Momo"));
     strcpy(stored.voice, "Tina");
     strcpy(stored.vad_mode, "server_vad");
     stored.idle_seconds = 30;

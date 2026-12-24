@@ -303,14 +303,17 @@ void qr_service_settings(const qr_config_t *saved, qr_settings_status_t *out)
     const qr_config_t *running = s_service.config;
     if (running) {
         strlcpy(out->voice, running->voice, sizeof(out->voice));
+        strlcpy(out->custom_voice, running->custom_voice, sizeof(out->custom_voice));
         strlcpy(out->vad_mode, running->vad_mode, sizeof(out->vad_mode));
         out->idle_seconds = running->idle_seconds;
         out->persona_pending = s_service.saved_revision > s_service.applied_revision;
-        out->wake_pending = out->persona_pending || strcmp(saved->voice, running->voice) ||
-                            strcmp(saved->vad_mode, running->vad_mode) ||
-                            saved->idle_seconds != running->idle_seconds;
     }
     portEXIT_CRITICAL(&s_service.lock);
+    if (!saved) return;
+    out->wake_pending = running && (out->persona_pending || strcmp(saved->voice, out->voice) ||
+                                   strcmp(saved->custom_voice, out->custom_voice) ||
+                                   strcmp(saved->vad_mode, out->vad_mode) ||
+                                   saved->idle_seconds != out->idle_seconds);
     // Credential fields and the service lifetime never change after boot.
     out->restart_required = running ? !saved->enabled || strcmp(saved->api_key, running->api_key) ||
                                       strcmp(saved->ws_url, running->ws_url) : saved->enabled;
@@ -327,6 +330,7 @@ void qr_service_apply_wake(void)
         qr_config_t *running = s_service.worker_config;
         if (running) {
             strcpy(running->voice, saved->voice);
+            strcpy(running->custom_voice, saved->custom_voice);
             strcpy(running->vad_mode, saved->vad_mode);
             running->idle_seconds = saved->idle_seconds;
         }
@@ -359,7 +363,11 @@ esp_err_t qwen_realtime_start(void)
     } else {
         qr_status_set("standby", "Starting offline wake model, ES8311 and AEC");
         qr_audio_handle_t audio = NULL;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        err = qr_audio_start(&audio, qr_effective_voice(cfg));
+#else
         err = qr_audio_start(&audio, cfg->voice);
+#endif
         if (err != ESP_OK) {
             const char *reason = "Offline wake model, ES8311 or AEC initialization failed. Check the device log";
             if (err == ESP_ERR_NO_MEM) {

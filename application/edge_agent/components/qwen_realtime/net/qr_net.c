@@ -1222,14 +1222,20 @@ static void prefetch(net_t *n)
     int64_t start = esp_timer_get_time();
     n->prefetch_deadline_us = start + PREFETCH_TOTAL_MS * 1000;
     if (prefetch_stop(n)) goto done;
-    // The profile is only a local cache key. The wire format has no
-    // profile, memory, previous conversation, skills or microphone input.
+    // Only the selected style supplement can accompany the base tone.
+    // Keep people, memories, history, skills and microphone input local.
     qr_persona_t *p = &n->buf->persona;
     qr_persona_open(p, n->cfg);
     bool prepared = p->loaded && qr_cache_prepare(&p->profile);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    prepared = prepared && !prefetch_stop(n) &&
+               qr_prefetch_update(n->buf->update, sizeof(n->buf->update), n->cfg, &p->profile);
+#endif
     qr_persona_close(p);
     if (!prepared || prefetch_stop(n) ||
+#if !defined(S31_WAVE4) || S31_WAVE4 != 1
         !qr_prefetch_update(n->buf->update, sizeof(n->buf->update), n->cfg->model, n->cfg->voice) ||
+#endif
         tcpip_try_callback(resolve_boot_host, n) != ERR_OK) goto done;
     while (!atomic_load(&boot_dns) && !prefetch_stop(n)) vTaskDelay(pdMS_TO_TICKS(POLL_MS));
     if (atomic_load(&boot_dns) != 1 || prefetch_stop(n) || !sta_up() ||
@@ -1265,7 +1271,11 @@ done:
 static void rx_worker(void *arg)
 {
     net_t *n = arg;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    qr_cache_bind(n->cfg->voice, qr_effective_voice(n->cfg));
+#else
     qr_cache_init(n->cfg->voice);
+#endif
     bool boot = true;
     for (;;) {
         qr_audio_set_ready(n->audio, false, 0);
@@ -1313,12 +1323,10 @@ static void rx_worker(void *arg)
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
         // The previous TX and audio borrowers have retired. Only a real wake
         // may change this snapshot, never a WSS retry or silent refresh.
-        qr_voice_id_t previous = qr_voice_id(n->cfg->voice);
         qr_service_apply_wake();
-        if (previous != qr_voice_id(n->cfg->voice)) {
-            qr_audio_set_voice(n->audio, n->cfg->voice);
-            qr_cache_init(n->cfg->voice);
-        }
+        const char *effective = qr_effective_voice(n->cfg);
+        // Custom IDs have no QRA2 slot, so the handoff uses its 80 ms cue.
+        if (qr_cache_bind(n->cfg->voice, effective)) qr_audio_set_voice(n->audio, effective);
 #endif
         qr_persona_open(&n->buf->persona, n->cfg);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1

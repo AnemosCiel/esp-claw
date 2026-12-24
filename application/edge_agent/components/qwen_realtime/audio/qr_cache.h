@@ -15,6 +15,11 @@ typedef qr_adpcm_clip_t qr_cache_clip_t;
 
 // RX owner only. Prepare and replace only while audio has released its clip.
 void qr_cache_init(const char *voice);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// Bind the validated wake snapshot. True means refresh the local cue too,
+// even if no PSRAM is available for a greeting.
+bool qr_cache_bind(const char *base, const char *effective);
+#endif
 bool qr_cache_prepare(const qr_profile_t *profile);
 bool qr_cache_put(const int16_t *pcm, size_t count, unsigned hz);
 

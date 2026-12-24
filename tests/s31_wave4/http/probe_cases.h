@@ -124,6 +124,75 @@ static void test_settings(void)
     CHECK(writes == 4 && saved.idle_seconds == 30);
 }
 
+#define CUSTOM(id) FORM ",\"custom_voice\":\"" id "\"}"
+static void test_custom_voice(void)
+{
+    qr_config_t decoded;
+    memset((unsigned char *)&saved + 1017, 0, 1024); /* pre-Sprint-A V2 */
+    CHECK(qr_config_load(&decoded) == ESP_OK && decoded.enabled && decoded.idle_seconds == 15 &&
+          !decoded.custom_voice[0] && !strcmp(qr_effective_voice(&decoded), "Momo") && writes == 4);
+    strcpy(saved.custom_voice, "Old-Mode");
+    CHECK(qr_config_load(&decoded) == ESP_OK && !decoded.enabled && qr_config_valid(&decoded) &&
+          !memcmp(decoded.custom_voice, (char[257]){0}, sizeof(decoded.custom_voice)));
+    saved.reserved[0] = 1;
+    saved.idle_seconds = 30;
+    CHECK(qr_config_load(&decoded) == ESP_OK && !decoded.enabled && qr_config_valid(&decoded) &&
+          !memcmp(decoded.custom_voice, (char[257]){0}, sizeof(decoded.custom_voice)) &&
+          decoded.idle_seconds == 15 && writes == 4);
+    saved.reserved[0] = 0;
+    memset(saved.custom_voice, 0, sizeof(saved.custom_voice));
+    saved.idle_seconds = 15;
+    voice = "speaking";
+    CHECK(request(1, CUSTOM("A1-b_cD9")) == 200 && !strcmp(saved.custom_voice, "A1-b_cD9") &&
+          strstr(response, "\"running_custom_voice\":\"\"") && strstr(response, "\"wake_pending\":true"));
+    CHECK(request(1, FORM "}") == 200 && !strcmp(saved.custom_voice, "A1-b_cD9"));
+    CHECK(request(0, "") == 200 && strstr(response, "\"custom_voice\":\"A1-b_cD9\"") &&
+          strstr(response, "\"voice\":\"Momo\"") && !strstr(response, "fake-token"));
+    strcpy(active_id, saved.custom_voice);
+    CHECK(request(1, CUSTOM("a1-b_cD9")) == 200 && strstr(response, "\"wake_pending\":true") &&
+          strstr(response, "\"running_custom_voice\":\"A1-b_cD9\""));
+    char id[258], body[1024];
+    memset(id, 'x', 256);
+    id[256] = 0;
+    snprintf(body, sizeof(body), CUSTOM("%s"), id);
+    CHECK(request(1, body) == 200 && !strcmp(saved.custom_voice, id) && strstr(response, id));
+    CHECK(qr_config_load(&decoded) == ESP_OK && !strcmp(qr_effective_voice(&decoded), id));
+    unsigned before = writes;
+    id[256] = 'x';
+    id[257] = 0;
+    snprintf(body, sizeof(body), CUSTOM("%s"), id);
+    const char *bad[] = {
+        body, CUSTOM("Abcd123"), CUSTOM("1abcdefg"), CUSTOM("-abcdefg"), CUSTOM("_abcdefg"),
+        CUSTOM("Abcdefg-"), CUSTOM("Abcdefg_"), CUSTOM("Abcd efgh"), CUSTOM("Abcdefgh "),
+        CUSTOM(" Abcdefgh"), CUSTOM("Abcd\\\"efgh"), CUSTOM("Abcd\\u4e2defgh"), CUSTOM("Abcd\\nefgh"),
+        CUSTOM("Abcdefgh\\u0000x"), FORM ",\"custom_voice\":null}", FORM ",\"custom_voice\":true}",
+        FORM ",\"custom_voice\":\"Abcdefgh\",\"custom_\\u0076oice\":\"\"}", FORM ",\"Custom_voice\":\"\"}"
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i) CHECK(request(1, bad[i]) == 400);
+    CHECK(writes == before && !memcmp(&decoded, &saved, sizeof(saved)));
+    strcpy(decoded.voice, "Clone-01");
+    CHECK(!qr_config_valid(&decoded));
+    memset(saved.custom_voice, 'A', sizeof(saved.custom_voice));
+    CHECK(qr_config_load(&decoded) == ESP_ERR_INVALID_RESPONSE && !decoded.enabled);
+    CHECK(qr_config_save(&saved) == ESP_ERR_INVALID_ARG && writes == before);
+    saved.custom_voice[256] = 0;
+    CHECK(request(1, CUSTOM("")) == 200 && strstr(response, "\"wake_pending\":true") &&
+          !memcmp(saved.custom_voice, (char[257]){0}, sizeof(saved.custom_voice)));
+
+    unsigned prior_reads = reads;
+    ctx.services.get_wifi_status = wifi_status;
+    httpd_req_t req = {.method=HTTP_GET, .handle=&tls};
+    CHECK(status_handler(&req) == ESP_OK && strstr(response, "\"qwen_voice\":\"Momo\"") &&
+          strstr(response, "\"qwen_custom_voice\":\"A1-b_cD9\""));
+    ctx.storage_readonly = true;
+    CHECK(status_handler(&req) == ESP_OK && !strstr(response, "qwen_custom_voice"));
+    ctx.storage_readonly = false;
+    req.handle = &plain;
+    CHECK(status_handler(&req) == ESP_OK && !strstr(response, "qwen_voice") && !strstr(response, "A1-b_cD9"));
+    CHECK(reads == prior_reads);
+    voice = "standby";
+}
+
 #define SWITCH "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n" \
                "Sec-WebSocket-Accept: aaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n"
 #define OK SWITCH "\x81\x1a" "{\"type\":\"session.created\"}"

@@ -190,7 +190,7 @@ int main(void)
 {
     qr_profile_t profile;
     qr_profile_defaults(&profile);
-    qr_cache_init("Momo");
+    CHECK(qr_cache_bind("Momo", "Momo"));
     CHECK(qr_cache_prepare(&profile));
     boundaries();
     response();
@@ -214,8 +214,33 @@ int main(void)
         CHECK(capture(3073, NORMAL));
         compare_cache(reference + 10, samples);
     }
-    qr_cache_init("Tina");
+    // The same wake target retains a greeting. A new target must not lend
+    // the previous clip even before a fresh profile has been prepared.
+    CHECK(!qr_cache_bind("Momo", "Momo"));
+    CHECK(qr_cache_prepare(&profile) && qr_cache_pick(&clip));
+    char id[258];
+    memset(id, 'a', 256);
+    id[256] = 0;
+    CHECK(qr_cache_bind("Momo", id) && !qr_cache_pick(&clip));
+    CHECK(qr_cache_prepare(&profile) && !qr_cache_pick(&clip) && capture(3073, NORMAL));
+    CHECK(!qr_cache_bind("Momo", id));
+    strcpy(profile.styles[QR_VOICE_TINA], "Other tone");
+    CHECK(qr_cache_prepare(&profile) && qr_cache_pick(&clip));
+    compare_cache(reference + 10, samples);
+    id[255] = 'B'; // Same buffer and first 255 bytes, different ID.
+    CHECK(qr_cache_bind("Momo", id) && !qr_cache_pick(&clip));
+    CHECK(qr_cache_prepare(&profile) && !qr_cache_pick(&clip) && capture(3073, NORMAL));
+    CHECK(qr_cache_bind("Tina", id) && !qr_cache_pick(&clip));
+    CHECK(qr_cache_prepare(&profile) && !qr_cache_pick(&clip) && capture(3073, NORMAL));
+    strcpy(profile.styles[QR_VOICE_TINA], "New tone");
+    CHECK(!qr_cache_bind("Tina", id) && qr_cache_prepare(&profile) && !qr_cache_pick(&clip));
+    CHECK(capture(3073, NORMAL) && !qr_cache_bind("Tina", id));
+    CHECK(qr_cache_bind("Tina", "Tina") && !qr_cache_pick(&clip));
     CHECK(qr_cache_prepare(&profile) && !qr_cache_pick(&clip));
+    CHECK(capture(3073, NORMAL) && qr_cache_pick(&clip));
+    id[256] = 'c';
+    id[257] = 0;
+    CHECK(qr_cache_bind("Tina", id) && !qr_cache_prepare(&profile) && !qr_cache_pick(&clip));
     printf("fir4: %u/%u checks PASS\n", checks, checks);
     return 0;
 }

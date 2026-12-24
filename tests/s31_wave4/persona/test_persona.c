@@ -73,7 +73,7 @@ static void reconnect(void)
     strcpy(disk.people[1].memories[9], "last-record");
     qr_persona_open(&p, &cfg);
     CHECK(p.loaded && loads == 1);
-    qr_cache_init(cfg.voice);
+    qr_cache_bind(cfg.voice, qr_effective_voice(&cfg));
     int16_t pcm[1600];
     for (size_t i = 0; i < 1600; ++i) pcm[i] = 1400;
     CHECK(qr_cache_prepare(&p.profile) && qr_cache_put(pcm, 1600, 16000));
@@ -129,7 +129,7 @@ static void reconnect(void)
     prepare(QR_UPDATE_CAP, 4);
     CHECK(!strstr(wire, "other-user") && !strstr(wire, "new-record") && !strstr(wire, "last-record"));
     puts(wire);
-    CHECK(qr_prefetch_update(wire, sizeof(wire), cfg.model, cfg.voice));
+    CHECK(qr_prefetch_update(wire, sizeof(wire), &cfg, &p.profile));
     CHECK(!strstr(wire, "tools") && !strstr(wire, "new-record") && !strstr(wire, "memory_manage"));
     CHECK(strstr(wire, "千问大小姐") && strstr(wire, "自称"));
     qr_persona_close(&p);
@@ -144,7 +144,7 @@ static void deferred_tone(void)
     strcpy(disk.soul, "old-soul");
     strcpy(disk.styles[voice], "old-style");
     qr_persona_open(&p, &cfg);
-    qr_cache_init(cfg.voice);
+    qr_cache_bind(cfg.voice, qr_effective_voice(&cfg));
     int16_t pcm[1600];
     for (size_t i = 0; i < 1600; ++i) pcm[i] = 1400;
     CHECK(qr_cache_prepare(&p.profile) && qr_cache_put(pcm, 1600, 16000));
@@ -225,6 +225,88 @@ static void history(void)
     qr_persona_close(&p);
 }
 
+static const char *string_field(cJSON *object, const char *key)
+{
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
+    CHECK(cJSON_IsString(item));
+    return item->valuestring;
+}
+
+static void check_route(const char *expected, bool prefetch, bool full)
+{
+    static const char *const tones[] = {"自然灵动", "温柔从容", "可爱活泼"};
+    unsigned id = qr_voice_id(cfg.voice);
+    cJSON *root = cJSON_ParseWithOpts(wire, NULL, true);
+    cJSON *session = cJSON_GetObjectItemCaseSensitive(root, "session");
+    cJSON *audio = cJSON_GetObjectItemCaseSensitive(session, "audio");
+    cJSON *output = cJSON_GetObjectItemCaseSensitive(audio, "output");
+    CHECK(!strcmp(string_field(session, "voice"), expected));
+    CHECK(!strcmp(string_field(output, "voice"), expected));
+    const char *prompt = string_field(session, "instructions");
+    CHECK(id < QR_STYLE_COUNT && strstr(prompt, tones[id]));
+    if (prefetch) {
+        CHECK(!cJSON_GetObjectItemCaseSensitive(session, "tools"));
+        CHECK(!cJSON_GetObjectItemCaseSensitive(session, "input_audio_transcription"));
+        CHECK(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(session, "turn_detection")));
+        CHECK(!strstr(prompt, "private-") && !strstr(prompt, "当前对话背景"));
+        CHECK(strstr(prompt, "只从以下短句") && strstr(prompt, disk.styles[id]));
+        for (unsigned i = 0; i < QR_STYLE_COUNT; ++i)
+            if (i != id && disk.styles[i][0]) CHECK(!strstr(prompt, disk.styles[i]));
+    } else {
+        static const char marker[] = "当前对话背景：";
+        const char *start = strstr(prompt, marker);
+        CHECK(start);
+        cJSON *data = cJSON_ParseWithOpts(start + sizeof(marker) - 1, NULL, true);
+        CHECK(!strcmp(string_field(data, "语气补充"), disk.styles[id]));
+        if (full) {
+            cJSON *memories = cJSON_GetObjectItemCaseSensitive(data, "记忆");
+            CHECK(cJSON_GetArraySize(memories) == QR_MEMORY_COUNT);
+            for (int i = 0; i < QR_MEMORY_COUNT; ++i)
+                CHECK(strlen(string_field(cJSON_GetArrayItem(memories, i), "text")) == QR_MEMORY_BYTES);
+            CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(data, "本次唤醒内已结束的对话节选")) == QR_HISTORY_TURNS);
+        }
+        cJSON_Delete(data);
+    }
+    cJSON_Delete(root);
+}
+
+static void custom_routes(void)
+{
+    qr_profile_defaults(&disk);
+    disk.revision = 30;
+    disk.active = 1;
+    strcpy(disk.soul, "private-soul");
+    strcpy(disk.people[0].relation, "private-relation");
+    strcpy(disk.people[0].care, "private-care");
+    strcpy(disk.people[0].memories[0], "private-memory");
+    for (unsigned i = 0; i < QR_STYLE_COUNT; ++i)
+        snprintf(disk.styles[i], sizeof(disk.styles[i]), "style-%u\"\\", i);
+    for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
+        strcpy(cfg.voice, qr_style_voices[i]);
+        for (unsigned custom = 0; custom < 2; ++custom) {
+            const char *expected = custom ? "Cloned_1-A" : cfg.voice;
+            strcpy(cfg.custom_voice, custom ? expected : "");
+            qr_persona_open(&p, &cfg);
+            prepare(sizeof(wire), 5);
+            check_route(expected, false, false);
+            CHECK(qr_prefetch_update(wire, sizeof(wire), &cfg, &p.profile));
+            check_route(expected, true, false);
+            size_t n = strlen(wire);
+            CHECK(!qr_prefetch_update(wire, n, &cfg, &p.profile));
+            CHECK(qr_prefetch_update(wire, n + 1, &cfg, &p.profile));
+            qr_persona_close(&p);
+        }
+    }
+    strcpy(cfg.custom_voice, "Invalid\",\"tools\":\"X");
+    CHECK(!qr_prefetch_update(wire, sizeof(wire), &cfg, NULL));
+    CHECK(!qr_session_update_context(&skills, wire, sizeof(wire), &cfg, NULL, (qr_history_t){0}, false));
+    CHECK(!wire[0] && !skills.offered);
+    strcpy(cfg.voice, QR_DEFAULT_VOICE);
+    cfg.custom_voice[0] = 0;
+    qr_profile_defaults(&disk);
+    disk.revision = 31;
+}
+
 static void fill(char *s, size_t len)
 {
     for (size_t i = 0; i < len; ++i) s[i] = i % 2 ? '"' : '\\';
@@ -277,6 +359,26 @@ static void budget(void)
     CHECK(prepare(sizeof(wire), 16) == 8192 && skills.offered == 0x7ff);
     CHECK(strstr(wire, "已结束的对话节选"));
     puts(wire);
+    memset(cfg.custom_voice, 'A', 256);
+    cfg.custom_voice[256] = 0;
+    CHECK(prepare(sizeof(wire), 16) == 8192 && wire[QR_UPDATE_CAP] == '!');
+    check_route(cfg.custom_voice, false, false);
+    CHECK(qr_prefetch_update(wire, sizeof(wire), &cfg, &p.profile));
+    check_route(cfg.custom_voice, true, false);
+    // Keep all three turns at their byte limits without double escaping.
+    qr_exchange_t original[QR_HISTORY_TURNS];
+    memcpy(original, p.prior, sizeof(original));
+    for (unsigned i = 0; i < QR_HISTORY_TURNS; ++i) {
+        memset(p.prior[i].user, 'u', sizeof(p.prior[i].user) - 1);
+        memset(p.prior[i].reply, 'r', sizeof(p.prior[i].reply) - 1);
+    }
+    CHECK(prepare(sizeof(wire), 16) == 8192 && wire[QR_UPDATE_CAP] == '!');
+    check_route(cfg.custom_voice, false, true);
+    size_t custom_min = no_history + 2 * (strlen(cfg.custom_voice) - strlen(cfg.voice));
+    CHECK(prepare(custom_min, 16) == 8192 && !strstr(wire, "已结束的对话节选"));
+    CHECK(prepare(custom_min - 1, 15) == 8192 - tail - 1 && skills.offered == 0x3ff);
+    memcpy(p.prior, original, sizeof(original));
+    cfg.custom_voice[0] = 0;
     CHECK(prepare(no_history, 16) == 8192 && !strstr(wire, "已结束的对话节选"));
     CHECK(p.loaded && strlen(wire) + 1 == no_history);
     CHECK(prepare(no_history - 1, 15) == 8192 - tail - 1 && skills.offered == 0x3ff);
@@ -326,6 +428,7 @@ int main(void)
     reconnect();
     deferred_tone();
     history();
+    custom_routes();
     budget();
 #else
     legacy();

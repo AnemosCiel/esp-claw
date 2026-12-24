@@ -14,6 +14,10 @@ enum { V1_SIZE = 953, V1_VOICE_SIZE = 64 };
 _Static_assert(offsetof(qr_config_t, voice) == 865 && sizeof(((qr_config_t *)0)->vad_mode) == 24,
                "Update legacy settings decoder");
 _Static_assert(offsetof(qr_config_t, reserved) == 1017 && sizeof(qr_config_t) == 2041, "Update Qwen NVS schema version");
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+_Static_assert(offsetof(qr_config_t, custom_voice) == 1783 && offsetof(qr_config_t, idle_seconds) == 2040,
+               "Keep V2 idle timeout and voice offsets");
+#endif
 
 static bool decode_record(qr_config_t *out, size_t size)
 {

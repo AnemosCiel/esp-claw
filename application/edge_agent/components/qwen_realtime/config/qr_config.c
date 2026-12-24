@@ -32,6 +32,21 @@ static bool alphanumeric(char c)
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 }
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+bool qr_custom_voice_valid(const char *value)
+{
+    if (!value) return false;
+    if (!value[0]) return true;
+    if (!((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z'))) return false;
+    for (size_t i = 1; i < sizeof(((qr_config_t *)0)->custom_voice); ++i) {
+        char c = value[i];
+        if (!c) return i >= 8 && alphanumeric(value[i - 1]);
+        if (!alphanumeric(c) && c != '-' && c != '_') return false;
+    }
+    return false;
+}
+#endif
+
 static bool valid_token(const char *s, size_t capacity)
 {
     if (!memchr(s, '\0', capacity) || !alphanumeric(*s)) {
@@ -153,6 +168,7 @@ static const char *validate_current(const qr_config_t *cfg)
         return "Invalid VAD mode";
     }
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (!qr_custom_voice_valid(cfg->custom_voice)) return "Invalid custom voice ID";
     if (cfg->idle_seconds != 10 && cfg->idle_seconds != 15 && cfg->idle_seconds != 30) {
         return "Invalid idle seconds";
     }
@@ -186,12 +202,25 @@ bool qr_config_decode_saved(qr_config_t *cfg)
     size_t base_len = (size_t)(strchr(cfg->ws_url, '?') - cfg->ws_url);
     if (sizeof(QR_QUERY QR_DEFAULT_MODEL) > sizeof(cfg->ws_url) - base_len) return false;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-    if (!cfg->idle_seconds || !reserved_empty(cfg)) cfg->idle_seconds = 15;
-#endif
+    bool retired = !reserved_empty(cfg);
+    if (!cfg->idle_seconds) {
+        /* Before the idle setting existed, all 1024 tail bytes were reserved.
+         * A private record must not be mistaken for a new custom voice. */
+        for (size_t i = 0; i < sizeof(cfg->custom_voice); ++i) {
+            if (cfg->custom_voice[i]) retired = true;
+        }
+    }
+    if (!cfg->idle_seconds || retired) cfg->idle_seconds = 15;
+    if (retired) {
+#else
     if (!reserved_empty(cfg)) {
+#endif
         /* A retired private mode must never silently start an ordinary session. */
         cfg->enabled = false;
         memset(cfg->reserved, 0, sizeof(cfg->reserved));
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        memset(cfg->custom_voice, 0, sizeof(cfg->custom_voice));
+#endif
         strcpy(cfg->vad_mode, "semantic_vad");
     }
     if (qr_voice_id(cfg->voice) == QR_VOICE_COUNT) strcpy(cfg->voice, QR_DEFAULT_VOICE);

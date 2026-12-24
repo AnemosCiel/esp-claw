@@ -2,6 +2,7 @@
 #include "host.h"
 #include "qr_audio.c"
 #include "qr_adpcm.h"
+#include "qr_config.h"
 
 enum { N = QR_NATIVE_BLOCK, MAX_FRAMES = 24, ACK_BLOCKS = 5 };
 static struct qr_audio device;
@@ -312,7 +313,7 @@ static void switch_voice(void)
     reset(2);
     qr_profile_t profile;
     qr_profile_defaults(&profile);
-    qr_cache_init("Momo");
+    CHECK(qr_cache_bind("Momo", "Momo"));
     CHECK(qr_cache_prepare(&profile));
     for (int i = 0; i < ACK_BLOCKS * N; ++i) queue[i] = 12000;
     CHECK(qr_cache_put(queue, ACK_BLOCKS * N, QR_NATIVE_RATE));
@@ -328,7 +329,7 @@ static void switch_voice(void)
     CHECK(!device.clip.data && !device.clip_samples && !device.cue_remaining);
     char name[] = "Cici";
     qr_audio_set_voice(&device, name);
-    qr_cache_init(name);
+    CHECK(qr_cache_bind(name, name));
     strcpy(name, "Tina");
     CHECK(!strcmp(device.voice, "Cici") && device.interrupt_samples == ACK_BLOCKS * N);
     qr_cache_clip_t clip;
@@ -345,6 +346,35 @@ static void switch_voice(void)
     device.cue_remaining = device.interrupt_samples;
     play();
     CHECK(output[1][0] == -4715 && device.stats.rendered[QR_RENDER_INTERRUPT_ADPCM] == 2);
+}
+
+static void custom_interrupt(void)
+{
+    qr_config_t cfg = {.voice = "Cici", .custom_voice = "Clone-01"};
+    for (int custom = 1; custom >= 0; --custom) {
+        reset(QR_CUE_SAMPLES / N);
+        if (!custom) cfg.custom_voice[0] = 0;
+        const char *target = qr_effective_voice(&cfg);
+        CHECK(qr_cache_bind(cfg.voice, target));
+        qr_audio_set_voice(&device, target);
+        device.gate = (qr_mic_gate_t){.mode = QR_MIC_HANDOFF, .stop_us = 500000};
+        device.cue_hit_us = 500000;
+        xSemaphoreTake(device.lock, portMAX_DELAY);
+        handoff_locked(&device);
+        xSemaphoreGive(device.lock);
+        CHECK(device.timing.handoff == QR_HANDOFF_CUE && device.cue_kind == QR_ACK_INTERRUPT);
+        CHECK(device.cue_remaining == QR_CUE_SAMPLES && QR_CUE_SAMPLES * 1000 == QR_NATIVE_RATE * 80);
+        play();
+        // The test clip is also 80 ms. Check the actual renderer and waveform.
+        CHECK(device.timing.interrupt_cached == !custom && !device.cue_remaining);
+        CHECK(device.stats.rendered[QR_RENDER_FALLBACK_TONE] == (custom ? limit : 0));
+        CHECK(device.stats.rendered[QR_RENDER_INTERRUPT_ADPCM] == (custom ? 0 : limit));
+        if (custom) {
+            CHECK(!device.voice && !device.interrupt_samples && output[1][4] == 532);
+        } else {
+            CHECK(!strcmp(device.voice, "Cici") && output[1][0] == -4715);
+        }
+    }
 }
 
 static void compression(void)
@@ -402,6 +432,7 @@ int main(void)
     mute_races();
     edges();
     switch_voice();
+    custom_interrupt();
     compression();
     ramps();
     printf("audio4: %u/%u checks PASS\n", checks, checks);

@@ -15,6 +15,7 @@ typedef struct {
 } qr_exchange_t;
 
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include "qr_config.h"
 enum { QR_HISTORY_TURNS = 3 };
 typedef struct {
     const qr_exchange_t *turns;
@@ -26,7 +27,12 @@ typedef struct {
 // any validated profile snapshot. No storage or session state is accessed.
 
 // Manual synthetic wake only. No user context, tools or input transcription.
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// Only the base voice's optional tone supplement is included.
+bool qr_prefetch_update(char *dst, size_t cap, const qr_config_t *cfg, const qr_profile_t *profile);
+#else
 bool qr_prefetch_update(char *dst, size_t cap, const char *model, const char *voice);
+#endif
 
 // Live conversation, optionally holding VAD until the synthetic wake is committed.
 // Wave 4 keeps the fixed tools and current profile intact. The persona owner
@@ -36,11 +42,12 @@ bool qr_session_update_context(
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
                                qr_skill_set_t *skills,
 #endif
-                               char *dst, size_t cap, const char *model, const char *voice, const char *vad,
-                               const qr_profile_t *profile,
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+                               char *dst, size_t cap, const qr_config_t *cfg, const qr_profile_t *profile,
                                qr_history_t history, bool manual);
 #else
+                               char *dst, size_t cap, const char *model, const char *voice, const char *vad,
+                               const qr_profile_t *profile,
                                const char *prior_user, const char *prior_reply, bool manual);
 #endif
 

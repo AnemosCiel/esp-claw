@@ -43,6 +43,15 @@ static esp_err_t status_handler(httpd_req_t *req)
     http_server_json_add_string(root, "ip", status.ip);
 #if CONFIG_QWEN_REALTIME_ONLY
     if (!ctx->storage_readonly && httpd_get_global_transport_ctx(req->handle)) {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        qr_settings_status_t running;
+        qr_service_settings(NULL, &running);
+        if (!cJSON_AddStringToObject(root, "qwen_voice", running.voice) ||
+            !cJSON_AddStringToObject(root, "qwen_custom_voice", running.custom_voice)) {
+            cJSON_Delete(root);
+            return httpd_resp_send_500(req);
+        }
+#endif
         cJSON *memory = cJSON_AddObjectToObject(root, "memory");
         if (!memory || !add_heap(memory, "internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) ||
             !add_heap(memory, "psram", MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) {

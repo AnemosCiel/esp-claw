@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "http_server_priv.h"
+#include "nvs.h"
 
 static unsigned checks;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "http4 failed at line %d\n", __LINE__); abort(); } } while (0)
@@ -43,6 +44,16 @@ static esp_err_t httpd_resp_sendstr(httpd_req_t *req, const char *text)
 #define httpd_resp_send_chunk httpd_resp_send
 #define strlcpy(dst,src,cap) snprintf(dst,cap,"%s",src)
 #include "http_server_json.c"
+#include "http_server_status_api.c"
+
+bool http_server_qwen_tls_ready(void) { return true; }
+void heap_caps_get_info(multi_heap_info_t *stats, uint32_t caps) { assert(stats && caps); }
+size_t heap_caps_get_total_size(uint32_t caps) { assert(caps); return 4096; }
+static esp_err_t wifi_status(http_server_wifi_status_t *s)
+{
+    *s = (http_server_wifi_status_t){.ip="", .ap_ssid="", .ap_ip="", .wifi_mode=""};
+    return ESP_OK;
+}
 
 http_server_ctx_t *http_server_ctx(void) { return &ctx; }
 void *httpd_get_global_transport_ctx(httpd_handle_t handle) { return handle == &tls ? handle : NULL; }
@@ -117,12 +128,13 @@ qr_profile_result_t qr_profile_save_web(qr_profile_t *p, bool idle)
 }
 const char *qr_status_get(char *state, size_t n, char *reason, size_t cap)
 {
-    assert(!reason && !cap);
+    if (reason && cap) reason[0] = 0;
     snprintf(state, n, "%s", voice);
     return "running";
 }
 static qr_config_t saved;
-static unsigned writes;
+static unsigned reads, writes;
+static char active_id[257];
 void qr_diag_snapshot(qr_diag_t *d, qr_interrupt_totals_t *t)
 {
     *d = (qr_diag_t){0};
@@ -132,10 +144,31 @@ void qr_service_profile_saved(uint64_t revision) { assert(revision == profile.re
 void qr_service_settings(const qr_config_t *cfg, qr_settings_status_t *out)
 {
     *out = (qr_settings_status_t){.voice="Momo", .vad_mode="semantic_vad", .idle_seconds=15,
-                                  .wake_pending=cfg->idle_seconds != 15};
+                                  .wake_pending=cfg && (cfg->idle_seconds != 15 || strcmp(cfg->custom_voice, active_id))};
+    strcpy(out->custom_voice, active_id);
 }
-esp_err_t qr_config_load(qr_config_t *c) { *c = saved; return ESP_OK; }
-esp_err_t qr_config_save(const qr_config_t *c) { saved = *c; ++writes; return ESP_OK; }
+esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *out)
+{
+    assert(!strcmp(name, "qwen_rt"));
+    *out = mode;
+    return ESP_OK;
+}
+esp_err_t nvs_get_blob(nvs_handle_t handle, const char *name, void *out, size_t *size)
+{
+    assert(handle == NVS_READONLY && !strcmp(name, "settings_v1") && *size == 2041);
+    memcpy(out, &saved, *size);
+    ++reads;
+    return ESP_OK;
+}
+esp_err_t nvs_set_blob(nvs_handle_t handle, const char *name, const void *data, size_t size)
+{
+    assert(handle == NVS_READWRITE && !strcmp(name, "settings_v1") && size == 2041);
+    memcpy(&saved, data, size);
+    ++writes;
+    return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t handle) { assert(handle == NVS_READWRITE); return ESP_OK; }
+void nvs_close(nvs_handle_t handle) { assert(handle == NVS_READONLY || handle == NVS_READWRITE); }
 esp_err_t app_config_validate_wifi(const app_config_t *a, const char **m) { (void)a; (void)m; abort(); }
 esp_err_t wifi_manager_scan_aps(wifi_manager_scan_record_t *a, uint16_t n, uint16_t *c)
 {
@@ -367,6 +400,7 @@ int main(void)
     test_routes();
     test_settings();
     test_probe();
+    test_custom_voice();
     test_volume();
     test_profile();
     test_capacity();

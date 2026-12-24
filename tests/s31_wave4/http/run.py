@@ -30,6 +30,7 @@ def main():
                             "-o", Path(tmp) / "legacy.o"], check=True, cwd=tmp, env=env)
         subprocess.run([*args, "-DS31_WAVE4=1",
                 HERE / "test_http.c", QR / "config/qr_profile.c", QR / "config/qr_config.c",
+                QR / "config/qr_config_nvs.c",
                 COMP / "s31_json/s31_json.c", JSON / "cJSON.c", "-lm", "-o", exe],
                 check=True, cwd=tmp, env=env)
         subprocess.run([exe], check=True, cwd=tmp, env=env)

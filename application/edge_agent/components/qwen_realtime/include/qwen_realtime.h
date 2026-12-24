@@ -22,10 +22,12 @@ void qr_service_poll_fault(void);
 
 typedef struct {
     char voice[5], vad_mode[24];
+    char custom_voice[sizeof(((qr_config_t *)0)->custom_voice)];
     unsigned idle_seconds;
     bool restart_required, wake_pending, persona_pending;
 } qr_settings_status_t;
 
+/* Pass NULL for the runtime snapshot alone, without loading NVS. */
 void qr_service_settings(const qr_config_t *saved, qr_settings_status_t *out);
 void qr_service_apply_wake(void);
 void qr_service_profile_saved(uint64_t revision);

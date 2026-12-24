@@ -81,7 +81,9 @@ static bool add_runtime(cJSON *root, const qr_config_t *cfg)
     qr_settings_status_t status;
     qr_service_settings(cfg, &status);
     return cJSON_AddNumberToObject(root, "idle_seconds", cfg->idle_seconds) &&
+           cJSON_AddStringToObject(root, "custom_voice", cfg->custom_voice) &&
            cJSON_AddStringToObject(root, "running_voice", status.voice) &&
+           cJSON_AddStringToObject(root, "running_custom_voice", status.custom_voice) &&
            cJSON_AddStringToObject(root, "running_vad_mode", status.vad_mode) &&
            cJSON_AddNumberToObject(root, "running_idle_seconds", status.idle_seconds) &&
            cJSON_AddBoolToObject(root, "wake_pending", status.wake_pending) &&
@@ -126,6 +128,14 @@ static const char *parse_settings(cJSON *root, qr_config_t *next, const qr_confi
     cJSON *clear_key = cJSON_GetObjectItemCaseSensitive(root, "clear_api_key");
     int fields = 7;
 #if QWEN_HTTP_W4
+    if (cJSON_GetObjectItemCaseSensitive(root, "custom_voice")) {
+        if (!read_field(root, "custom_voice", next->custom_voice, sizeof(next->custom_voice))) {
+            return "Invalid custom voice ID";
+        }
+        ++fields;
+    } else {
+        strcpy(next->custom_voice, saved->custom_voice);
+    }
     const cJSON *idle = cJSON_GetObjectItemCaseSensitive(root, "idle_seconds");
     next->idle_seconds = saved->idle_seconds; // Previous web clients omit this field.
     if (idle) {

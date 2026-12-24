@@ -2,6 +2,8 @@
 #include "qr_cache.h"
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qr_audio_dsp.h"
+#include "qr_config.h"
+#include <stddef.h>
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +31,7 @@ typedef struct {
     size_t samples;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     int16_t data[MAX_PCM];
+    char effective_voice[sizeof(((qr_config_t *)0)->custom_voice)];
 #else
     uint8_t data[MAX_PCM / QR_ADPCM_FRAME * QR_ADPCM_BLOCK];
 #endif
@@ -46,7 +49,27 @@ void qr_cache_init(const char *voice)
 #if !defined(ESP_PLATFORM) || defined(CONFIG_QWEN_REALTIME_ONLY)
     if (voice_id < QR_STYLE_COUNT && !bank) bank = allocate(sizeof(*bank));
 #endif
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (bank) bank->effective_voice[0] = 0;
+#endif
 }
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+bool qr_cache_bind(const char *base, const char *effective)
+{
+    // The config is overwritten in place at wake. Keep the previous full
+    // ID in PSRAM, not a pointer into the mutable config or a truncated key.
+    size_t n = effective ? strlen(effective) : 0;
+    if (!n || n >= sizeof(bank->effective_voice) || qr_voice_id(base) >= QR_STYLE_COUNT) {
+        qr_cache_init(NULL);
+        return true;
+    }
+    if (bank && voice_id == qr_voice_id(base) && !strcmp(bank->effective_voice, effective)) return false;
+    qr_cache_init(base);
+    if (bank) memcpy(bank->effective_voice, effective, n + 1);
+    return true;
+}
+#endif
 
 // Compare just the persona used for this voice and user. A save of another
 // user's settings or a revision increment does not change this greeting.
@@ -62,7 +85,12 @@ bool qr_cache_prepare(const qr_profile_t *p)
     if (prepared && bank->active == p->active && !strcmp(bank->soul, p->soul) &&
         !strcmp(bank->style, p->styles[voice_id]) &&
         (!person || !memcmp(&bank->person, person, sizeof(*person)))) return true;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    // A profile change discards the clip but preserves the bound voice.
+    memset(bank, 0, offsetof(qr_cache_bank_t, effective_voice));
+#else
     memset(bank, 0, sizeof(*bank));
+#endif
     bank->active = p->active;
     strcpy(bank->soul, p->soul);
     strcpy(bank->style, p->styles[voice_id]);

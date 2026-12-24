@@ -145,12 +145,13 @@ bool qr_persona_prepare(qr_persona_t *p,
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
                 skills,
 #endif
-                dst, cap, cfg->model, cfg->voice, cfg->vad_mode, p->loaded ? &p->profile : NULL,
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+                dst, cap, cfg, p->loaded ? &p->profile : NULL,
                 (qr_history_t){p->prior + first, QR_HISTORY_TURNS - first}, manual)) return true;
         if (first == QR_HISTORY_TURNS) return false;
         ++first;
 #else
+                dst, cap, cfg->model, cfg->voice, cfg->vad_mode, p->loaded ? &p->profile : NULL,
                 history ? p->prior.user : NULL, history ? p->prior.reply : NULL, manual)) return true;
         // Never sacrifice the profile or its edit permissions for optional history.
         if (history) history = false;

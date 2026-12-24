@@ -16,12 +16,23 @@ typedef struct {
     char voice[128];
     char vad_mode[24];
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-    unsigned char reserved[1023];
+    unsigned char reserved[766];
+    char custom_voice[257]; /* V2 reserved tail. Empty keeps the built-in voice. */
     unsigned char idle_seconds; /* Last byte of V2. Zero on legacy media. */
 #else
     unsigned char reserved[1024]; /* Keep the V2 blob size. Must be zero on write. */
 #endif
 } qr_config_t;
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+bool qr_custom_voice_valid(const char *value);
+
+/* Borrowed from the immutable snapshot for this wake. */
+static inline const char *qr_effective_voice(const qr_config_t *cfg)
+{
+    return cfg->custom_voice[0] ? cfg->custom_voice : cfg->voice;
+}
+#endif
 
 void qr_config_defaults(qr_config_t *out);
 /* NVS decode only. Upgrade validated legacy records in memory, never persist here. */
