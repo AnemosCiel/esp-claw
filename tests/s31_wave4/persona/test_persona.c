@@ -43,6 +43,14 @@ const char *qr_lua_run_bundle(const skill_view_t *v, const qr_lua_arg_t *a, size
     (void)v; (void)a; (void)n; (void)r;
     abort();
 }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+const char *qr_lua_run_weather(const skill_view_t *v, const qr_lua_arg_t *a, size_t n,
+                               const qr_weather_access_t *access, qr_lua_result_t *r)
+{
+    (void)access;
+    return qr_lua_run_bundle(v, a, n, r);
+}
+#endif
 
 static size_t prepare(size_t cap, unsigned expected)
 {
@@ -53,7 +61,8 @@ static size_t prepare(size_t cap, unsigned expected)
     cJSON *root = cJSON_ParseWithOpts(wire, NULL, true);
     cJSON *session = cJSON_GetObjectItemCaseSensitive(root, "session");
     cJSON *tools = cJSON_GetObjectItemCaseSensitive(session, "tools");
-    CHECK(cJSON_IsArray(tools) && (unsigned)cJSON_GetArraySize(tools) == expected && expected <= 16);
+    CHECK(cJSON_IsArray(tools) && (unsigned)cJSON_GetArraySize(tools) == expected &&
+          expected <= SKILL_REGISTRY_MAX + 5);
     char *serialized = cJSON_PrintUnformatted(tools);
     CHECK(serialized && strlen(serialized) <= QR_TOOLS_MAX_BYTES);
     size_t bytes = strlen(serialized);
@@ -344,24 +353,24 @@ static void budget(void)
     size_t fixed = prepare(QR_UPDATE_CAP, 5);
     size_t minimum = strlen(wire) + 1;
     size_t room = QR_TOOLS_MAX_BYTES - fixed;
-    size_t width = room / 11;
-    for (unsigned i = 0; i < 10; ++i) sized(i, width - 1);
-    size_t tail = room - 10 * width - 1;
-    sized(10, tail);
-    snapshot.count = 11;
+    size_t width = room / 12;
+    for (unsigned i = 0; i < 11; ++i) sized(i, width - 1);
+    size_t tail = room - 11 * width - 1;
+    sized(11, tail);
+    snapshot.count = 12;
     skills.snapshot = &snapshot;
-    CHECK(prepare(QR_UPDATE_CAP, 16) == 8192 && skills.offered == 0x7ff);
+    CHECK(prepare(QR_UPDATE_CAP, 17) == 8192 && skills.offered == 0xfff);
     size_t no_history = strlen(wire) + 1;
     for (unsigned i = 0; i < QR_HISTORY_TURNS; ++i) {
         fill(p.prior[i].user, sizeof(p.prior[i].user) - 1);
         fill(p.prior[i].reply, sizeof(p.prior[i].reply) - 1);
     }
-    CHECK(prepare(sizeof(wire), 16) == 8192 && skills.offered == 0x7ff);
+    CHECK(prepare(sizeof(wire), 17) == 8192 && skills.offered == 0xfff);
     CHECK(strstr(wire, "已结束的对话节选"));
     puts(wire);
     memset(cfg.custom_voice, 'A', 256);
     cfg.custom_voice[256] = 0;
-    CHECK(prepare(sizeof(wire), 16) == 8192 && wire[QR_UPDATE_CAP] == '!');
+    CHECK(prepare(sizeof(wire), 17) == 8192 && wire[QR_UPDATE_CAP] == '!');
     check_route(cfg.custom_voice, false, false);
     CHECK(qr_prefetch_update(wire, sizeof(wire), &cfg, &p.profile));
     check_route(cfg.custom_voice, true, false);
@@ -372,27 +381,27 @@ static void budget(void)
         memset(p.prior[i].user, 'u', sizeof(p.prior[i].user) - 1);
         memset(p.prior[i].reply, 'r', sizeof(p.prior[i].reply) - 1);
     }
-    CHECK(prepare(sizeof(wire), 16) == 8192 && wire[QR_UPDATE_CAP] == '!');
+    CHECK(prepare(sizeof(wire), 17) == 8192 && wire[QR_UPDATE_CAP] == '!');
     check_route(cfg.custom_voice, false, true);
     size_t custom_min = no_history + 2 * (strlen(cfg.custom_voice) - strlen(cfg.voice));
-    CHECK(prepare(custom_min, 16) == 8192 && !strstr(wire, "已结束的对话节选"));
-    CHECK(prepare(custom_min - 1, 15) == 8192 - tail - 1 && skills.offered == 0x3ff);
+    CHECK(prepare(custom_min, 17) == 8192 && !strstr(wire, "已结束的对话节选"));
+    CHECK(prepare(custom_min - 1, 16) == 8192 - tail - 1 && skills.offered == 0x7ff);
     memcpy(p.prior, original, sizeof(original));
     cfg.custom_voice[0] = 0;
-    CHECK(prepare(no_history, 16) == 8192 && !strstr(wire, "已结束的对话节选"));
+    CHECK(prepare(no_history, 17) == 8192 && !strstr(wire, "已结束的对话节选"));
     CHECK(p.loaded && strlen(wire) + 1 == no_history);
-    CHECK(prepare(no_history - 1, 15) == 8192 - tail - 1 && skills.offered == 0x3ff);
-    sized(10, tail + 1);
-    CHECK(prepare(QR_UPDATE_CAP, 15) == 8192 - tail - 1 && !strstr(wire, "skill_t10"));
+    CHECK(prepare(no_history - 1, 16) == 8192 - tail - 1 && skills.offered == 0x7ff);
+    sized(11, tail + 1);
+    CHECK(prepare(QR_UPDATE_CAP, 16) == 8192 - tail - 1 && !strstr(wire, "skill_t11"));
     CHECK(prepare(minimum, 5) == fixed && !skills.offered && p.loaded);
     CHECK(strstr(wire, "replace_ids") && strstr(wire, "saved=false"));
     CHECK(!qr_persona_prepare(&p, &skills, &cfg, wire, minimum - 1, false));
     CHECK(!wire[0] && p.loaded && !skills.offered);
-    skills.offered = 0x7ff;
+    skills.offered = 0xfff;
     CHECK(!qr_persona_prepare(&p, &skills, &cfg, wire, 12, false));
     CHECK(!wire[0] && !skills.offered && p.loaded);
     qr_config_defaults(&cfg);
-    prepare(QR_UPDATE_CAP, 15);
+    prepare(QR_UPDATE_CAP, 16);
     CHECK(!p.loaded && !strstr(wire, "\"memory_manage\""));
     qr_persona_close(&p);
 }

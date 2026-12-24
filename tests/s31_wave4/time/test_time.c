@@ -237,6 +237,19 @@ static void check_settings(void)
     qr_service_apply_wake();
     qr_service_settings(&stored, &state);
     CHECK(!state.wake_pending && !state.custom_voice[0] && !strcmp(qr_effective_voice(borrowed), "Momo"));
+    strcpy(stored.default_city, "São Paulo");
+    qr_service_settings(&stored, &state);
+    CHECK(state.wake_pending && !state.restart_required && !state.default_city[0] && !borrowed->default_city[0]);
+    qr_service_apply_wake();
+    qr_service_settings(&stored, &state);
+    CHECK(!state.wake_pending && !strcmp(state.default_city, "São Paulo") &&
+          !strcmp(borrowed->default_city, stored.default_city));
+    memset(stored.default_city, 0, sizeof(stored.default_city));
+    qr_service_settings(&stored, &state);
+    CHECK(state.wake_pending && !state.restart_required && !strcmp(borrowed->default_city, "São Paulo"));
+    qr_service_apply_wake();
+    qr_service_settings(&stored, &state);
+    CHECK(!state.wake_pending && !state.default_city[0] && !borrowed->default_city[0]);
     strcpy(stored.voice, "Tina");
     strcpy(stored.vad_mode, "server_vad");
     stored.idle_seconds = 30;

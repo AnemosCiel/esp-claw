@@ -87,11 +87,19 @@ static const char *const reasons[] = {
 };
 
 // RX posts bounded commands without waiting. TX is the sole socket writer.
-// The initial session update is immutable until TX joins. All other messages
-// are built on TX from values, never from mutable RX session state.
-typedef enum { WIRE_NONE, WIRE_UPDATE, WIRE_COMMIT, WIRE_CREATE } wire_stage_t;
+// After the initial update, TX can reuse its buffer for the final tool output.
+// RX freezes the end call until TX joins. No mutable RX state crosses tasks.
+typedef enum { WIRE_NONE, WIRE_UPDATE, WIRE_COMMIT, WIRE_CREATE,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+               WIRE_FAREWELL,
+#endif
+} wire_stage_t;
 typedef struct {
-    enum { CTRL_UPDATE, CTRL_WAKE, CTRL_CREATE, CTRL_VAD, CTRL_CANCEL } kind;
+    enum { CTRL_UPDATE, CTRL_WAKE, CTRL_CREATE, CTRL_VAD, CTRL_CANCEL,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+           CTRL_FAREWELL,
+#endif
+    } kind;
     unsigned generation;
     uint32_t cancel_id;
     bool refresh;
@@ -429,10 +437,30 @@ static void upload_wake(net_t *n, const control_t *cmd)
     send_text(n, commit, sizeof(commit) - 1);
 }
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+static bool send_farewell(void *ctx, const char *text, size_t len, bool create)
+{
+    net_t *n = ctx;
+    // Published with the command and immutable until TX joins, like calls[0].
+    if (esp_timer_get_time() >= n->buf->session.farewell_deadline_us) {
+        fail(n, NET_SLEEP);
+        return false;
+    }
+    if (create) atomic_store(&n->wire, WIRE_FAREWELL);
+    return send_text(n, text, len);
+}
+#endif
+
 static void transmit_control(net_t *n, const control_t *cmd)
 {
     char *scratch = n->buf->append;
     switch (cmd->kind) {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    case CTRL_FAREWELL:
+        if (!qr_farewell_transmit(&n->buf->session.calls[0], n->buf->update, sizeof(n->buf->update),
+                                  send_farewell, n)) fail(n, NET_TX);
+        break;
+#endif
     case CTRL_UPDATE:
         atomic_store(&n->wire, WIRE_UPDATE);
         send_text(n, n->buf->update, strlen(n->buf->update));
@@ -511,6 +539,10 @@ static void uplink(void *arg)
                 uxQueueMessagesWaiting(n->controls) || !qr_audio_can_send(n->audio, first)) {
                 continue;
             }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            // RX can seal the session while this iteration waits on the audio lock.
+            if (!atomic_load(&n->mic_enabled)) continue;
+#endif
             if (!send_text(n, b->append, length)) {
                 break;
             }
@@ -718,6 +750,11 @@ static void handle_packet(net_t *n, const packet_t *packet)
         return;
     }
     bool had_audio = session->has_audio; // QR_MUTE clears this in the parser.
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (session->farewell_deadline_us && session->awaiting_reply) {
+        session->wait_for_speech = packet->wire != WIRE_FAREWELL;
+    }
+#endif
     qr_action_t action = qr_session_receive(session, packet->data, packet->length, &event);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_voice_observe(&n->voice, session);
@@ -853,6 +890,12 @@ static void handle_packet(net_t *n, const packet_t *packet)
         break;
     case QR_SLEEP:
     case QR_TOOLS:
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (action == QR_SLEEP && qr_farewell_start(session, esp_timer_get_time())) {
+            atomic_store(&n->mic_enabled, false);
+            atomic_store(&n->hold_uplink, true);
+        }
+#endif
         qr_persona_discard_turn(&n->buf->persona);
         // A response.done may precede seconds of queued sound. A local stop
         // during that tail must still be able to revoke the command.
@@ -926,6 +969,12 @@ static void handle_packet(net_t *n, const packet_t *packet)
     qr_greeting_event(session, action, &event);
     qr_persona_settle(&n->buf->persona, session, false);
     sync_followup(n, false);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    // Empty, aborted or cancelled responses do not need another RX poll.
+    if (session->farewell_deadline_us && qr_farewell_finished(session, esp_timer_get_time(), false)) {
+        fail(n, NET_SLEEP);
+    }
+#endif
     qr_event_free(&event);
 }
 
@@ -939,6 +988,12 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         abandon_refresh(n);
     }
     if (qr_audio_poll(n->audio, arrival_us ? arrival_us : esp_timer_get_time(), &s->input_blocked, &tool_ready)) {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (s->farewell_deadline_us) {
+            fail(n, NET_SLEEP);
+            return;
+        }
+#endif
         cancel_turn(n);
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
         atomic_store(&n->hold_uplink, false);
@@ -957,6 +1012,18 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         ESP_LOGI(TAG, "wake_retract=continuation");
     }
     bool listening = qr_audio_listening(n->audio);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (s->farewell_deadline_us) {
+        if (qr_farewell_finished(s, esp_timer_get_time(), listening)) {
+            fail(n, NET_SLEEP);
+        } else if (tool_ready && n->pending_tool == QR_SLEEP) {
+            n->pending_tool = QR_IGNORE;
+            // Keep capture gated until qr_audio_begin switches to the farewell.
+            enqueue(n, (control_t){.kind = CTRL_FAREWELL});
+        }
+        return;
+    }
+#endif
     qr_persona_settle(&n->buf->persona, s, listening || tool_ready);
     if (tool_ready && n->pending_tool != QR_IGNORE && !atomic_load(&n->pending_packets)) {
         qr_action_t action = n->pending_tool;
@@ -1014,6 +1081,7 @@ static void reset_session(net_t *n)
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     if (!n->prefetch_deadline_us) {
         qr_voice_bind(&n->voice, &n->buf->session, &n->buf->history, &n->buf->persona);
+        n->voice.default_city = n->cfg->default_city;
     }
 #endif
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
@@ -1089,16 +1157,33 @@ static void run_session(net_t *n)
     }
     while (atomic_load(&n->fault) == NET_OK) {
         packet_t packet;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        TickType_t wait = pdMS_TO_TICKS(POLL_MS);
+        if (n->buf->session.farewell_deadline_us) {
+            int64_t left = n->buf->session.farewell_deadline_us - esp_timer_get_time();
+            if (left <= 0) {
+                fail(n, NET_SLEEP);
+                break;
+            }
+            if (left < POLL_MS * 1000) wait = pdMS_TO_TICKS((left + 999) / 1000);
+        }
+        bool received = xQueueReceive(n->packets, &packet, wait ? wait : 1) == pdTRUE;
+#else
         bool received = xQueueReceive(n->packets, &packet, pdMS_TO_TICKS(POLL_MS)) == pdTRUE;
+#endif
         int64_t start = esp_timer_get_time();
         bool playing = qr_audio_playing(n->audio);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
         qr_indicator_voice(qr_voice_indicator(&n->voice, &n->buf->session, n->ready_us != 0,
                                               n->refresh_wait, playing, start));
 #endif
-        net_fault_t expired = qr_receive_deadline(&n->dialog, start, n->buf->session.speaking,
-                                                  playing, n->ready_us ? 0 : deadline,
-                                                  received ? packet.arrival_us : 0);
+        net_fault_t expired =
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            n->buf->session.farewell_deadline_us ? NET_OK :
+#endif
+            qr_receive_deadline(&n->dialog, start, n->buf->session.speaking,
+                                playing, n->ready_us ? 0 : deadline,
+                                received ? packet.arrival_us : 0);
         if (n->wake_pending && !n->refresh_wait && n->wake_deadline_us && start >= n->wake_deadline_us) {
             fail(n, NET_REPLY);
         }
@@ -1130,6 +1215,13 @@ static void run_session(net_t *n)
             fail(n, NET_WIFI);
         }
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    // Link loss, timeout, decoder errors and server cancellation are all final.
+    if (n->buf->session.farewell_deadline_us) {
+        n->ended_by_tool = true;
+        n->dialog.awake = false;
+    }
+#endif
     qr_voice_cancel(&n->voice);
     qr_transport_stop(n->transport);
     qr_greeting_abort();

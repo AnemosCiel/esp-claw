@@ -36,7 +36,8 @@ def main():
             subprocess.run(args, cwd=out, env=env, check=True, timeout=timeout)
 
         packer = QR / "lua/pack_skills.py"
-        run(sys.executable, "-B", packer, QR / "lua/skills", out / "qr_skill_bundle.h")
+        run(sys.executable, "-B", packer, "--wave4", QR / "lua/skills", out / "qr_skill_bundle.h")
+        # Upgrade a seeded six-skill DATA volume, including its monotonic marker.
         for rel, data in runpy.run_path(str(packer))["seed_files"]().items():
             path = out / "volume" / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,7 +56,8 @@ def main():
             HERE / "test_voice.c",
             *(QR / "net" / f"qr_{u}.c" for u in ("protocol", "update", "persona", "voice_job", "tool_action")),
             *(QR / "config" / f"qr_{u}.c" for u in ("config", "profile", "profile_nvs", "memory", "volume")),
-            QR / "lua/qr_skills.c", QR / "lua/qr_lua.c", REG / "skill_registry.c", REG / "manifest.c",
+            QR / "lua/qr_script_store.c", QR / "lua/qr_skills.c", QR / "lua/qr_lua.c",
+            REG / "skill_registry.c", REG / "manifest.c",
             *(ENGINE / u for u in ("oneshot/engine_voice.c", "safety/engine_safety.c", "vm/engine_vm.c",
                                     "safety/engine_workers.c", "caps/engine_caps.c", "fleet/engine_fleet.c")),
             *(STORE / u for u in ("data_store.c", "txn/io.c", "txn/txn.c", "txn/catalog.c", "kv/kv.c")),

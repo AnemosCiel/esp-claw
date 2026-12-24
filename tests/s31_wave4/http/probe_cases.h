@@ -124,12 +124,55 @@ static void test_settings(void)
     CHECK(writes == 4 && saved.idle_seconds == 30);
 }
 
+#define CITY(value) FORM ",\"default_city\":\"" value "\"}"
+static void test_city(void)
+{
+    qr_config_t decoded;
+    char city[64];
+    active_id[0] = 0;
+    voice = "speaking";
+    CHECK(request(1, CITY("　 杭州  ")) == 200 && !strcmp(saved.default_city, "杭州") &&
+          strstr(response, "\"running_default_city\":\"\"") && strstr(response, "\"wake_pending\":true"));
+    CHECK(request(1, FORM "}") == 200 && !strcmp(saved.default_city, "杭州"));
+    CHECK(request(0, "") == 200 && strstr(response, "\"default_city\":\"杭州\""));
+    CHECK(request(1, CITY("São Paulo")) == 200 && !strcmp(saved.default_city, "São Paulo"));
+    CHECK(qr_city_normalize(" Xi'an ", city) && !strcmp(city, "Xi'an"));
+    CHECK(qr_city_normalize(" St. Louis ", city) && !strcmp(city, "St. Louis"));
+    char limit[65], body[512];
+    memset(limit, 'x', 60);
+    strcpy(limit + 60, "市");
+    snprintf(body, sizeof(body), CITY("%s"), limit);
+    CHECK(request(1, body) == 200 && !strcmp(saved.default_city, limit));
+    CHECK(qr_config_load(&decoded) == ESP_OK && !strcmp(decoded.default_city, limit));
+    strcat(limit, "X");
+    snprintf(body, sizeof(body), CITY("%s"), limit);
+    const unsigned before = writes;
+    const char *bad[] = {
+        body, CITY("a\\n"), CITY("\\tb"), CITY("x\\u0000y"), CITY("x\\u009fy"), CITY("x\\u2028y"),
+        CITY("https://example.org"), CITY("a?b"), CITY("a&b"), CITY("a#b"), CITY("a%20"), CITY("a\\\\b"),
+        FORM ",\"default_city\":null}", FORM ",\"default_city\":true}",
+        FORM ",\"default_city\":\"A\",\"default_\\u0063ity\":\"B\"}"
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i) CHECK(request(1, bad[i]) == 400);
+    CHECK(writes == before && !memcmp(&saved, &decoded, sizeof(saved)));
+    CHECK(!qr_city_normalize("\xc0\x80", city) && !qr_city_normalize("\xe0\x80\x80", city) &&
+          !qr_city_normalize("\xed\xa0\x80", city) && !qr_city_normalize("\xf4\x90\x80\x80", city) &&
+          !qr_city_normalize("\xe5\xad", city));
+    memset(saved.default_city, 'x', sizeof(saved.default_city));
+    CHECK(qr_config_load(&decoded) == ESP_ERR_INVALID_RESPONSE && !decoded.enabled);
+    saved.default_city[63] = 0;
+    CHECK(request(1, CITY("")) == 200 && !memcmp(saved.default_city, (char[64]){0}, 64));
+    CHECK(request(0, "") == 200 && strstr(response, "\"default_city\":\"\""));
+    voice = "standby";
+}
+
 #define CUSTOM(id) FORM ",\"custom_voice\":\"" id "\"}"
 static void test_custom_voice(void)
 {
     qr_config_t decoded;
     memset((unsigned char *)&saved + 1017, 0, 1024); /* pre-Sprint-A V2 */
     CHECK(qr_config_load(&decoded) == ESP_OK && decoded.enabled && decoded.idle_seconds == 15 &&
+          sizeof(decoded) == 2041 && !decoded.default_city[0] &&
           !decoded.custom_voice[0] && !strcmp(qr_effective_voice(&decoded), "Momo") && writes == 4);
     strcpy(saved.custom_voice, "Old-Mode");
     CHECK(qr_config_load(&decoded) == ESP_OK && !decoded.enabled && qr_config_valid(&decoded) &&

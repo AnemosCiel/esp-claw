@@ -19,11 +19,16 @@ type Result = keyof typeof messages;
 const zh = () => currentLocale() === 'zh-cn';
 export const validCustomVoice = (id: string) =>
   id === '' || /^[A-Za-z][A-Za-z0-9_-]{6,254}[A-Za-z0-9]$/.test(id);
+export const validDefaultCity = (city: string) =>
+  !/[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff:/?#\[\]@!$&*+;=%\\"<>]/u.test(city) &&
+  new TextEncoder().encode(city.trim()).length <= 63;
 export const idleChoices = [10, 15, 30];
 export const savedIdle = (value: number | undefined) => value ?? 15;
 
 export const QwenLiveSettings: ParentComponent<{
   saved: QwenResponse;
+  defaultCity: string;
+  onCity: (city: string) => void;
   customVoice: string;
   onVoiceId: (id: string) => void;
   idle?: number;
@@ -95,12 +100,12 @@ export const QwenLiveSettings: ParentComponent<{
       if (mounted) setRefreshing(false);
     }
   };
-  const describe = (voice?: string, vad?: string, seconds?: number, custom?: string) => {
+  const describe = (voice?: string, vad?: string, seconds?: number, custom?: string, city?: string) => {
     if (!voice || !['Momo', 'Cici', 'Tina'].includes(voice) ||
         !['server_vad', 'semantic_vad'].includes(vad ?? '') || !idleChoices.includes(seconds ?? 0)) return '—';
     return [custom ? custom + (zh() ? '（语气 ' : ' (style ') + voice + (zh() ? '）' : ')') : voice,
       t(vad === 'server_vad' ? 'qwenServer' : 'qwenSemantic'),
-      seconds + (zh() ? ' 秒' : ' s')].join(' · ');
+      seconds + (zh() ? ' 秒' : ' s'), city || (zh() ? '按 IP 定位' : 'IP location')].join(' · ');
   };
   return (
     <>
@@ -125,6 +130,14 @@ export const QwenLiveSettings: ParentComponent<{
       <Button class="qc-tool" size="xs" disabled={!props.customVoice} onClick={() => props.onVoiceId('')}>
         {zh() ? '清空复刻音色 ID' : 'Clear voice ID'}
       </Button>
+      <TextArea label={zh() ? '默认天气城市（可选，留空自动按 IP 定位）' : 'Default weather city (optional, blank for IP location)'}
+        rows={1} style={{ 'min-height': 'auto' }} autocomplete="off"
+        value={props.defaultCity} onInput={(event) => props.onCity(event.currentTarget.value)}
+        hint={zh() ? '天气由 Open-Meteo 提供。未指定城市时使用此设置，留空时按公网 IP 估算位置。保存后下次唤醒生效。'
+          : 'Weather by Open-Meteo. If you ask without naming a city, a blank setting uses your public IP to estimate your location. Changes apply on the next wake.'}
+        error={!validDefaultCity(props.defaultCity) && (zh()
+          ? '城市名最多 63 个 UTF-8 字节，不能包含控制字符或网址。'
+          : 'Use up to 63 UTF-8 bytes. Do not include control characters or URLs.')} />
       <SelectInput label={zh() ? '普通回答后待机时长' : 'Standby after a reply'}
         value={String(props.idle)} onChange={(event) => {
           const value = event.currentTarget.value;
@@ -140,10 +153,10 @@ export const QwenLiveSettings: ParentComponent<{
           </Button>
         </div>
         <p>{snapshot().running_voice === '' ? (zh() ? '语音服务未运行' : 'Voice service is inactive')
-          : describe(snapshot().running_voice, snapshot().running_vad_mode, snapshot().running_idle_seconds, snapshot().running_custom_voice)}</p>
+          : describe(snapshot().running_voice, snapshot().running_vad_mode, snapshot().running_idle_seconds, snapshot().running_custom_voice, snapshot().running_default_city)}</p>
         <Show when={snapshot().wake_pending && snapshot().running_voice}>
           <p>{zh() ? '已保存 · 下次唤醒' : 'Saved · Next wake'} · {describe(snapshot().voice,
-            snapshot().vad_mode, savedIdle(snapshot().idle_seconds), snapshot().custom_voice)}</p>
+            snapshot().vad_mode, savedIdle(snapshot().idle_seconds), snapshot().custom_voice, snapshot().default_city)}</p>
         </Show>
         <Show when={snapshot().persona_pending && snapshot().running_voice}>
           <p>{zh() ? '已保存人设，下次唤醒生效。' : 'Saved persona applies on the next wake.'}</p>

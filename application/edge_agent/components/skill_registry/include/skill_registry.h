@@ -12,7 +12,12 @@ extern "C" {
 #endif
 
 enum {
-    SKILL_BUILTIN_MAX = 6, SKILL_USER_MAX = 5, SKILL_REGISTRY_MAX = 11,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    SKILL_BUILTIN_MAX = 7,
+#else
+    SKILL_BUILTIN_MAX = 6,
+#endif
+    SKILL_USER_MAX = 5, SKILL_REGISTRY_MAX = SKILL_BUILTIN_MAX + SKILL_USER_MAX,
 };
 
 typedef enum { SKILL_SCRIPT, SKILL_LIB, SKILL_MANIFEST } skill_kind_t;

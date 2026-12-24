@@ -17,7 +17,7 @@ DEFAULT_SCRIPTS = {
 }
 SCRIPTS_ROOT = Path(__file__).resolve().parents[3] / "fatfs_image" / "storage" / "scripts"
 SKILLS_ROOT = Path(__file__).resolve().with_name("skills")
-BUILTINS = frozenset((*DEFAULT_SCRIPTS, "device_status", "light_scene", "local_time"))
+BUILTINS = frozenset((*DEFAULT_SCRIPTS, "device_status", "light_scene", "local_time", "local_weather"))
 
 
 def require(condition, message):
@@ -164,7 +164,16 @@ def _package(path, files):
     require(isinstance(props, dict) and len(props) <= 4 and isinstance(required, list)
             and all(isinstance(key, str) and key in props for key in required)
             and len(required) == len(set(required)), "invalid properties or required keys")
-    params = [parameter(k, v, k in required) for k, v in props.items()]
+    if path.name == "local_weather":
+        # Only the verified Wave 4 registry pair may declare a free city
+        # string. This seed never enters the legacy static dispatch table.
+        require(set(props) == {"city", "day"} and not required and not rt.get("allow_light")
+                and props["city"] == {"type": "string", "maxLength": 48}
+                and props["day"] == {"type": "string", "enum": ["today", "tomorrow", "both"]},
+                "invalid weather schema")
+        params = []
+    else:
+        params = [parameter(k, v, k in required) for k, v in props.items()]
     require(not module or not rt.get("allow_light"), "calculator cannot control lights")
     item = {"name": "skill_" + path.name, "description": meta["description"]}
     row = (f'    {{.name = {literal(item["name"])}, .source = {literal(source)}, '
@@ -178,7 +187,7 @@ def package(path, files):
     return _package(path, files)[:3]
 
 
-def _bundle(root, files):
+def _bundle(root, files, *, wave4=False):
     check_path(root, directory=True)
     paths = sorted(root.iterdir())
     if root.resolve() == SKILLS_ROOT:
@@ -193,15 +202,19 @@ def _bundle(root, files):
     }]
     catalog, rows = [], ['    {.name = "list_skills"},']
     for path in paths:
+        if path.name == "local_weather" and not wave4:
+            continue
         try:
             item, schema, row, source, metadata = _package(path, files)
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
-        functions.append(dict(item, parameters=schema))
         script = f"scripts/{path.name}.lua"
         require(script not in seeds, "duplicate script path")
         seeds[script] = source.encode()
         seeds[f"skills/{path.name}.json"] = metadata.encode()
+        if path.name == "local_weather":
+            continue
+        functions.append(dict(item, parameters=schema))
         catalog.append(item)
         rows.append(row)
     tools = "".join("," + compact({"type": "function", "function": f}) for f in functions)
@@ -220,9 +233,9 @@ def generate(root, files=None):
     return _bundle(root, default_files() if files is None else files)[0]
 
 
-def seed_files() -> dict[str, bytes]:
+def seed_files(*, wave4=False) -> dict[str, bytes]:
     """Factory DATA-relative files, identical to the firmware's first-boot inputs."""
-    return _bundle(SKILLS_ROOT, default_files())[1]
+    return _bundle(SKILLS_ROOT, default_files(), wave4=wave4)[1]
 
 
 def defaults_header(files, seeds=None):
@@ -263,10 +276,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_dir", type=Path)
     parser.add_argument("output_header", type=Path)
+    parser.add_argument("--wave4", action="store_true", help="include the trusted S31 weather pair")
     cli = parser.parse_args()
     try:
         files = default_files()
-        bundle, seeds = _bundle(cli.input_dir, files)
+        bundle, seeds = _bundle(cli.input_dir, files, wave4=cli.wave4)
         output = cli.output_header
         defaults = output.with_name("qr_lua_defaults.h")
         require(output.resolve() != defaults.resolve(), "duplicate output paths")

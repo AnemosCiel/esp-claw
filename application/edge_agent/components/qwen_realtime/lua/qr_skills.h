@@ -9,6 +9,9 @@
 #include "skill_registry.h"
 
 enum { QR_TOOLS_MAX_BYTES = 8 * 1024 };
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#define QR_SYSTEM_TOOLS_MIN_BYTES 1024
+#endif
 // The catalog only projects name and description from the offered tools.
 #define QR_SKILL_OUTPUT_CAP (6 * 1024)
 
@@ -26,6 +29,10 @@ typedef struct {
     int32_t values[4];
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     qr_skill_set_t set; // Borrowed from the wake or the retaining voice job.
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    char city[49];
+    const struct qr_weather_access *weather; // Bound only by the retaining job.
+#endif
 #endif
 } qr_skill_call_t;
 

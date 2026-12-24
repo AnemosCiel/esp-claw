@@ -5,6 +5,9 @@ if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME_ONLY)
         INCLUDE_DIRS "include"
         PRIV_REQUIRES engine data_store s31_json
     )
+    if(NOT CMAKE_BUILD_EARLY_EXPANSION AND CONFIG_QWEN_REALTIME_ONLY)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE S31_WAVE4=1)
+    endif()
 else()
     idf_component_register()
 endif()

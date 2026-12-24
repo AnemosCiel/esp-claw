@@ -13,7 +13,11 @@ typedef struct {
 } qr_lua_arg_t;
 
 typedef struct {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1 && defined(S31_WAVE3) && S31_WAVE3 == 1
+    char text[321]; // Two forecasts plus a 63-byte city. Other skills remain limited to 192.
+#else
     char text[193];
+#endif
     bool set_light;
     uint8_t red, green, blue;
     size_t peak_bytes;
@@ -32,4 +36,14 @@ const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *ar
 // Recheck skill_view_live and the job epoch at the output barrier.
 const char *qr_lua_run_bundle(const skill_view_t *view, const qr_lua_arg_t *args,
                               size_t count, qr_lua_result_t *out);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+typedef struct qr_weather_access {
+    char default_city[64];
+    bool (*current)(void *);
+    void *ctx;
+} qr_weather_access_t;
+
+const char *qr_lua_run_weather(const skill_view_t *view, const qr_lua_arg_t *args,
+                               size_t count, const qr_weather_access_t *access, qr_lua_result_t *out);
+#endif
 #endif

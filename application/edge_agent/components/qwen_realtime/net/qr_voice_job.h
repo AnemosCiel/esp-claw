@@ -17,6 +17,7 @@ typedef struct {
     int64_t (*now_us)(void);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_persona_t *persona; // RX only. Never borrowed by a cancelled worker.
+    const char *default_city; // RX wake snapshot. Copied into each retained job.
     bool reload_profile;
 #endif
 } qr_voice_lane_t;

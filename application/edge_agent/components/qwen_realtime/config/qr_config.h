@@ -16,7 +16,8 @@ typedef struct {
     char voice[128];
     char vad_mode[24];
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-    unsigned char reserved[766];
+    unsigned char reserved[702];
+    char default_city[64]; /* Empty selects IP location for local weather. */
     char custom_voice[257]; /* V2 reserved tail. Empty keeps the built-in voice. */
     unsigned char idle_seconds; /* Last byte of V2. Zero on legacy media. */
 #else
@@ -25,6 +26,7 @@ typedef struct {
 } qr_config_t;
 
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+bool qr_city_normalize(const char *src, char out[64]);
 bool qr_custom_voice_valid(const char *value);
 
 /* Borrowed from the immutable snapshot for this wake. */

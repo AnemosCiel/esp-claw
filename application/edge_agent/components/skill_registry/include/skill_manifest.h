@@ -18,7 +18,10 @@ extern "C" {
 typedef enum {
     SKILL_PARAM_INT,
     SKILL_PARAM_BOOL,
-    SKILL_PARAM_ENUM
+    SKILL_PARAM_ENUM,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    SKILL_PARAM_CITY,
+#endif
 } skill_param_type_t;
 
 typedef struct {
@@ -36,6 +39,9 @@ typedef struct {
     char libs[SKILL_MAX_LIBS][SKILL_NAME_MAX + 1];
     uint8_t lib_count, count;
     bool allow_light;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    bool allow_weather;
+#endif
     skill_param_t params[SKILL_MAX_PARAMS];
     char strings[SKILL_MANIFEST_MAX_BYTES + 1];
 } skill_manifest_t;
@@ -56,6 +62,11 @@ size_t skill_manifest_tool_json(const skill_manifest_t *m, char *out, size_t cap
 /* Bit i corresponds to params[i]. Absent slots are zero, enums are zero-based. */
 bool skill_manifest_args(const skill_manifest_t *m, const char *json, size_t len,
                          uint8_t *present, int32_t values[SKILL_MAX_PARAMS]);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// Only the trusted local_weather manifest has a non-enum string.
+bool skill_manifest_args_city(const skill_manifest_t *m, const char *json, size_t len,
+                              uint8_t *present, int32_t values[SKILL_MAX_PARAMS], char city[49]);
+#endif
 bool skill_manifest_validate_args(const skill_manifest_t *m, uint8_t present,
                                   const int32_t values[SKILL_MAX_PARAMS]);
 

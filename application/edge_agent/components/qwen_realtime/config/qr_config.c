@@ -33,6 +33,41 @@ static bool alphanumeric(char c)
 }
 
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+/* Trim Unicode spaces, but reject control characters even at the edges.
+ * Validate UTF-8 here too: a persisted city does not pass through JSON. */
+bool qr_city_normalize(const char *src, char out[64])
+{
+    if (!src || !out) return false;
+    const unsigned char *p = (const unsigned char *)src;
+    const unsigned char *start = NULL, *end = NULL;
+    while (*p) {
+        const unsigned char *current = p;
+        unsigned cp = *p++;
+        if (cp >= 0x80) {
+            if (cp < 0xc2 || cp > 0xf4) return false;
+            unsigned tails = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
+            cp &= 0x7f >> (tails + 1);
+            for (unsigned i = 0; i < tails; ++i) {
+                if ((*p & 0xc0) != 0x80) return false;
+                cp = (cp << 6) | (*p++ & 0x3f);
+            }
+            if ((tails == 2 && cp < 0x800) || (tails == 3 && cp < 0x10000) ||
+                (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return false;
+        }
+        if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029 ||
+            (cp < 128 && strchr(":/?#[]@!$&*+;=%\\\"<>", (int)cp))) return false;
+        if (cp == ' ' || cp == 0xa0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) ||
+            cp == 0x202f || cp == 0x205f || cp == 0x3000 || cp == 0xfeff) continue;
+        if (!start) start = current;
+        end = p;
+        if (end - start >= 64) return false;
+    }
+    size_t n = start ? (size_t)(end - start) : 0;
+    if (n) memmove(out, start, n);
+    memset(out + n, 0, 64 - n);
+    return true;
+}
+
 bool qr_custom_voice_valid(const char *value)
 {
     if (!value) return false;
@@ -168,6 +203,10 @@ static const char *validate_current(const qr_config_t *cfg)
         return "Invalid VAD mode";
     }
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+    char city[64];
+    if (!memchr(cfg->default_city, '\0', sizeof(cfg->default_city)) ||
+        !qr_city_normalize(cfg->default_city, city) ||
+        memcmp(city, cfg->default_city, sizeof(city))) return "Invalid default city";
     if (!qr_custom_voice_valid(cfg->custom_voice)) return "Invalid custom voice ID";
     if (cfg->idle_seconds != 10 && cfg->idle_seconds != 15 && cfg->idle_seconds != 30) {
         return "Invalid idle seconds";
@@ -205,7 +244,10 @@ bool qr_config_decode_saved(qr_config_t *cfg)
     bool retired = !reserved_empty(cfg);
     if (!cfg->idle_seconds) {
         /* Before the idle setting existed, all 1024 tail bytes were reserved.
-         * A private record must not be mistaken for a new custom voice. */
+         * Never interpret private record bytes as voice or location data. */
+        for (size_t i = 0; i < sizeof(cfg->default_city); ++i) {
+            if (cfg->default_city[i]) retired = true;
+        }
         for (size_t i = 0; i < sizeof(cfg->custom_voice); ++i) {
             if (cfg->custom_voice[i]) retired = true;
         }
@@ -219,6 +261,7 @@ bool qr_config_decode_saved(qr_config_t *cfg)
         cfg->enabled = false;
         memset(cfg->reserved, 0, sizeof(cfg->reserved));
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+        memset(cfg->default_city, 0, sizeof(cfg->default_city));
         memset(cfg->custom_voice, 0, sizeof(cfg->custom_voice));
 #endif
         strcpy(cfg->vad_mode, "semantic_vad");

@@ -302,10 +302,13 @@ static data_status_t seed_pair(const qr_default_file_t files[2], bool skill)
     return s == DATA_OK ? data_catalog_seed(&edits[1 - i], 1, NULL) : s;
 }
 
-static data_status_t seed_catalog(void)
+static data_status_t seed_catalog(bool upgrade)
 {
     for (size_t i = 0; i < ARRAY_LEN(qr_builtins); ++i) {
         const skill_builtin_t *b = &qr_builtins[i];
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (upgrade && strcmp(b->name, "local_weather")) continue;
+#endif
         char script[DATA_CATALOG_PATH], manifest[DATA_CATALOG_PATH];
         int n = snprintf(script, sizeof(script), "scripts/%s.lua", b->name);
         int m = snprintf(manifest, sizeof(manifest), "skills/%s.json", b->name);
@@ -315,6 +318,7 @@ static data_status_t seed_catalog(void)
         data_status_t s = seed_pair(pair, true);
         if (s != DATA_OK && s != DATA_EXISTS) return s;
     }
+    if (upgrade) return DATA_OK;
     for (size_t i = 0; i < ARRAY_LEN(qr_cli_defaults); ++i) {
         data_status_t s = seed_pair(qr_cli_defaults[i], false);
         if (s != DATA_OK && s != DATA_EXISTS) return s;
@@ -328,9 +332,23 @@ const char *qr_script_seed(const char *root)
 #if STORE_OWNER
     bool done = false;
     const char *error = check_workspace(root, &done);
+#if CATALOG_SEED && defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (!error && done) {
+        // Existing boards already have seed.ok. Add only this new pair,
+        // respecting tombstones and user edits. A full volume must not
+        // disable working CLI scripts just because weather was not added.
+        data_status_t upgrade = seed_catalog(true);
+#ifdef ESP_PLATFORM
+        if (upgrade != DATA_OK) ESP_LOGW("qr_script_store", "Weather seed: %s", data_status_name(upgrade));
+#else
+        (void)upgrade;
+#endif
+        return NULL;
+    }
+#endif
     if (error || done) return error;
 #if CATALOG_SEED
-    data_status_t seeded = seed_catalog();
+    data_status_t seeded = seed_catalog(false);
     if (seeded != DATA_OK) return data_status_name(seeded);
 #else
     // A reset before the final marker retries create-only transactions. Keep

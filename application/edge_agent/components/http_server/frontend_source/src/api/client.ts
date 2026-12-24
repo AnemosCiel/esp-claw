@@ -135,6 +135,7 @@ export type QwenSettings = {
   model: string;
   voice: string;
   custom_voice?: string;
+  default_city?: string;
   vad_mode: 'semantic_vad' | 'server_vad';
   idle_seconds?: number;
 };
@@ -163,6 +164,7 @@ export type QwenResponse = QwenSettings & {
   diagnostics?: QwenDiagnostics;
   running_voice?: string;
   running_custom_voice?: string;
+  running_default_city?: string;
   running_vad_mode?: QwenSettings['vad_mode'] | '';
   running_idle_seconds?: number;
   restart_required?: boolean;

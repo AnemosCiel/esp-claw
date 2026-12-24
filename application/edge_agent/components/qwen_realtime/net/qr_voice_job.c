@@ -5,6 +5,9 @@
 #include <string.h>
 #include "qr_light.h"
 #include "qr_retry.h"
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include "qr_lua.h"
+#endif
 #ifdef QR_SCRIPT_SKILLS
 #include "engine.h"
 #endif
@@ -17,6 +20,7 @@ typedef struct {
     qr_tool_batch_t batch;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_profile_t profile;
+    qr_weather_access_t weather;
     bool updated;
 #endif
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
@@ -64,6 +68,7 @@ void qr_voice_init(qr_voice_lane_t *lane, const atomic_int *fault, const atomic_
     lane->now_us = now_us;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     lane->persona = NULL;
+    lane->default_city = NULL;
     lane->reload_profile = false;
 #endif
 }
@@ -167,6 +172,11 @@ void qr_voice_reload(qr_voice_lane_t *lane, const qr_config_t *cfg)
 
 // Also runs on the DATA owner immediately before durable intent. Do not
 // consult worker TLS from that task, or borrow RX's session/profile.
+static bool weather_current(void *ctx)
+{
+    return current(ctx);
+}
+
 static bool action_current(void *ctx)
 {
     const qr_voice_job_t *job = ctx;
@@ -294,7 +304,11 @@ qr_voice_state_t qr_voice_submit(qr_voice_lane_t *lane, qr_session_t *s,
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     atomic_init(&job->revoked, false);
     voice_payload_t *p = job->payload;
+    if (lane->default_city) strcpy(p->weather.default_city, lane->default_city);
+    p->weather.current = weather_current;
+    p->weather.ctx = job;
     for (unsigned i = 0; i < p->batch.count; ++i) {
+        if (p->batch.calls[i].kind == QR_SKILL) p->batch.calls[i].skill.weather = &p->weather;
         if (p->batch.grant.authorized && p->batch.calls[i].kind == QR_ACTION &&
             p->batch.calls[i].action.type == QR_ACTION_MEMORY && lane->persona && lane->persona->loaded) {
             p->profile = lane->persona->profile;

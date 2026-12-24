@@ -144,7 +144,8 @@ void qr_service_profile_saved(uint64_t revision) { assert(revision == profile.re
 void qr_service_settings(const qr_config_t *cfg, qr_settings_status_t *out)
 {
     *out = (qr_settings_status_t){.voice="Momo", .vad_mode="semantic_vad", .idle_seconds=15,
-                                  .wake_pending=cfg && (cfg->idle_seconds != 15 || strcmp(cfg->custom_voice, active_id))};
+                                  .wake_pending=cfg && (cfg->idle_seconds != 15 || cfg->default_city[0] ||
+                                                        strcmp(cfg->custom_voice, active_id))};
     strcpy(out->custom_voice, active_id);
 }
 esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *out)
@@ -401,6 +402,7 @@ int main(void)
     test_settings();
     test_probe();
     test_custom_voice();
+    test_city();
     test_volume();
     test_profile();
     test_capacity();

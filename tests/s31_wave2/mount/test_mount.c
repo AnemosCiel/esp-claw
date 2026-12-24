@@ -219,7 +219,7 @@ static void verify_image(void)
         CHECK(!memcmp(ref, data, len) && f_close(&file) == FR_OK);
         ++files;
     }
-    CHECK(feof(expected) && files == 21 && fclose(expected) == 0);
+    CHECK(feof(expected) && files == 23 && fclose(expected) == 0);
     CHECK(f_stat("0:/state/qrp1.ok", NULL) == FR_NO_FILE);
 }
 

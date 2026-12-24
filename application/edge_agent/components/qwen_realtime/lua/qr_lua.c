@@ -3,6 +3,12 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "qr_lua.h"
+#if defined(S31_WAVE4) && S31_WAVE4 == 1 && defined(S31_WAVE3) && S31_WAVE3 == 1
+#include "qr_weather.h"
+#define QR_TRUSTED_WEATHER 1
+#else
+#define QR_TRUSTED_WEATHER 0
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +50,10 @@ typedef struct {
     size_t length, count, offset;
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     const skill_view_t *view;
+#if QR_TRUSTED_WEATHER
+    const qr_weather_access_t *weather;
+    bool queried;
+#endif
     enum { LIB_UNLOADED, LIB_LOADING, LIB_LOADED } modules[SKILL_MAX_LIBS];
 #endif
     uint32_t epoch;
@@ -116,6 +126,9 @@ static bool cancelled(const run_t *r)
 {
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     if (r->view && !skill_view_live(r->view)) return true;
+#if QR_TRUSTED_WEATHER
+    if (r->weather && !r->weather->current(r->weather->ctx)) return true;
+#endif
 #endif
 #if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
     return !engine_epoch_valid(r->epoch);
@@ -270,6 +283,67 @@ static int deny_light(lua_State *L)
     return fail(L, "light_denied");
 }
 
+#if QR_TRUSTED_WEATHER
+static int deny_weather(lua_State *L)
+{
+    return fail(L, "weather_denied");
+}
+
+static bool weather_current(void *ctx)
+{
+    return !cancelled(ctx);
+}
+
+static void put_integer(lua_State *L, const char *key, int n)
+{
+    lua_pushinteger(L, n);
+    lua_setfield(L, -2, key);
+}
+
+static int weather(lua_State *L)
+{
+    run_t *r = context(L);
+    const char *stop = interrupted(r);
+    if (stop) return fail(L, stop);
+    if (!r->weather || r->queried) return deny_weather(L);
+    if (lua_gettop(L) != 1 || lua_type(L, 1) != LUA_TSTRING) return fail(L, "invalid_city");
+    size_t length;
+    const char *city = lua_tolstring(L, 1, &length);
+    if (length > 48 || memchr(city, 0, length)) return fail(L, "invalid_city");
+    r->queried = true;
+    qr_weather_result_t w;
+    // Suspend only the script's wall clock while the bounded network call
+    // owns the wait. The instruction budget and original epoch never reset.
+    int64_t start = now_us();
+    const char *error = qr_weather_query(city, r->weather->default_city, weather_current, r, &w);
+    r->deadline += now_us() - start;
+    if (cancelled(r)) return fail(L, "cancelled");
+    if (error) {
+        lua_pushnil(L);
+        lua_pushstring(L, error);
+        return 2;
+    }
+    lua_createtable(L, 0, 9);
+    lua_pushstring(L, w.city);
+    lua_setfield(L, -2, "city");
+    lua_pushstring(L, w.source);
+    lua_setfield(L, -2, "source");
+    put_integer(L, "temperature", w.temperature);
+    put_integer(L, "apparent", w.apparent);
+    put_integer(L, "humidity", w.humidity);
+    put_integer(L, "wind", w.wind);
+    put_integer(L, "code", w.code);
+    for (int i = 0; i < 2; ++i) {
+        lua_createtable(L, 0, 3);
+        put_integer(L, "high", w.days[i].high);
+        put_integer(L, "low", w.days[i].low);
+        put_integer(L, "code", w.days[i].code);
+        lua_setfield(L, -2, i ? "tomorrow" : "today");
+    }
+    return 1;
+}
+#endif
+
 // lua_load finishes consuming the entire reader before any Lua code runs.
 // Nested requires can reuse its cursor, but never reset the VM's hook or clock.
 static void call_source(lua_State *L, const char *source, size_t size, int results)
@@ -332,8 +406,14 @@ static int execute(lua_State *L)
         {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "internal_free_kib", internal_free, NULL},
         {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "psram_free_kib", psram_free, NULL},
         {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "local_time", local_time, NULL},
+#if QR_TRUSTED_WEATHER
+        {ENGINE_VOICE, ENGINE_WEATHER, "device", "weather", weather, deny_weather},
+#endif
     };
     unsigned grants = ENGINE_DIAGNOSTICS | (r->allow_light ? ENGINE_LIGHT : 0);
+#if QR_TRUSTED_WEATHER
+    if (r->weather) grants |= ENGINE_WEATHER;
+#endif
     engine_bind_caps(L, ENGINE_VOICE, grants, caps, sizeof(caps) / sizeof(caps[0]));
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     if (r->view) {
@@ -362,9 +442,9 @@ static int execute(lua_State *L)
 }
 
 // Strict UTF-8 scalar values, single line, no C0/C1 controls or blank replies.
-static bool valid_text(const char *s, size_t n)
+static bool valid_text(const char *s, size_t n, size_t limit)
 {
-    if (n > MAX_TEXT) return false;
+    if (n > limit) return false;
     bool content = false;
     const unsigned char *p = (const unsigned char *)s;
     for (size_t i = 0; i < n;) {
@@ -405,7 +485,11 @@ static void run_vm(run_t *r)
     if (status == LUA_OK) {
         size_t n;
         const char *s = lua_tolstring(L, -1, &n);
-        if (valid_text(s, n)) memcpy(r->result.text, s, n);
+        size_t limit = MAX_TEXT;
+#if QR_TRUSTED_WEATHER
+        if (r->weather) limit = sizeof(r->result.text) - 1;
+#endif
+        if (valid_text(s, n, limit)) memcpy(r->result.text, s, n);
         else r->error = "invalid_result";
     } else if (!r->error) {
         r->error = status == LUA_ERRMEM ? "memory" : "runtime";
@@ -504,4 +588,15 @@ const char *qr_lua_run_bundle(const skill_view_t *view, const qr_lua_arg_t *args
     run_t r = { .view = view };
     return run_skill(&r, args, count, out);
 }
+#if QR_TRUSTED_WEATHER
+const char *qr_lua_run_weather(const skill_view_t *view, const qr_lua_arg_t *args,
+                               size_t count, const qr_weather_access_t *access, qr_lua_result_t *out)
+{
+    if (!access || !access->current || !view || !view->manifest ||
+        !view->manifest->allow_weather || view->manifest->lib_count ||
+        strcmp(view->manifest->name, "local_weather")) return "weather_denied";
+    run_t r = { .view = view, .weather = access };
+    return run_skill(&r, args, count, out);
+}
+#endif
 #endif

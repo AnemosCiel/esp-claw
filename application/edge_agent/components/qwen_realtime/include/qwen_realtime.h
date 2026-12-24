@@ -22,6 +22,7 @@ void qr_service_poll_fault(void);
 
 typedef struct {
     char voice[5], vad_mode[24];
+    char default_city[sizeof(((qr_config_t *)0)->default_city)];
     char custom_voice[sizeof(((qr_config_t *)0)->custom_voice)];
     unsigned idle_seconds;
     bool restart_required, wake_pending, persona_pending;

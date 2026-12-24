@@ -15,6 +15,9 @@ enum {
     ENGINE_KV_WRITE = 1u << 2,
     ENGINE_DIAGNOSTICS = 1u << 3,
     ENGINE_LIGHT = 1u << 4,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    ENGINE_WEATHER = 1u << 5,
+#endif
 };
 
 typedef struct {

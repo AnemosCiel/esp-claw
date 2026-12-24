@@ -207,6 +207,14 @@ static void service_lane(e_lane_t *lane)
                              lane->wake_us ? ENGINE_SLEEPING : ENGINE_RUNNING;
     }
     e_unlock();
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    // Preserve only this public identifier. Do not publish raw Lua errors.
+    if (rc == LUA_ERRRUN && lua_type(lane->vm, -1) == LUA_TSTRING &&
+        !strcmp(lua_tostring(lane->vm, -1), "weather_denied")) {
+        retire(lane, "weather_denied");
+        return;
+    }
+#endif
     if (done) retire(lane, rc == LUA_OK || rc == LUA_YIELD ? NULL :
                           rc == LUA_ERRMEM ? "memory" : "runtime");
 }

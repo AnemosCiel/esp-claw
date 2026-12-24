@@ -12,11 +12,25 @@
 #include "cJSON.h"
 
 enum { LIST_SKILLS = 1, FIRST_SKILL = 2, SYSTEM_RESERVED = 5 };
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include "qr_config.h"
+_Static_assert(SKILL_REGISTRY_MAX + SYSTEM_RESERVED == 17, "tool allocation");
+_Static_assert(SKILL_BUILTIN_MAX == 7 && SKILL_USER_MAX == 5, "registry allocation");
+// At 12 offered skills, projecting each JSON function down to name and
+// description removes at least its envelope and the empty object schema.
+enum { ENVELOPE = sizeof("{\"type\":\"function\",\"function\":}") - 1 +
+                  sizeof(",\"parameters\":{\"type\":\"object\",\"properties\":{},"
+                         "\"required\":[],\"additionalProperties\":false}") - 1 };
+_Static_assert(sizeof("{\"ok\":true,\"skills\":[]}") + 5 + QR_TOOLS_MAX_BYTES -
+               QR_SYSTEM_TOOLS_MIN_BYTES - SKILL_REGISTRY_MAX * ENVELOPE <= QR_SKILL_OUTPUT_CAP,
+               "full catalog output too small");
+#else
 _Static_assert(SKILL_REGISTRY_MAX + SYSTEM_RESERVED == 16, "tool allocation");
 _Static_assert(SKILL_BUILTIN_MAX == 6 && SKILL_USER_MAX == 5, "registry allocation");
+#endif
 // Each printable description byte can expand to at most two JSON bytes.
-// Include the final terminator and cJSON's recommended preallocation margin.
-_Static_assert(sizeof("{\"ok\":true,\"skills\":[]}") + 5 + SKILL_REGISTRY_MAX *
+// Even without a wire bound, up to eleven rows always fit including NUL and cJSON margin.
+_Static_assert(sizeof("{\"ok\":true,\"skills\":[]}") + 5 + 11 *
                (sizeof(",{\"name\":\"skill_\",\"description\":\"\"}") - 1 + SKILL_NAME_MAX +
                 2 * (sizeof(((skill_manifest_t *)0)->description) - 1)) <= QR_SKILL_OUTPUT_CAP,
                "catalog output too small");
@@ -99,7 +113,17 @@ bool qr_skill_parse(const qr_skill_set_t *set, const char *name, const char *arg
         if (!(set->offered & (1u << i))) continue;
         const skill_view_t *v = live_view(set, i);
         if (!v || strcmp(name + 6, v->manifest->name)) continue;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (!skill_manifest_args_city(v->manifest, args, length, &call.present, call.values, call.city))
+            return false;
+        if (call.city[0]) {
+            char normalized[64];
+            if (!qr_city_normalize(call.city, normalized)) return false;
+            strcpy(call.city, normalized); // Normalization only strips surrounding whitespace.
+        }
+#else
         if (!skill_manifest_args(v->manifest, args, length, &call.present, call.values)) return false;
+#endif
         call.id = FIRST_SKILL + i;
         *out = call;
         return true;
@@ -255,6 +279,9 @@ bool qr_skill_equal(const qr_skill_call_t *a, const qr_skill_call_t *b)
     return a && b && a->id == b->id && a->present == b->present &&
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
            a->set.snapshot == b->set.snapshot && a->set.offered == b->set.offered &&
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+           !strncmp(a->city, b->city, sizeof(a->city)) &&
+#endif
 #endif
            !memcmp(a->values, b->values, sizeof(a->values));
 }
@@ -337,6 +364,14 @@ bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t
         switch (param->type) {
         case SKILL_PARAM_INT: arg->type = QR_LUA_INT; break;
         case SKILL_PARAM_BOOL: arg->type = QR_LUA_BOOL; break;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        case SKILL_PARAM_CITY:
+            if (!skill->allow_weather || !memchr(call->city, 0, sizeof(call->city)))
+                return failure(out, cap, "invalid_call");
+            arg->type = QR_LUA_STRING;
+            arg->text = call->city;
+            break;
+#endif
         case SKILL_PARAM_ENUM:
             arg->type = QR_LUA_STRING;
             arg->text = skill_manifest_enum(skill, i, arg->number);
@@ -347,7 +382,11 @@ bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t
     }
     qr_lua_result_t result = {0};
     if (!skill_view_live(view)) return failure(out, cap, "skill_revoked");
-    const char *error = qr_lua_run_bundle(view, args, count, &result);
+    const char *error =
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        skill->allow_weather ? qr_lua_run_weather(view, args, count, call->weather, &result) :
+#endif
+        qr_lua_run_bundle(view, args, count, &result);
 #else
     const skill_t *skill = validated(call);
     if (!skill) return failure(out, cap, "invalid_call");

@@ -44,6 +44,12 @@ bool qr_dialog_poll(qr_dialog_t *d, int64_t now_us, bool speaking, bool playing)
 void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool listening, int64_t now_us)
 {
     qr_followup_t *f = &s->followup;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (s->farewell_deadline_us) {
+        f->hold_uplink = true;
+        return;
+    }
+#endif
     // Tool output must be acknowledged before the microphone can resume.
     f->hold_uplink = !d->awake || s->awaiting_reply;
     if (!d->awake || !listening) {
@@ -426,6 +432,11 @@ static qr_action_t completed_tools(qr_session_t *s, const cJSON *response)
 #endif
     for (unsigned i = 0; i < s->call_count; ++i) {
         if (s->calls[i].kind == QR_END) {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            s->grant.authorized = false;
+            s->sealed_count = 0;
+            if (i) s->calls[0] = s->calls[i];
+#endif
             s->call_count = 0;
             return QR_SLEEP; // stop takes precedence over other commands
         }
@@ -503,6 +514,40 @@ size_t qr_tool_encode(const qr_call_t *call, const char *result, char *reply, si
     memcpy(reply + used, "}}", 3);
     return used + 2;
 }
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+bool qr_farewell_start(qr_session_t *s, int64_t now_us)
+{
+    if (s->has_audio || s->farewell_deadline_us || !s->turn_completed || s->calls[0].kind != QR_END) {
+        return false;
+    }
+    s->farewell_deadline_us = now_us + 8000000LL;
+    s->awaiting_reply = true;
+    s->wait_for_speech = true; // Only a packet captured after TX's create can clear this.
+    s->followup = (qr_followup_t){.hold_uplink = true};
+    s->turn_completed = false;
+    s->asr = QR_ASR_NONE;
+    return true;
+}
+
+bool qr_farewell_finished(const qr_session_t *s, int64_t now_us, bool drained)
+{
+    return s->farewell_deadline_us && (now_us >= s->farewell_deadline_us ||
+           (!s->awaiting_reply && (!s->active || s->audio_finished) && (!s->has_audio || drained)));
+}
+
+bool qr_farewell_transmit(const qr_call_t *end, char *scratch, size_t cap,
+                          bool (*send)(void *, const char *, size_t, bool), void *ctx)
+{
+    static const char lock[] = "{\"type\":\"session.update\",\"session\":{\"turn_detection\":null,\"tools\":[]}}";
+    static const char output[] = "已准备待机。请结合当前人设和刚才的语境，用一句简短自然的话向用户道别，"
+                                 "不套固定模板、不追问、不声称断电、不再调用工具。";
+    static const char create[] = "{\"type\":\"response.create\"}";
+    size_t n = qr_tool_encode(end, output, scratch, cap);
+    return n && send(ctx, lock, sizeof(lock) - 1, false) && send(ctx, scratch, n, false) &&
+           send(ctx, create, sizeof(create) - 1, true);
+}
+#endif
 
 #ifndef ESP_PLATFORM
 bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t),
@@ -930,6 +975,15 @@ static bool same_retry(const qr_session_t *s, const cJSON *root, const cJSON *re
 // even on ignored and out-of-order packets, across reconnects of this wake.
 static qr_action_t guarded_event(qr_session_t *s, const cJSON *root, const char *type, qr_event_t *event)
 {
+    if (s->farewell_deadline_us) {
+        // No late input, ASR, session updates, additional creates or new grants.
+        if (equals(type, "error")) return server_error(root);
+        if (strncmp(type, "response.", sizeof("response.") - 1) ||
+            (equals(type, "response.created") && !s->awaiting_reply)) return QR_IGNORE;
+        qr_action_t action = response_event(s, root, type, event);
+        s->followup.hold_uplink = true;
+        return action;
+    }
     qr_action_history_t *history = s->history;
     const cJSON *response = cJSON_GetObjectItemCaseSensitive(root, "response");
     const char *rid = response ? field(response, "id") : field(root, "response_id");

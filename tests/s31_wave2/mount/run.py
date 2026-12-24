@@ -109,7 +109,8 @@ def main():
     target = OUT / "storage_factory.bin"
     subprocess.run([sys.executable, "-B", factory.__file__, "--output", target], check=True)
     image = target.read_bytes()
-    files = factory.payload()
+    # Match the dedicated factory CLI, including the Wave 4 weather pair.
+    files = factory.payload(wave4=True)
     if len(image) != 3 * 1024 * 1024 or factory.build(files) != image:
         raise ValueError("factory image size or reproducibility")
     if (files["state/seed.ok"] != b"SEED1\n" or "state/qrp1.ok" in files or

@@ -45,7 +45,7 @@ def verify(lines, legacy_checks):
         check("千问大小姐" not in session["instructions"])
     turns = json.loads(resumed["instructions"].split("当前对话背景：", 1)[1])["本次唤醒内已结束的对话节选"]
     check(turns == [{"用户": f"{i}:" + "中" * 39, "助手": f"{i}:" + "中" * 63} for i in (1, 2, 3)])
-    check(len(tools(worst)) == 16)
+    check(len(tools(worst)) == 17)
     check(len(json.dumps(worst["tools"], ensure_ascii=False, separators=(",", ":")).encode()) == 8192)
     for session in (active, worst):
         prompt = session["instructions"]

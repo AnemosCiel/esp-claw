@@ -38,7 +38,7 @@ S31_JSON = COMPONENTS / "s31_json"
 WAVE2 = ROOT / "tests/s31_wave2"
 WAVE3 = ROOT / "tests/s31_wave3"
 WAVE4 = ROOT / "tests/s31_wave4"
-WAVE4_SUITES = ("memory", "voice", "volume", "audio", "light", "fir", "http", "persona", "time", "integration")
+WAVE4_SUITES = ("memory", "voice", "volume", "audio", "light", "fir", "http", "persona", "time", "weather", "integration")
 # Directory -> exact tally label. Keep Wave 2 store coverage alongside Wave 3 recovery.
 WAVE3_SUITES = {
     "manifest": "manifest", "commands": "commands", "usb": "usb", "runtime": "wave3_runtime",
@@ -952,13 +952,14 @@ def verify_embedded_wake(app_path):
 def verify_wave4_build(objects, symbols, commands):
     # Check allocated code, not just archives, discarded sections or cross references.
     dedicated = {QR / "config/qr_memory.c", QR / "config/qr_volume.c", QR / "net/qr_tool_action.c",
-                 QR / "net/qr_probe.c", QR / "qr_indicator.c", *QR.glob("qr_indicator*.c")}
+                 QR / "net/qr_probe.c", QR / "lua/qr_weather.c", QR / "qr_indicator.c", *QR.glob("qr_indicator*.c")}
     wave_objects = {("qwen_realtime", src.name + ".obj") for src in dedicated}
     wave_symbols = {"qr_memory_id", "qr_memory_mutate", "qr_persona_refresh", "qr_action_parse", "qr_action_run",
                     "qr_volume_init", "qr_volume_get", "qr_volume_set_guarded", "qr_volume_poll",
                     "qr_indicator_start", "qr_indicator_network", "qr_indicator_voice", "qr_indicator_wake",
                     "qr_light_transmit", "qr_time_mark_synced", "qr_probe_connection", "qr_probe_voice_active",
-                    "qr_service_apply_wake", "qr_service_settings", "qr_audio_set_voice"}
+                    "qr_service_apply_wake", "qr_service_settings", "qr_audio_set_voice",
+                    "qr_weather_query", "qr_lua_run_weather", "qr_farewell_transmit", "qr_city_normalize"}
     required = wave_symbols | {"esp_netif_sntp_init", "esp_netif_sntp_start"}
     checks = REPORT["runtime"]["wave4"] = dict(enabled=not COMPAT, symbols=sorted(symbols & required),
                                                objects=sorted(obj for _, obj in objects & wave_objects))
@@ -974,11 +975,14 @@ def verify_wave4_build(objects, symbols, commands):
 
     main = APP / "main"
     http = COMPONENTS / "http_server"
-    consumers = {root.name for root in (main, QR, http, STORE)}
+    qr_consumers = {main.name, QR.name, http.name}
+    consumers = qr_consumers | {STORE.name, "engine", "skill_registry"}
     expected = {main / ("main.c" if COMPAT else "realtime_main.c"), QR / "qwen_realtime.c",
                 http / "http_server_qwen_api.c"}
     if not COMPAT:
-        expected.update(dedicated | {STORE / "data_store.c", QR / "lua/qr_lua.c"})
+        expected.update(dedicated | {STORE / "data_store.c", QR / "lua/qr_lua.c",
+                                     COMPONENTS / "engine/caps/engine_caps.c",
+                                     COMPONENTS / "skill_registry/manifest.c"})
     compiled = set()
     for entry in commands:
         src = Path(entry["directory"]) / entry["file"]
@@ -997,7 +1001,7 @@ def verify_wave4_build(objects, symbols, commands):
         if owner not in consumers:
             continue
         compiled.add(src)
-        if enabled and owner != STORE.name:
+        if enabled and owner in qr_consumers:
             for directory in ("include", "config"):
                 path = re.escape((QR / directory).as_posix())
                 require(re.search(rf'(?:^|\s)-I\s*"?{path}"?(?=\s|$)', cmd, re.I),
@@ -1080,7 +1084,7 @@ def verify_runtime():
     commands = read(BUILD / "compile_commands.json")
     verify_wave4_build(objects, symbols, commands)
     skill_objects = {("qwen_realtime", name) for name in
-                     ("qr_lua.c.obj", "qr_skills.c.obj", "qr_script_store.c.obj")}
+                     ("qr_lua.c.obj", "qr_skills.c.obj", "qr_script_store.c.obj", "qr_weather.c.obj")}
     if COMPAT:
         require(not present and {"control_plane", "skill_registry"}.isdisjoint(linked)
                 and ("data_store", "catalog.c.obj") not in objects,
@@ -1142,7 +1146,8 @@ def realtime_allocation_sizes():
 
     wanted = {"qr_net.c": {"net_t", "buffers_t", "qr_rx_pool_t"}, "qr_audio.c": {"qr_audio"},
               "qr_cache.c": {"qr_cache_bank_t"}, "qr_greeting.c": {"qr_greeting_capture_t"},
-              "qr_lua.c": {"run_t"}, "realtime_lua_cli.c": {"control_session_t"},
+              "qr_lua.c": {"run_t"}, "qr_weather.c": {"weather_job_t"},
+              "realtime_lua_cli.c": {"control_session_t"},
               "realtime_control.c": {"control_session_t"}, "ctrl_link.c": {"ctrl_link"},
               "skill_registry.c": {"skill_snapshot", "bundle_t", "authority_t", "catalog_t", "work_t"},
               "data_store.c": {"request_t"}}
@@ -1232,11 +1237,11 @@ def realtime_allocation_sizes():
                      "for JSON parsing, FAT mounting, wear levelling and file operations"),
         registry_psram_requests=dict(
             source="Target ELF DWARF. Per-allocation sizes, separate from voice and USB. "
-                   "Snapshot estimate assumes 11 distinct maximum bundles and authorities. "
+                   "Snapshot estimate assumes 12 distinct maximum bundles and authorities. "
                    "Excludes retained snapshots, compiler heap and allocator overhead.",
             snapshot_bytes=sizes["skill_snapshot"], authority_bytes=sizes["authority_t"],
             bundle_header_bytes=sizes["bundle_t"], max_bundle_bytes=max_bundle,
-            max_single_snapshot_bytes=sizes["skill_snapshot"] + 11 * (max_bundle + sizes["authority_t"]),
+            max_single_snapshot_bytes=sizes["skill_snapshot"] + 12 * (max_bundle + sizes["authority_t"]),
             registration_workspace_bytes=sizes["work_t"], list_workspace_bytes=sizes["catalog_t"],
             max_script_manifest_request_bytes=sizes["request_t"] + 12 * 1024 + 1024),
         lua_skill_requests=dict(
@@ -1244,6 +1249,11 @@ def realtime_allocation_sizes():
                    "Separate from voice subtotals. Excludes allocator overhead.",
             run_context_bytes=sizes["run_t"], source_limit_bytes=12 * 1024,
             psram_stack_bytes=32 * 1024, psram_heap_limit_bytes=128 * 1024),
+        weather_requests=dict(
+            source="Single-flight qr_weather.c worker, separate from voice subtotals. "
+                   "Job size from ELF DWARF. Excludes task metadata, TLS, HTTP, JSON and allocator overhead.",
+            internal_job_bytes=sizes["weather_job_t"], internal_stack_bytes=8192,
+            psram_body_bytes=4097),
         portal_stack_requests=dict(
             source="http_server_core.c and http_server_qwen_tls.c, separate from voice subtotals",
             http_bytes=5120, http_preferred="PSRAM", http_alternative="internal",

@@ -21,7 +21,7 @@ import { QwenConversation, validDiagnostics } from './QwenConversation';
 import { createWifiConfig, QwenWifi } from './QwenWifi';
 import './QwenPage.css';
 import { QwenPersonaPage } from './QwenPersonaPage';
-import { QwenLiveSettings, idleChoices, savedIdle, validCustomVoice } from './QwenLiveSettings';
+import { QwenLiveSettings, idleChoices, savedIdle, validCustomVoice, validDefaultCity } from './QwenLiveSettings';
 
 const stateLabels = {
   disabled: 'qwenDisabled',
@@ -202,6 +202,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
       form.model !== initial.model ||
       form.voice !== initial.voice ||
       (import.meta.env.MODE === 'realtime' && form.idle_seconds !== savedIdle(base.idle_seconds)) ||
+      (import.meta.env.MODE === 'realtime' && form.default_city !== (base.default_city ?? '')) ||
       (import.meta.env.MODE === 'realtime' && form.custom_voice !== (base.custom_voice ?? '')) ||
       form.vad_mode !== initial.vad_mode
     );
@@ -222,6 +223,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
     setForm('ws_url', next);
   };
   const validMode = () => form.model === omniDefaults.model && selectable(form.voice) &&
+    (import.meta.env.MODE !== 'realtime' || validDefaultCity(form.default_city ?? '')) &&
     (import.meta.env.MODE !== 'realtime' || validCustomVoice(form.custom_voice ?? '')) &&
     (import.meta.env.MODE !== 'realtime' || idleChoices.includes(form.idle_seconds ?? 0)) &&
     (form.vad_mode === 'semantic_vad' || form.vad_mode === 'server_vad');
@@ -233,6 +235,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
       // The read mask is a placeholder only. Never post it as a replacement.
       setForm({ ...draftFor(settings), api_key: '' });
       if (import.meta.env.MODE === 'realtime') setForm('idle_seconds', savedIdle(settings.idle_seconds));
+      if (import.meta.env.MODE === 'realtime') setForm('default_city', settings.default_city ?? '');
       if (import.meta.env.MODE === 'realtime') setForm('custom_voice', settings.custom_voice ?? '');
       setClearKey(false);
       setError('');
@@ -332,6 +335,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
         if (generation !== configGeneration() || !current.qwen_state || current.qwen_https !== true)
           return;
       }
+      if (import.meta.env.MODE === 'realtime') setForm('default_city', form.default_city?.trim() ?? '');
       const result = await saveQwenSettings(
         { ...form, ws_url: endpoint() || inactiveEndpoint(saved()!.ws_url), enabled: mode === 'start' || form.enabled },
         clearKey(),
@@ -339,6 +343,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
       if (generation !== configGeneration()) return;
       if (result.model !== form.model ||
           (import.meta.env.MODE === 'realtime' && savedIdle(result.idle_seconds) !== form.idle_seconds) ||
+          (import.meta.env.MODE === 'realtime' && (result.default_city ?? '') !== form.default_city) ||
           (import.meta.env.MODE === 'realtime' && (result.custom_voice ?? '') !== form.custom_voice) ||
           result.voice !== form.voice || result.vad_mode !== form.vad_mode)
         throw new Error(t('qwenSaveError'));
@@ -372,6 +377,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
 
   const VoiceSection = import.meta.env.MODE === 'realtime' ? () => (
     <QwenLiveSettings saved={saved()!} idle={form.idle_seconds} onIdle={(value) => setForm('idle_seconds', value)}
+      defaultCity={form.default_city ?? ''} onCity={(value) => setForm('default_city', value)}
       customVoice={form.custom_voice ?? ''} onVoiceId={(value) => setForm('custom_voice', value)}
       endpoint={endpoint()} entered={form.ws_url} apiKey={form.api_key} changedHost={changedHost()} clearKey={clearKey()}>
       <VoiceSelect />

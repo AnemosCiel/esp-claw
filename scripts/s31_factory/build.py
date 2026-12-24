@@ -23,11 +23,11 @@ def idf_root():
     return path.resolve()
 
 
-def payload():
+def payload(*, wave4=False):
     sys.path.insert(0, str(LUA))
     from pack_skills import seed_files
 
-    files = seed_files()
+    files = seed_files(wave4=wave4)
     files.update({"state/j0.bin": bytes(SECTOR), "state/j1.bin": bytes(SECTOR), "state/seed.ok": b"SEED1\n"})
     return files
 
@@ -67,7 +67,7 @@ def main():
     target = args.output
     if target.name != "storage_factory.bin":
         parser.error("first-install output must be named storage_factory.bin")
-    files = payload()
+    files = payload(wave4=True)
     image = build(files)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:

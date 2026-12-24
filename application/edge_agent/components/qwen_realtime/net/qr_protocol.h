@@ -103,6 +103,7 @@ typedef struct {
     unsigned sealed_count; // RX retains calls[] to check retries after response.done.
     bool ambiguous_batch;
     int64_t action_deadline_us;
+    int64_t farewell_deadline_us; // Nonzero until teardown, never extended by packets.
 #endif
     bool active;
     bool audio_finished;
@@ -188,6 +189,14 @@ bool qr_tools_take(qr_session_t *s, qr_tool_batch_t *batch);
 bool qr_tool_run(const qr_call_t *call, bool authorized, bool (*light)(uint8_t, uint8_t, uint8_t),
                  char result[QR_RESULT_CAP]);
 size_t qr_tool_encode(const qr_call_t *call, const char *result, char *reply, size_t cap);
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+// RX arms once on QR_SLEEP without audio. calls[0] stays frozen until TX joins.
+bool qr_farewell_start(qr_session_t *s, int64_t now_us);
+bool qr_farewell_finished(const qr_session_t *s, int64_t now_us, bool drained);
+bool qr_farewell_transmit(const qr_call_t *end, char *scratch, size_t cap,
+                          bool (*send)(void *, const char *, size_t, bool), void *ctx);
+#endif
 
 #ifndef ESP_PLATFORM
 // Synchronous regression harness. Production uses the voice and TX workers.

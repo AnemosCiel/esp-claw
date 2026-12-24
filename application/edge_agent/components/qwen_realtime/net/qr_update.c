@@ -8,10 +8,10 @@
 #define QR_END_INTENT "向你道别（晚安、拜拜、先去忙了、先聊到这、回见），" \
     "让你退场（关机、休眠、休息吧、退下、闭嘴、安静、别说了、不用你了），" \
     "或纠正误唤醒（没叫你、叫错了、不是叫你、误唤醒了）时直接调用end_conversation。" \
-    "简短自然回应，误唤醒时轻应或致歉，播完回待机，不追问、不辩解、不断电、不关灯。" \
+    "结合人设和语境用一句话自然道别，不套模板，误唤醒时轻应或致歉，播完回待机，不追问、不辩解、不断电、不关灯、不声称断电。" \
     "打断续聊（等一下、暂停）、尚有请求（我要睡了给我讲个故事）、否定、转述、讨论他人或询问词义时不调用。"
 _Static_assert(QR_UPDATE_CAP == 24 * 1024 && QR_TOOLS_MAX_BYTES == 8192, "session budgets");
-_Static_assert(SKILL_REGISTRY_MAX + 5 == 16 && QR_MEMORY_COUNT == 10, "S31 allocation");
+_Static_assert(SKILL_REGISTRY_MAX + 5 == 17 && QR_MEMORY_COUNT == 10, "S31 allocation");
 #else
 typedef struct {
     const char *user;
@@ -382,6 +382,7 @@ static bool build_context(
     size_t fixed = sizeof(tools); // Replace the NUL with the closing bracket.
     _Static_assert(sizeof(tools) <= QR_TOOLS_MAX_BYTES, "fixed tools exceed wire limit");
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+    _Static_assert(sizeof(tools) - 1 >= QR_SYSTEM_TOOLS_MIN_BYTES, "list_skills system tool allowance");
     static const char memory[] =
         ",{\"type\":\"function\",\"function\":{\"name\":\"memory_manage\","
         "\"description\":\"仅按本人本轮明确要求增改删当前档案的一条记忆。text限1至128个UTF-8字节。\","

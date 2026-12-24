@@ -36,13 +36,13 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
         set(skill_list "${CMAKE_CURRENT_BINARY_DIR}/qr_skill_inputs.txt")
         file(GENERATE OUTPUT "${skill_list}" CONTENT "${skill_files};${default_files}")
         add_custom_command(OUTPUT "${skill_header}" "${default_header}"
-            COMMAND "${python}" -B "${skill_packer}" "${skill_dir}" "${skill_header}"
+            COMMAND "${python}" -B "${skill_packer}" --wave4 "${skill_dir}" "${skill_header}"
             DEPENDS "${skill_packer}" "${skill_list}" ${skill_files} ${default_files}
             VERBATIM)
         target_sources(${COMPONENT_LIB} PRIVATE "lua/qr_lua.c" "lua/qr_skills.c" "lua/qr_script_store.c"
-                       "${skill_header}" "${default_header}")
+                       "lua/qr_weather.c" "${skill_header}" "${default_header}")
         target_compile_definitions(${COMPONENT_LIB} PRIVATE QR_SCRIPT_SKILLS=1 S31_WAVE3=1 S31_WAVE4=1)
-        target_link_libraries(${COMPONENT_LIB} PRIVATE idf::skill_registry)
+        target_link_libraries(${COMPONENT_LIB} PRIVATE idf::skill_registry idf::esp_http_client)
         target_include_directories(${COMPONENT_LIB} PRIVATE "lua" "${CMAKE_CURRENT_BINARY_DIR}")
     endif()
     # Keep the existing OTA layout. ESP-SR's default model partition is not used.

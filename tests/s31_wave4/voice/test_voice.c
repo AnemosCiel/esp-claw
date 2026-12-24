@@ -730,6 +730,124 @@ static void wake_and_idle(void)
     }
 }
 
+typedef struct { unsigned writes, fail_at; } farewell_wire_t;
+
+static bool farewell_write(void *ctx, const char *payload, size_t len, bool create)
+{
+    farewell_wire_t *wire = ctx;
+    cJSON *root = cJSON_Parse(payload);
+    CHECK(len == strlen(payload) && root && TEXT(root, "type"));
+    CHECK(++wire->writes <= 3 && create == (wire->writes == 3));
+    if (wire->writes == 1) {
+        cJSON *session = FIELD(root, "session");
+        CHECK(!strcmp(TEXT(root, "type"), "session.update") && cJSON_IsNull(FIELD(session, "turn_detection")));
+        CHECK(cJSON_IsArray(FIELD(session, "tools")) && !cJSON_GetArraySize(FIELD(session, "tools")));
+    } else if (wire->writes == 2) {
+        cJSON *item = FIELD(root, "item");
+        char expected[32];
+        snprintf(expected, sizeof(expected), "c%u", turn + 20000);
+        CHECK(!strcmp(TEXT(root, "type"), "conversation.item.create") &&
+              item && !strcmp(TEXT(item, "type"), "function_call_output") &&
+              !strcmp(TEXT(item, "call_id"), expected));
+        const char *out = TEXT(item, "output");
+        CHECK(out && strstr(out, "人设") && strstr(out, "语境") && strstr(out, "道别") && strstr(out, "不再调用工具"));
+    } else {
+        CHECK(!strcmp(TEXT(root, "type"), "response.create"));
+    }
+    cJSON_Delete(root);
+    return wire->writes != wire->fail_at;
+}
+
+static void farewell(void)
+{
+    begin();
+    CHECK(receive("{\"type\":\"response.audio.delta\",\"response_id\":\"r%u\",\"delta\":\"AAA=\"}", turn) == QR_AUDIO);
+    stage(turn, "end_conversation", "{}");
+    CHECK(done("completed", "") == QR_SLEEP && s.has_audio);
+    CHECK(!qr_farewell_start(&s, 10) && !s.farewell_deadline_us && !s.awaiting_reply);
+
+    const char *const statuses[] = {"completed", "cancelled", "failed", "incomplete", "completed"};
+    for (unsigned i = 0; i < 5; ++i) {
+        begin();
+        stage(turn, VOLUME, "{\"level\":7}");
+        stage(turn + 20000, "end_conversation", "{}");
+        stage(turn + 10000, MEMORY, ADD);
+        CHECK(done("completed", "") == QR_SLEEP && !s.has_audio && !s.call_count && !s.grant.authorized);
+        CHECK(qr_farewell_start(&s, 10) && !qr_farewell_start(&s, 3000));
+        CHECK(s.awaiting_reply && s.followup.hold_uplink && !s.tools_allowed);
+        CHECK(!qr_farewell_finished(&s, 8000009, true) && qr_farewell_finished(&s, 8000010, false));
+        CHECK(input("speech_started", turn + 1000) == QR_IGNORE && input("speech_stopped", turn + 1000) == QR_IGNORE);
+        CHECK(input("committed", turn) == QR_IGNORE && s.asr == QR_ASR_NONE);
+        CHECK(receive("{\"type\":\"conversation.item.input_audio_transcription.completed\","
+                      "\"item_id\":\"i%u\",\"transcript\":\"fixture-late\"}", turn) == QR_IGNORE);
+        CHECK(receive("{\"type\":\"response.created\",\"response\":{\"id\":\"early\"}}") == QR_IGNORE);
+        if (!i) {
+            for (unsigned fail_at = 1; fail_at <= 3; ++fail_at) {
+                farewell_wire_t w = {.fail_at = fail_at};
+                CHECK(!qr_farewell_transmit(&s.calls[0], update, sizeof(update), farewell_write, &w));
+                CHECK(w.writes == fail_at);
+            }
+        }
+        farewell_wire_t wire = {0};
+        CHECK(qr_farewell_transmit(&s.calls[0], update, sizeof(update), farewell_write, &wire) && wire.writes == 3);
+        s.wait_for_speech = false; // RX observed WIRE_FAREWELL at the first fragment.
+        CHECK(receive("{\"type\":\"response.created\",\"response\":{\"id\":\"r%u\"}}", turn) == QR_IGNORE);
+        created(++turn);
+        CHECK(s.active && !s.tools_allowed && !s.awaiting_reply && s.followup.hold_uplink);
+        CHECK(!qr_farewell_finished(&s, 1000, true));
+        CHECK(receive("{\"type\":\"response.created\",\"response\":{\"id\":\"late\"}}") == QR_IGNORE);
+        CHECK(receive("{\"type\":\"response.audio.delta\",\"response_id\":\"r%u\",\"delta\":\"AAA=\"}",
+                      turn - 1) == QR_IGNORE && !s.has_audio);
+        CHECK(input("speech_started", turn + 1001) == QR_IGNORE && !s.speaking);
+        stage(turn, "end_conversation", "{}");
+        stage(turn + 10000, VOLUME, "{\"level\":77}");
+        CHECK(!s.call_count && !s.grant.authorized);
+        if (i == 4) {
+            CHECK(receive("{\"type\":\"response.audio.delta\",\"response_id\":\"r%u\",\"delta\":\"AAA=\"}", turn) == QR_AUDIO);
+            CHECK(receive("{\"type\":\"response.audio_transcript.done\",\"response_id\":\"r%u\","
+                          "\"transcript\":\"fixture?\"}", turn) == QR_ASSISTANT_TEXT && s.followup.question);
+            CHECK(!qr_farewell_finished(&s, 3000, true));
+            CHECK(receive("{\"type\":\"response.audio.done\",\"response_id\":\"r%u\"}", turn) == QR_FINISH);
+            CHECK(!qr_farewell_finished(&s, 4000, false) && qr_farewell_finished(&s, 4000, true));
+        }
+        qr_action_t action = done(statuses[i], ",\"output\":[{\"type\":\"function_call\","
+                                  "\"name\":\"end_conversation\",\"call_id\":\"again\",\"arguments\":\"{}\"}]");
+        CHECK(action == (i == 4 ? QR_IGNORE : i == 0 ? QR_FINISH : i == 2 ? QR_SERVER_ERROR : QR_MUTE));
+        CHECK(!s.tools_allowed && !s.call_count && !qr_farewell_start(&s, 5000));
+        qr_dialog_t dialog;
+        qr_dialog_wake(&dialog, 1);
+        qr_dialog_settle(&dialog, &s, true, 6000);
+        CHECK(s.followup.hold_uplink && !dialog.followup_deadline_us);
+        CHECK(qr_farewell_finished(&s, 7000, false) == (i != 4));
+        CHECK(qr_farewell_finished(&s, 7000, true) && qr_farewell_finished(&s, 8000010, false));
+    }
+    // Final-only tool output, then a streaming reply without audio.done.
+    // A local stop, server cancellation or timeout must never resume listening.
+    for (unsigned i = 0; i < 3; ++i) {
+        begin();
+        char final[192];
+        snprintf(final, sizeof(final), ",\"output\":[{\"type\":\"function_call\",\"call_id\":\"final%u\","
+                 "\"name\":\"end_conversation\",\"arguments\":\"{}\"}]", turn);
+        CHECK(done("completed", final) == QR_SLEEP && qr_farewell_start(&s, 10));
+        s.wait_for_speech = false;
+        created(++turn);
+        CHECK(receive("{\"type\":\"response.audio.delta\",\"response_id\":\"r%u\",\"delta\":\"AAA=\"}", turn) == QR_AUDIO);
+        CHECK(!qr_farewell_finished(&s, 8000009, true) && qr_farewell_finished(&s, 8000010, false));
+        if (!i) {
+            CHECK(done("completed", "") == QR_FINISH);
+            CHECK(!qr_farewell_finished(&s, 7000, false) && qr_farewell_finished(&s, 7000, true));
+        } else {
+            if (i == 1) CHECK(done("canceled", "") == QR_MUTE);
+            else CHECK(qr_session_interrupt(&s));
+            CHECK(qr_farewell_finished(&s, 7000, false));
+        }
+    }
+    reconnect();
+    CHECK(!s.farewell_deadline_us && !s.followup.hold_uplink);
+}
+
+#include "weather_cases.h"
+
 int main(void)
 {
     wake_and_idle();
@@ -737,6 +855,7 @@ int main(void)
     host_volume("volume");
     CHECK(data_store_start() == DATA_OK && qr_profile_migrate() == QR_PROFILE_OK);
     CHECK(engine_init(&(engine_config_t){.safe_outputs = safe}));
+    weather_upgrade();
     CHECK(!skill_registry_init(qr_builtins, sizeof(qr_builtins) / sizeof(qr_builtins[0])));
     qr_voice_init(&lane, &fault, &packets, now_us);
     qr_config_defaults(&cfg);
@@ -752,15 +871,18 @@ int main(void)
     CHECK(persona.loaded && skills.snapshot);
     CHECK(qr_persona_prepare(&persona, &skills, &cfg, update, sizeof(update), false));
     CHECK(strstr(update, MEMORY) && strstr(update, VOLUME));
+    weather_cases();
     indicator();
     durable();
     ordering();
     races();
     volume();
+    farewell();
     conflicts();
     while (sent) cJSON_Delete(results[--sent]);
     qr_voice_cancel(&lane);
     skill_registry_release(skills.snapshot);
+    weather_tombstone();
     qr_profile_session_active(false);
     engine_host_shutdown();
     printf("voice4: %u/%u checks PASS\n", checks, checks);

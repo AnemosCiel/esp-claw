@@ -645,11 +645,13 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         const { clear_api_key, ...fields } = obj;
         settings = {
           ...(runtime ? {
+            running_default_city: settings.running_default_city ?? '',
             running_custom_voice: settings.running_custom_voice ?? '',
             running_voice: settings.running_voice, running_vad_mode: settings.running_vad_mode,
             running_idle_seconds: settings.running_idle_seconds, persona_pending: settings.persona_pending,
             restart_required: !!(obj.api_key || clear_api_key || !obj.enabled || obj.ws_url !== settings.ws_url),
-            wake_pending: obj.custom_voice !== (settings.running_custom_voice ?? '') ||
+            wake_pending: obj.default_city !== (settings.running_default_city ?? '') ||
+              obj.custom_voice !== (settings.running_custom_voice ?? '') ||
               obj.voice !== settings.running_voice || obj.vad_mode !== settings.running_vad_mode ||
               obj.idle_seconds !== settings.running_idle_seconds,
           } : {}),
@@ -849,6 +851,31 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         !snapshot().split(pending)[1].includes(longId), 'Clear ID explicitly without changing the current voice');
       await wake('');
       check(!snapshot().includes(longId) && snapshot().includes('Tina'), 'Restore built-in voice after wake');
+      const city = () => field(text('默认天气城市', 'Default weather city'));
+      check(city().value === '' && main.textContent.includes('Open-Meteo') &&
+        snapshot().includes(text('按 IP 定位', 'IP location')), 'Use IP when no city was saved');
+      const longest = '杭'.repeat(21);
+      for (const bad of [longest + 'A', 'https://example.org', '杭州&x=y', '沪\n市', '杭\t州', '%0A', '\ud800']) {
+        input(city(), bad);
+        check(quick().disabled && save().disabled, 'Reject invalid or oversized weather city');
+      }
+      input(city(), '  São Paulo  ');
+      check(!quick().disabled, 'Allow spaces and international city names');
+      input(city(), '　' + longest + '  ');
+      quick().click();
+      await until(() => snapshot().includes(pending) && save().disabled, 'City pending until wake');
+      check(posts.at(-1).obj.default_city === longest && city().value === longest &&
+        !snapshot().split(pending)[0].includes(longest) && snapshot().split(pending)[1].includes(longest),
+        'Trim the saved city without changing the active session');
+      settings.running_default_city = longest;
+      await wake('');
+      input(city(), '');
+      save().click();
+      await until(() => snapshot().includes(pending) && save().disabled, 'Clear city pending until wake');
+      check(posts.at(-1).obj.default_city === '' && snapshot().split(pending)[0].includes(longest) &&
+        snapshot().split(pending)[1].includes(text('按 IP 定位', 'IP location')), 'Clear city explicitly');
+      settings.running_default_city = '';
+      await wake('');
       const voicePosts = posts.length;
       chooseField(voice(), 'Cici');
       chooseField(vad, 'semantic_vad');
@@ -865,7 +892,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
           'Hot save did not return a pending snapshot');
         assert.deepEqual(posts.at(-1).obj, {
           enabled: true, api_key: '', clear_api_key: false, ws_url: canonical, model: omni38,
-          voice: 'Cici', vad_mode: 'semantic_vad', idle_seconds: seconds, custom_voice: '',
+          voice: 'Cici', vad_mode: 'semantic_vad', idle_seconds: seconds, custom_voice: '', default_city: '',
         });
         check(!d.querySelector('[role=dialog]') && !calls.includes('/api/restart') &&
           snapshot().includes('Tina') && snapshot().includes('Cici') &&
@@ -1451,7 +1478,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         enabled: true, api_key: 'demo-val', clear_api_key: false,
         ws_url: 'wss://' + host + '/api-ws/v1/realtime?model=' + requestedModel,
         model: requestedModel, voice: 'Momo', vad_mode: 'semantic_vad',
-        ...(realtime ? { idle_seconds: 15, custom_voice: '' } : {}),
+        ...(realtime ? { idle_seconds: 15, custom_voice: '', default_city: '' } : {}),
       });
       check(key().value === '' && !main.textContent.includes('已就绪'), 'No secret or false ready');
       return;
@@ -1518,7 +1545,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     check(posts[0].init.redirect === 'error', 'No redirect');
     check(posts[0].init.headers['Content-Type'] === 'application/json', 'JSON content type');
     check(
-      Object.keys(posts[0].obj).length === (realtime ? 9 : 7) && !('recovery_required' in posts[0].obj),
+      Object.keys(posts[0].obj).length === (realtime ? 10 : 7) && !('recovery_required' in posts[0].obj),
       'POST excludes recovery metadata',
     );
     check(key().value === '' && key().placeholder === 'sk-****', 'Mask is placeholder only');
@@ -1618,6 +1645,7 @@ testApiGuard()
   .then(() => {
     if (!realtime) {
       check(!html.includes(volumePath) && !html.includes(probePath) && !html.includes('idle_seconds') && !html.includes('custom_voice') &&
+          !html.includes('default_city') && !html.includes('Open-Meteo') &&
           !html.includes('千问大小姐') && !html.includes('memory10') && !html.includes('sourceSlot:'),
         'Legacy bundle excludes dedicated APIs and profile extensions');
       return test(false);

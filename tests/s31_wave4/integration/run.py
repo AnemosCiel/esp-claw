@@ -60,7 +60,7 @@ class Suite:
         self.report = report
         self.ev = report["evidence"]
         self.exe, self.env = build_host(tmp, factory.idf_root() / "components")
-        self.files = factory.payload()
+        self.files = factory.payload(wave4=True)
         self.catalog = [1] + [[path, 1, len(data), zlib.crc32(data)]
                              for path, data in sorted(self.files.items())
                              if path.startswith(("scripts/", "skills/"))]

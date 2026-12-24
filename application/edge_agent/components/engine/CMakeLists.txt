@@ -8,6 +8,9 @@ if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME_ONLY)
         # The manifest adds Lua after sdkconfig selects the dedicated app.
         PRIV_REQUIRES esp_timer esp_system
     )
+    if(NOT CMAKE_BUILD_EARLY_EXPANSION AND CONFIG_QWEN_REALTIME_ONLY)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE S31_WAVE4=1)
+    endif()
 else()
     idf_component_register()
 endif()

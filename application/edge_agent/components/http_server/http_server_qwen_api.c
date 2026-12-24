@@ -81,6 +81,8 @@ static bool add_runtime(cJSON *root, const qr_config_t *cfg)
     qr_settings_status_t status;
     qr_service_settings(cfg, &status);
     return cJSON_AddNumberToObject(root, "idle_seconds", cfg->idle_seconds) &&
+           cJSON_AddStringToObject(root, "default_city", cfg->default_city) &&
+           cJSON_AddStringToObject(root, "running_default_city", status.default_city) &&
            cJSON_AddStringToObject(root, "custom_voice", cfg->custom_voice) &&
            cJSON_AddStringToObject(root, "running_voice", status.voice) &&
            cJSON_AddStringToObject(root, "running_custom_voice", status.custom_voice) &&
@@ -135,6 +137,13 @@ static const char *parse_settings(cJSON *root, qr_config_t *next, const qr_confi
         ++fields;
     } else {
         strcpy(next->custom_voice, saved->custom_voice);
+    }
+    const cJSON *city = cJSON_GetObjectItemCaseSensitive(root, "default_city");
+    if (city) {
+        if (!qr_city_normalize(cJSON_GetStringValue(city), next->default_city)) return "Invalid default city";
+        ++fields;
+    } else {
+        memcpy(next->default_city, saved->default_city, sizeof(next->default_city));
     }
     const cJSON *idle = cJSON_GetObjectItemCaseSensitive(root, "idle_seconds");
     next->idle_seconds = saved->idle_seconds; // Previous web clients omit this field.
