@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// QRA2 and the in-memory wake cache use independent 16 kHz mono IMA blocks.
+// QRA2 and the compatibility wake cache use independent 16 kHz mono IMA blocks.
 // The first sample is the little-endian predictor. Codes start low nibble first.
 enum { QR_ADPCM_FRAME = 256, QR_ADPCM_BLOCK = 132, QR_ADPCM_MAX_INDEX = 88 };
 

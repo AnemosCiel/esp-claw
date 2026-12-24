@@ -9,7 +9,7 @@ import tempfile
 import zlib
 
 
-def pack(sr: Path, output: Path) -> None:
+def pack(sr: Path, output: Path, variant: str = "s31") -> None:
     sys.path.insert(0, str(sr / "model"))
     from pack_model import pack_models
 
@@ -19,7 +19,8 @@ def pack(sr: Path, output: Path) -> None:
         # MN7 creates its initial registry from this memory-mapped text. End
         # explicitly at NUL and keep the following model data word aligned.
         (root / "fst").mkdir()
-        phrases = ("da xiao jie", "deng yi xia", "zan ting", "ting yi xia")
+        wake = {"s31": "qian wen da xiao jie", "compat": "da xiao jie"}[variant]
+        phrases = (wake, "deng yi xia", "zan ting", "ting yi xia")
         commands = "".join(f"{i},{phrase}\n" for i, phrase in enumerate(phrases, 1)).encode("ascii")
         (root / "fst" / "commands_cn.txt").write_bytes(commands + bytes(4 - len(commands) % 4))
         vocab = set((root / "mn7_cn" / "vocab").read_text(encoding="utf-8").split())
@@ -37,4 +38,4 @@ def pack(sr: Path, output: Path) -> None:
 
 
 if __name__ == "__main__":
-    pack(Path(sys.argv[1]), Path(sys.argv[2]))
+    pack(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])

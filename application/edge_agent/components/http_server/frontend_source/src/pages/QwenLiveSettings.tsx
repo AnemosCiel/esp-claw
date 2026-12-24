@@ -1,0 +1,142 @@
+import { createEffect, createSignal, on, onCleanup, Show, type ParentComponent } from 'solid-js';
+import { fetchQwenSettings, testQwenConnection, type QwenResponse } from '../api/client';
+import { Button } from '../components/ui/Button';
+import { SelectInput } from '../components/ui/FormField';
+import { currentLocale, t } from '../i18n';
+import { configGeneration } from '../state/config';
+
+const messages = {
+  ok: ['连接成功，已通过鉴权。', 'Connected and authenticated.'],
+  busy: ['语音服务正忙，请在待机后重试。', 'Voice service is busy. Try again in standby.'],
+  network: ['连接失败或超时，请检查网络。', 'Connection failed or timed out. Check your network.'],
+  dns: ['域名解析失败，请检查网络与地址。', 'DNS lookup failed. Check the network and address.'],
+  tls: ['安全连接失败，请检查设备时间与证书。', 'TLS failed. Check the device clock and certificate.'],
+  auth: ['鉴权失败，请检查 API Key 和业务空间。', 'Authentication failed. Check the API key and workspace.'],
+  quota: ['额度不足，请检查百炼账户。', 'Check the available quota in Model Studio.'],
+  invalid: ['地址或密钥无效，请检查后重试。', 'Check the endpoint and key, then try again.'],
+};
+type Result = keyof typeof messages;
+const zh = () => currentLocale() === 'zh-cn';
+export const idleChoices = [10, 15, 30];
+export const savedIdle = (value: number | undefined) => value ?? 15;
+
+export const QwenLiveSettings: ParentComponent<{
+  saved: QwenResponse;
+  idle?: number;
+  onIdle: (seconds: number) => void;
+  endpoint: string;
+  entered: string;
+  apiKey: string;
+  clearKey: boolean;
+  changedHost: boolean;
+}> = (props) => {
+  const generation = configGeneration();
+  const [testing, setTesting] = createSignal(false);
+  const [result, setResult] = createSignal<Result>();
+  const [snapshot, setSnapshot] = createSignal(props.saved);
+  const [refreshing, setRefreshing] = createSignal(false);
+  const [failed, setFailed] = createSignal(false);
+  const canTest = () => !props.clearKey && !!props.endpoint &&
+    !!(props.apiKey || (!props.changedHost && props.saved.api_key));
+  let probe: AbortController | undefined;
+  let mounted = true;
+  onCleanup(() => { mounted = false; probe?.abort(); });
+  // A result only describes the exact endpoint and credentials that were tested.
+  createEffect(on(() => [props.endpoint, props.apiKey, props.clearKey, props.saved], () => {
+    probe?.abort();
+    probe = undefined;
+    setTesting(false);
+    setResult(undefined);
+  }));
+  const test = async () => {
+    if (testing() || !canTest()) return;
+    const controller = new AbortController();
+    probe = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 6000);
+    setTesting(true);
+    setResult(undefined);
+    let code: Result = 'network';
+    try {
+      const response = await testQwenConnection(controller.signal, props.apiKey
+        ? { ws_url: props.endpoint, api_key: props.apiKey } : undefined);
+      const value = response.ok && (await response.json())?.result;
+      if (!controller.signal.aborted && typeof value === 'string' &&
+          Object.prototype.hasOwnProperty.call(messages, value)) code = value as Result;
+    } catch {
+      // Neither cloud error bodies nor local fetch errors are safe for display.
+    } finally {
+      window.clearTimeout(timeout);
+      if (mounted && probe === controller && generation === configGeneration()) {
+        probe = undefined;
+        setTesting(false);
+        setResult(code);
+      }
+    }
+  };
+
+  // Refresh the read-only snapshot without overwriting any edits in the form.
+  createEffect(() => { setSnapshot(props.saved); setFailed(false); });
+  const refresh = async () => {
+    if (refreshing()) return;
+    const base = props.saved;
+    setRefreshing(true);
+    try {
+      const next = await fetchQwenSettings();
+      if (!mounted || generation !== configGeneration() || base !== props.saved) return;
+      setSnapshot(next);
+      setFailed(false);
+    } catch {
+      if (mounted && base === props.saved) setFailed(true);
+    } finally {
+      if (mounted) setRefreshing(false);
+    }
+  };
+  const describe = (voice?: string, vad?: string, seconds?: number) => {
+    if (!voice || !['Momo', 'Cici', 'Tina'].includes(voice) ||
+        !['server_vad', 'semantic_vad'].includes(vad ?? '') || !idleChoices.includes(seconds ?? 0)) return '—';
+    return [voice, t(vad === 'server_vad' ? 'qwenServer' : 'qwenSemantic'),
+      seconds + (zh() ? ' 秒' : ' s')].join(' · ');
+  };
+  return (
+    <>
+      <Show when={props.endpoint && props.endpoint !== props.entered}>
+        <p class="qc-note">{zh() ? '补全地址' : 'Completed endpoint'} · <code>{props.endpoint}</code></p>
+      </Show>
+      <div class="qc-row qc-probe">
+        <Button class="qc-tool" disabled={!canTest() || testing()} onClick={() => void test()}>
+          {testing() ? (zh() ? '正在测试…' : 'Testing…') : (zh() ? '测试连接' : 'Test connection')}
+        </Button>
+        <span class="qc-note" role="status">{result() ? messages[result()!][zh() ? 0 : 1] : ''}</span>
+      </div>
+      {props.children}
+      <SelectInput label={zh() ? '普通回答后待机时长' : 'Standby after a reply'}
+        value={String(props.idle)} onChange={(event) => {
+          const value = event.currentTarget.value;
+          props.onIdle(idleChoices.find((seconds) => String(seconds) === value) ?? 0);
+        }}>
+        {idleChoices.map((seconds) => <option value={seconds}>{seconds}{zh() ? ' 秒' : ' seconds'}</option>)}
+      </SelectInput>
+      <div class="qc-note qc-runtime" aria-live="polite">
+        <div class="qc-row">
+          <strong>{zh() ? '本次运行' : 'Running now'}</strong>
+          <Button size="xs" class="qc-tool" disabled={refreshing()} onClick={() => void refresh()}>
+            {zh() ? '刷新运行值' : 'Refresh runtime'}
+          </Button>
+        </div>
+        <p>{snapshot().running_voice === '' ? (zh() ? '语音服务未运行' : 'Voice service is inactive')
+          : describe(snapshot().running_voice, snapshot().running_vad_mode, snapshot().running_idle_seconds)}</p>
+        <Show when={snapshot().wake_pending && snapshot().running_voice}>
+          <p>{zh() ? '已保存 · 下次唤醒' : 'Saved · Next wake'} · {describe(snapshot().voice,
+            snapshot().vad_mode, savedIdle(snapshot().idle_seconds))}</p>
+        </Show>
+        <Show when={snapshot().persona_pending && snapshot().running_voice}>
+          <p>{zh() ? '已保存人设，下次唤醒生效。' : 'Saved persona applies on the next wake.'}</p>
+        </Show>
+        <Show when={snapshot().restart_required}>
+          <p class="qc-warning">{zh() ? '部分设置待重启生效。' : 'Some saved changes require a restart.'}</p>
+        </Show>
+        <Show when={failed()}><p>{zh() ? '未能刷新，请重试。' : 'Refresh failed. Try again.'}</p></Show>
+      </div>
+    </>
+  );
+};

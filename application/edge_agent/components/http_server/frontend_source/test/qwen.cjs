@@ -11,6 +11,8 @@ const realtime = process.argv.includes('--realtime');
 const dist = realtime ? '../dist-realtime' : '../dist';
 const html = gunzipSync(readFileSync(join(__dirname, dist, 'index.html.gz'))).toString();
 const volumePath = '/api/qwen/volume';
+const probePath = '/api/qwen/test-connection';
+const wakeWord = realtime ? '千问大小姐' : '大小姐';
 const endpoint = '/api/qwen-realtime';
 const omni38 = 'qwen3.8-omni-flash-realtime';
 const unsupportedModel = 'unsupported-test-model';
@@ -48,6 +50,7 @@ async function testApiGuard() {
     await mod.link(() => {});
     await mod.evaluate();
     assert.throws(() => mod.namespace.fetchQwenSettings(), /HTTPS/);
+    assert.throws(() => mod.namespace.testQwenConnection(undefined, { api_key: 'test-only' }), /HTTPS/);
     assert.throws(
       () => mod.namespace.saveQwenSettings({ api_key: 'test-only' }, false),
       /HTTPS/,
@@ -438,7 +441,7 @@ async function testVolume(w, main, input, respond, requests) {
 async function test(supported, secure = false, available = true, scenario = 'advanced', lang = 'zh-cn') {
   const text = (zh, en) => lang === 'en' ? en : zh;
   const provision = ['new', 'retry', 'wifi', 'netSta', 'netDual', 'netAp', 'scan', 'dualStart'].includes(scenario);
-  const sleeping = ['voices', 'migration', 'original', 'disableOld'].includes(scenario);
+  const sleeping = ['voices', 'migration', 'original', 'disableOld', 'hot', 'probe'].includes(scenario);
   const direct = scenario === 'persona';
   const dom = new JSDOM(html, {
     url: secure
@@ -532,7 +535,14 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     settings.enabled = true;
     status.qwen_model = settings.model;
     status.qwen_state = 'sleeping';
-    status.qwen_reason = 'Say 大小姐 to start';
+    status.qwen_reason = 'Say ' + wakeWord + ' to start';
+  }
+  const runtime = scenario === 'hot' || scenario === 'probe';
+  if (runtime) {
+    Object.assign(settings, {
+      running_voice: settings.voice, running_vad_mode: settings.vad_mode,
+      running_idle_seconds: 15, restart_required: false, wake_pending: false, persona_pending: false,
+    });
   }
   let failVoice = scenario === 'retry';
   const wifiPosts = [];
@@ -541,6 +551,8 @@ async function test(supported, secure = false, available = true, scenario = 'adv
   const calls = [];
   const posts = [];
   const requests = [];
+  const probes = [];
+  let probeReply = () => Response.json({ result: 'ok' });
   let volumeReply = () => Response.json(scenario === 'volume'
     ? { level: 100, muted: false, saved: false }
     : { level: 61, muted: false, saved: true });
@@ -549,6 +561,14 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     const url = target.pathname;
     requests.push({ target, method: init.method || 'GET' });
     calls.push(url);
+    if (url === probePath) {
+      check(realtime && secure && available && target.href === w.location.origin + probePath &&
+        init.method === 'POST' && init.cache === 'no-store' && init.redirect === 'error' &&
+        init.headers['Content-Type'] === 'application/json' && init.signal,
+        'Test only uses the dedicated device HTTPS route with a bounded request');
+      probes.push({ obj: JSON.parse(init.body), init });
+      return probeReply(init);
+    }
     if (url === volumePath) {
       check(realtime && secure && available && target.origin === w.location.origin &&
         init.cache === 'no-store' && init.redirect === 'error', 'Volume stays on the dedicated HTTPS origin');
@@ -573,6 +593,13 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         if (failVoice) return new Response('Invalid key', { status: 400 });
         const { clear_api_key, ...fields } = obj;
         settings = {
+          ...(runtime ? {
+            running_voice: settings.running_voice, running_vad_mode: settings.running_vad_mode,
+            running_idle_seconds: settings.running_idle_seconds, persona_pending: settings.persona_pending,
+            restart_required: !!(obj.api_key || clear_api_key || !obj.enabled || obj.ws_url !== settings.ws_url),
+            wake_pending: obj.voice !== settings.running_voice || obj.vad_mode !== settings.running_vad_mode ||
+              obj.idle_seconds !== settings.running_idle_seconds,
+          } : {}),
           ...fields,
           ws_url: obj.ws_url.split('?')[0] + '?model=' + obj.model,
           api_key: clear_api_key ? '' : obj.api_key ? 'sk-****' : settings.api_key,
@@ -632,7 +659,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       check(cards.every((card) => !card.querySelector('img,svg,canvas,picture,video,object,embed,iframe')),
         'Voice cards are text only and contain no illustrations or embedded media');
       check(w.location.hash === '#persona' && cards.length === 3 &&
-        d.querySelector('h1').textContent.includes('大小姐') &&
+        d.querySelector('h1').textContent.includes(wakeWord) &&
         !d.querySelector('main input,main select,main textarea,main details,aside,.qc-status,.qc-grid') &&
         !d.querySelector('main').textContent.includes('DashScope API Key') &&
         !requests.some((r) => r.method === 'POST'), 'Secure direct entry only displays the voice cards and closed editor');
@@ -645,7 +672,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     }
     await until(
       () => d.querySelector('main')?.textContent.includes(sleeping
-        ? text('等待唤醒 · 大小姐', 'Waiting for wake word · 大小姐')
+        ? text('等待唤醒 · ', 'Waiting for wake word · ') + wakeWord
         : scenario === 'volume' ? '已就绪' : scenario === 'oldServer' ? status.qwen_reason : text('未配置 API Key', 'API key not configured')),
       'Qwen status not visible',
     );
@@ -717,10 +744,127 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     check(currentModel() === (sleeping ? settings.model : scenario === 'oldServer'
       ? text('设备未上报', 'Not reported by device') : text('暂无模型运行', 'No model running')),
       'Runtime model comes only from status in ' + scenario);
-    check(!endpointField().closest('details') && !main.textContent.includes('Workspace ID') &&
-      !main.textContent.includes('业务空间 ID') && !main.textContent.includes('dashscope.aliyuncs.com'),
-      'Only the model endpoint appears in quick setup');
+    check(!endpointField().closest('details') && !main.textContent.includes('dashscope.aliyuncs.com') &&
+      main.textContent.includes(text('业务空间 ID', 'Workspace ID')) === realtime,
+      'One endpoint field, with workspace ID support only on the dedicated page');
     check(!calls.includes('/api/qwen/profile'), 'No profile request before explicit expansion');
+    if (scenario === 'hot') {
+      const idle = field(text('普通回答后待机时长', 'Standby after a reply'));
+      const vad = field(text('语音活动检测', 'Voice activity detection'));
+      const save = () => button(text('仅保存语音设置', 'Save voice settings only'));
+      const quick = () => button(text('保存，下次唤醒生效', 'Save for next wake'));
+      const snapshot = () => main.querySelector('.qc-runtime').textContent;
+      const pending = text('已保存 · 下次唤醒', 'Saved · Next wake');
+      const persona = text('已保存人设', 'Saved persona');
+      assert.deepEqual(values(idle), ['10', '15', '30']);
+      check(idle.value === '15' && quick().disabled && save().disabled &&
+        snapshot().includes('Tina') && snapshot().includes('server_vad') && !snapshot().includes(pending),
+        'Legacy settings default to 15 seconds with the reported runtime shown separately');
+      chooseField(voice(), 'Cici');
+      chooseField(vad, 'semantic_vad');
+      for (const forged of ['0', '8', '16', '1e1', '10.5', 'NaN', '030']) {
+        idle.add(new w.Option(forged, forged));
+        chooseField(idle, forged);
+        check(save().disabled && quick().disabled && !posts.length, 'Reject non-preset standby time ' + forged);
+      }
+      for (const seconds of [10, 30, 15]) {
+        chooseField(idle, String(seconds));
+        const count = posts.length;
+        (seconds === 10 ? quick() : save()).click();
+        await until(() => posts.length > count && save().disabled && snapshot().includes(pending),
+          'Hot save did not return a pending snapshot');
+        assert.deepEqual(posts.at(-1).obj, {
+          enabled: true, api_key: '', clear_api_key: false, ws_url: canonical, model: omni38,
+          voice: 'Cici', vad_mode: 'semantic_vad', idle_seconds: seconds,
+        });
+        check(!d.querySelector('[role=dialog]') && !calls.includes('/api/restart') &&
+          snapshot().includes('Tina') && snapshot().includes('Cici') &&
+          snapshot().includes('semantic_vad') && snapshot().includes(String(seconds)),
+          'Both save actions preserve the running session until wake');
+      }
+      settings.persona_pending = true;
+      const refresh = () => button(text('刷新运行值', 'Refresh runtime'));
+      refresh().click();
+      await until(() => snapshot().includes(persona), 'Pending persona missing');
+      chooseField(voice(), 'Momo');
+      Object.assign(settings, { running_voice: settings.voice, running_vad_mode: settings.vad_mode,
+        running_idle_seconds: settings.idle_seconds, wake_pending: false, persona_pending: false });
+      refresh().click();
+      await until(() => !snapshot().includes(persona), 'Stale persona after wake');
+      check(!snapshot().includes('Tina') && !snapshot().includes(pending) && snapshot().includes('Cici') &&
+        voice().value === 'Momo' && !save().disabled, 'Refresh shows applied values and preserves edits');
+      input(key(), 'new-secret');
+      save().click();
+      await until(() => d.querySelector('[role=dialog]'), 'Key changes still require a restart');
+      check(snapshot().includes(text('待重启生效', 'require a restart')) && !calls.includes('/api/restart'),
+        'Restart remains explicit for saved credentials');
+      return;
+    }
+    if (scenario === 'probe') {
+      const testButton = () => main.querySelector('.qc-probe button');
+      const note = () => main.querySelector('.qc-probe [role=status]').textContent;
+      const run = async (reply, label) => {
+        const count = probes.length;
+        probeReply = reply;
+        testButton().click();
+        testButton().click();
+        await until(() => !testButton().disabled && note().includes(label), 'Missing probe result ' + label);
+        check(probes.length === count + 1 && !posts.length && !calls.includes('/api/restart'),
+          'A repeated click sends one probe and never saves or restarts');
+      };
+      check(testButton().textContent.includes(text('测试连接', 'Test connection')) && !probes.length,
+        'Probe is opt-in on HTTPS');
+      const success = text('连接成功', 'Connected and authenticated');
+      const failure = text('超时', 'timed out');
+      await run(() => Response.json({ result: 'ok' }), success);
+      assert.deepEqual(probes[0].obj, {});
+      input(key(), 'draft-for-saved-host');
+      input(endpointField(), 'ws-new');
+      check(!key().value && testButton().disabled && !note(), 'Host change requires a new key and clears stale results');
+      for (const bad of ['workspace-id', 'ws-evil.xyz', 'wss://user:pw@' + hostName, canonical + '&leak=1']) {
+        input(endpointField(), bad);
+        input(key(), 'fake-secret');
+        testButton().click();
+        check(testButton().disabled && probes.length === 1, 'Invalid address cannot be probed');
+      }
+      input(endpointField(), ' ws-new ');
+      input(key(), 'fake-secret');
+      check(main.textContent.includes(canonical.replace('ws-test', 'ws-new')), 'Show the completed, trusted WSS URL');
+      for (const [result, expected] of [
+        ['ok', success], ['busy', text('正忙', 'busy')], ['network', failure], ['dns', text('域名解析', 'DNS')],
+        ['tls', text('安全连接', 'TLS')], ['auth', text('鉴权失败', 'Authentication failed')],
+        ['quota', text('额度', 'quota')], ['invalid', text('地址或密钥无效', 'Check the endpoint')],
+        ['constructor', failure], ['__proto__', failure], ['fake-secret', failure], [['ok'], failure],
+      ]) {
+        await run(() => Response.json({ result, error: 'cloud-private' }), expected);
+        assert.deepEqual(probes.at(-1).obj, { ws_url: canonical.replace('ws-test', 'ws-new'), api_key: 'fake-secret' });
+      }
+      await run(() => new Response('cloud-private', { status: 401 }), failure);
+      await run(() => { throw new Error('cloud-private'); }, failure);
+      check(!['cloud-private', 'fake-secret'].some((secret) =>
+        d.documentElement.outerHTML.includes(secret) || JSON.stringify(w.localStorage).includes(secret)),
+      'No credentials or untrusted errors in markup or persistent storage');
+      const timer = w.setTimeout;
+      let deadline;
+      w.setTimeout = (callback, ms, ...args) => {
+        if (ms === 6000) { deadline = ms; return timer(callback, 10, ...args); }
+        return timer(callback, ms, ...args);
+      };
+      await run(({ signal }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('cloud-private')));
+      }), failure);
+      w.setTimeout = timer;
+      check(deadline === 6000 && probes.at(-1).init.signal.aborted, 'Probe aborts at six seconds');
+      let release;
+      probeReply = () => new Promise((resolve) => { release = resolve; });
+      testButton().click();
+      await until(() => release, 'Delayed probe missing');
+      input(key(), 'different-secret');
+      release(Response.json({ result: 'ok' }));
+      await sleep(0);
+      check(!note() && probes.at(-1).init.signal.aborted, 'Late success cannot validate an edited draft');
+      return;
+    }
     if (scenario === 'volume') {
       check(main.textContent.includes('已就绪'), 'Runtime audio controls are available during a conversation');
       await testVolume(w, main, input, (reply) => { volumeReply = reply; }, requests);
@@ -732,7 +876,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         main.querySelector('.qc-open-persona').click();
         await until(() => w.location.hash === '#persona' && card('Tina'), 'Persona navigation failed');
       };
-      check(!main.querySelector('.qc-profile, .qc-voice-card') && main.querySelector('h1').textContent.includes('大小姐'),
+      check(!main.querySelector('.qc-profile, .qc-voice-card') && main.querySelector('h1').textContent.includes(wakeWord),
         'Setup contains only a link to the separate persona page');
       input(key(), 'setup-draft');
       await open();
@@ -1120,8 +1264,8 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       const start = () => button(text('保存、启用语音并重启', 'Save, enable voice and restart'));
       const saveButton = () => button(text('仅保存语音设置', 'Save voice settings only'));
       const choose = (id) => chooseField(voice(), id);
-      check(['大小姐', 'Momo', '关机', '就聊到这吧', '等一下', '停一下', '暂停',
-        text('8 秒', '8 seconds'), text('3 秒', '3 seconds'),
+      check([wakeWord, 'Momo', '关机', '就聊到这吧', '等一下', '停一下', '暂停',
+        text('8 秒', '8 seconds'), ...(realtime ? [text('15 秒', '15 seconds'), '没叫你'] : [text('3 秒', '3 seconds')]),
         text('30 秒', '30 seconds'), text('可以直接提问', 'ask your question right away'),
         text('待机和播放时不上传', 'uploads pause in standby and during playback'), '1.28',
         text('当前音色自然回应', 'responds naturally in the selected voice'),
@@ -1201,6 +1345,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
         enabled: true, api_key: 'demo-val', clear_api_key: false,
         ws_url: 'wss://' + host + '/api-ws/v1/realtime?model=' + requestedModel,
         model: requestedModel, voice: 'Momo', vad_mode: 'semantic_vad',
+        ...(realtime ? { idle_seconds: 15 } : {}),
       });
       check(key().value === '' && !main.textContent.includes('已就绪'), 'No secret or false ready');
       return;
@@ -1210,7 +1355,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       button('仅保存语音设置').click();
       await until(() => d.querySelector('[role=dialog]'), 'Restart prompt missing');
       check(
-        d.querySelector('[role=dialog]').textContent.includes('保存后必须重启'),
+        d.querySelector('[role=dialog]').textContent.includes(realtime ? '密钥变更需重启' : '保存后必须重启'),
         'Restart requirement missing',
       );
       button('取消').click();
@@ -1233,7 +1378,8 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     const path = '/api-ws/v1/realtime';
     const bj = 'wss://' + hostName;
     for (const bad of [
-      'ws-test', 'dashscope.aliyuncs.com', 'wss://dashscope.aliyuncs.com' + path,
+      ...(realtime ? ['-ws', 'ws-', 'a'.repeat(64), 'workspace-id', 'WS-TRIAL', 'bad.name'] : ['ws-test']),
+      'dashscope.aliyuncs.com', 'wss://dashscope.aliyuncs.com' + path,
       'wss://ws-sg.ap-southeast-1.maas.aliyuncs.com' + path, 'wss://custom.invalid' + path,
       ...['-ws', 'ws-', 'a'.repeat(64), 'bad.name', 'WorkspaceId', 'workspace-id', 'your-workspace-id',
         'yourworkspaceid', 'workspace', 'trial', 'example', 'ws-example', 'your-workspaceid', 'your-workspace',
@@ -1246,7 +1392,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
       check(button('仅保存语音设置').disabled && button('保存、启用语音并重启').disabled,
         'Invalid model endpoint blocks both actions: ' + bad);
     }
-    for (const good of [hostName, bj, bj + path, bj + '?model=' + omni38, canonical]) {
+    for (const good of [...(realtime ? ['ws-test'] : []), hostName, bj, bj + path, bj + '?model=' + omni38, canonical]) {
       input(endpointField(), good);
       check(!button('仅保存语音设置').disabled && !button('保存、启用语音并重启').disabled,
         'Valid Beijing endpoint: ' + good);
@@ -1266,7 +1412,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     check(posts[0].init.redirect === 'error', 'No redirect');
     check(posts[0].init.headers['Content-Type'] === 'application/json', 'JSON content type');
     check(
-      Object.keys(posts[0].obj).length === 7 && !('recovery_required' in posts[0].obj),
+      Object.keys(posts[0].obj).length === (realtime ? 8 : 7) && !('recovery_required' in posts[0].obj),
       'POST excludes recovery metadata',
     );
     check(key().value === '' && key().placeholder === 'sk-****', 'Mask is placeholder only');
@@ -1356,7 +1502,7 @@ async function test(supported, secure = false, available = true, scenario = 'adv
     w.close();
     if (realtime) {
       check(calls.every((path) => path === '/api/status' ||
-        (secure && [endpoint, volumePath, '/api/qwen-wifi', '/api/qwen-wifi/scan', '/api/restart'].includes(path))),
+        (secure && [endpoint, volumePath, probePath, '/api/qwen-wifi', '/api/qwen-wifi/scan', '/api/restart'].includes(path))),
         'Realtime build uses only supported device routes');
     }
   }
@@ -1365,10 +1511,12 @@ async function test(supported, secure = false, available = true, scenario = 'adv
 testApiGuard()
   .then(() => {
     if (!realtime) {
-      check(!html.includes(volumePath) && !html.includes('memory10') && !html.includes('sourceSlot:'),
+      check(!html.includes(volumePath) && !html.includes(probePath) && !html.includes('idle_seconds') &&
+          !html.includes('千问大小姐') && !html.includes('memory10') && !html.includes('sourceSlot:'),
         'Legacy bundle excludes dedicated APIs and profile extensions');
       return test(false);
     }
+    check(!html.includes('“大小姐”') && !html.includes('· 大小姐'), 'Retired wake instructions excluded');
     for (const url of ['/api/capabilities', '/api/lua-modules', '/api/webim', '/api/config']) {
       check(!html.includes(url), 'Unexpected legacy API in realtime bundle: ' + url);
     }
@@ -1409,6 +1557,10 @@ testApiGuard()
   .then(() => test(true, true, true, 'persona'))
   .then(() => test(true, true, true, 'persona', 'en'))
   .then(() => realtime && test(true, true, true, 'volume'))
+  .then(() => realtime && test(true, true, true, 'hot'))
+  .then(() => realtime && test(true, true, true, 'hot', 'en'))
+  .then(() => realtime && test(true, true, true, 'probe'))
+  .then(() => realtime && test(true, true, true, 'probe', 'en'))
   .then(() => test(true, true, true, 'profile'))
   .then(() => test(true, true, true, 'profile', 'en'))
   .then(() => {

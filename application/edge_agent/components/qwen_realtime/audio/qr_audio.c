@@ -113,7 +113,7 @@ struct qr_audio {
     size_t clip_samples; // Padded length, including a selected but not yet started wake.
     size_t cue_remaining;
     qr_ack_kind_t cue_kind;
-    const char *voice; // Borrowed from the immutable boot configuration.
+    const char *voice; // Immutable name, paired with interrupt_samples under lock.
     size_t interrupt_samples;
     size_t discard_samples;
     bool output_in_flight;
@@ -473,6 +473,24 @@ void qr_audio_arm_wake(qr_audio_handle_t a)
         xSemaphoreGive(a->lock);
     }
 }
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+static const char *ack_voice(const char *voice)
+{
+    qr_voice_id_t id = qr_voice_id(voice);
+    return id < QR_VOICE_COUNT ? qr_style_voices[id] : NULL;
+}
+
+void qr_audio_set_voice(qr_audio_handle_t a, const char *voice)
+{
+    const char *name = ack_voice(voice);
+    size_t samples = qr_ack_samples(name);
+    xSemaphoreTake(a->lock, portMAX_DELAY);
+    a->voice = name;
+    a->interrupt_samples = samples % QR_DMA_FRAMES ? 0 : samples;
+    xSemaphoreGive(a->lock);
+}
+#endif
 
 void qr_audio_connecting(qr_audio_handle_t a)
 {
@@ -1121,18 +1139,26 @@ static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
     if (!p->origin_us && (cue || count)) p->origin_us = p->silent_origin_us;
     p->silent_origin_us = 0;
     p->last_source_block = cue ? !a->cue_remaining : end;
+    // RX can switch voices after release. Retain a consistent pair for
+    // this frame without extending the mutex over the ADPCM decode.
+    const char *voice = a->voice;
+    size_t interrupt_samples = a->interrupt_samples;
 #endif
     a->output_in_flight = sound;
     xSemaphoreGive(a->lock);
 
     if (cue) {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (p->cached || (kind == QR_ACK_INTERRUPT && interrupt_samples)) {
+            if (!p->cached) {
+                qr_ack_render(voice, a->mono, QR_DMA_FRAMES, interrupt_samples - cue);
+            }
+            p->source = p->cached ? QR_RENDER_WAKE_CACHE : QR_RENDER_INTERRUPT_ADPCM;
+#else
         if (p->cached || (kind == QR_ACK_INTERRUPT && a->interrupt_samples)) {
             if (!p->cached) {
                 qr_ack_render(a->voice, a->mono, QR_DMA_FRAMES, a->interrupt_samples - cue);
             }
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
-            p->source = p->cached ? QR_RENDER_WAKE_CACHE : QR_RENDER_INTERRUPT_ADPCM;
-#else
             for (size_t i = 0; i < QR_DMA_FRAMES; ++i) {
                 // Kconfig bounds gain to 1..100 percent.
                 a->mono[i] = (int16_t)((int32_t)a->mono[i] * CONFIG_QR_PLAYBACK_GAIN_PERCENT / 100);
@@ -1418,6 +1444,9 @@ esp_err_t qr_audio_start(qr_audio_handle_t *out, const char *voice)
     atomic_init(&a->health.faults, 0);
     atomic_init(&a->workers, 0);
     atomic_init(&a->stopping, false);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    voice = ack_voice(voice);
+#endif
     a->voice = voice;
     a->interrupt_samples = qr_ack_samples(voice);
     if (a->interrupt_samples % QR_DMA_FRAMES) {

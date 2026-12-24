@@ -6,6 +6,8 @@
 
 _Static_assert(QWEN_HTTP_W4 && PAGE_MEMORIES == 10, "dedicated W4 handler");
 
+void qr_service_profile_saved(uint64_t revision) { assert(revision); }
+
 const char *qr_status_get(char *state, size_t cap, char *reason, size_t n)
 {
     assert(!reason && !n && cap >= sizeof("standby"));

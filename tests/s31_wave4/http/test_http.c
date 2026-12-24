@@ -10,7 +10,7 @@ static unsigned checks;
 
 static int tls, plain;
 static http_server_ctx_t ctx;
-static httpd_uri_t routes[7];
+static httpd_uri_t routes[8];
 static unsigned registered, fail_route = 99;
 static char response[16384];
 static bool no_store, json_type;
@@ -48,7 +48,7 @@ http_server_ctx_t *http_server_ctx(void) { return &ctx; }
 void *httpd_get_global_transport_ctx(httpd_handle_t handle) { return handle == &tls ? handle : NULL; }
 esp_err_t httpd_register_uri_handler(httpd_handle_t handle, const httpd_uri_t *route)
 {
-    assert(handle == &tls && registered < 7);
+    assert(handle == &tls && registered < 8);
     if (registered == fail_route) return ESP_ERR_NO_MEM;
     routes[registered++] = *route;
     return ESP_OK;
@@ -120,16 +120,28 @@ const char *qr_status_get(char *state, size_t n, char *reason, size_t cap)
     snprintf(state, n, "%s", voice);
     return "running";
 }
-void qr_diag_snapshot(qr_diag_t *d, qr_interrupt_totals_t *t) { (void)d; (void)t; abort(); }
-esp_err_t qr_config_load(qr_config_t *c) { (void)c; abort(); }
-esp_err_t qr_config_save(const qr_config_t *c) { (void)c; abort(); }
+static qr_config_t saved;
+static unsigned writes;
+void qr_diag_snapshot(qr_diag_t *d, qr_interrupt_totals_t *t)
+{
+    *d = (qr_diag_t){0};
+    *t = (qr_interrupt_totals_t){0};
+}
+void qr_service_profile_saved(uint64_t revision) { assert(revision == profile.revision); }
+void qr_service_settings(const qr_config_t *cfg, qr_settings_status_t *out)
+{
+    *out = (qr_settings_status_t){.voice="Momo", .vad_mode="semantic_vad", .idle_seconds=15,
+                                  .wake_pending=cfg->idle_seconds != 15};
+}
+esp_err_t qr_config_load(qr_config_t *c) { *c = saved; return ESP_OK; }
+esp_err_t qr_config_save(const qr_config_t *c) { saved = *c; ++writes; return ESP_OK; }
 esp_err_t app_config_validate_wifi(const app_config_t *a, const char **m) { (void)a; (void)m; abort(); }
 esp_err_t wifi_manager_scan_aps(wifi_manager_scan_record_t *a, uint16_t n, uint16_t *c)
 {
     (void)a; (void)n; (void)c; abort();
 }
 
-enum { PROFILE = 4, GET_VOLUME, POST_VOLUME };
+enum { PROFILE = 4, GET_VOLUME, POST_VOLUME, POST_PROBE };
 static int call(unsigned id, const char *body, size_t size, const char *type)
 {
     httpd_req_t req = {.method = routes[id].method, .handle = &tls, .body = body, .content_len = size, .type = type};
@@ -152,14 +164,15 @@ static void test_routes(void)
     ctx.storage_readonly = true;
     CHECK(http_server_register_qwen_routes(&tls) == ESP_ERR_INVALID_STATE && !registered);
     ctx.storage_readonly = false;
-    for (fail_route = 4; fail_route < 7; ++fail_route) {
+    for (fail_route = 4; fail_route < 8; ++fail_route) {
         registered = 0;
         CHECK(http_server_register_qwen_routes(&tls) == ESP_ERR_NO_MEM && registered == fail_route);
     }
     registered = 0;
-    CHECK(http_server_register_qwen_routes(&tls) == ESP_OK && registered == 7);
+    CHECK(http_server_register_qwen_routes(&tls) == ESP_OK && registered == 8);
     CHECK(!strcmp(routes[PROFILE].uri, "/api/qwen/profile") && routes[PROFILE].method == HTTP_POST);
     CHECK(!strcmp(routes[GET_VOLUME].uri, "/api/qwen/volume") && routes[GET_VOLUME].method == HTTP_GET);
+    CHECK(!strcmp(routes[POST_PROBE].uri, "/api/qwen/test-connection") && routes[POST_PROBE].method == HTTP_POST);
     CHECK(!strcmp(routes[POST_VOLUME].uri, "/api/qwen/volume") && routes[POST_VOLUME].method == HTTP_POST);
 }
 
@@ -341,9 +354,14 @@ static void test_faults(void)
     CHECK(request(PROFILE, READ) == 200);
 }
 
+#include "../../../application/edge_agent/components/qwen_realtime/net/qr_probe.h"
+#include "probe_cases.h"
+
 int main(void)
 {
     test_routes();
+    test_settings();
+    test_probe();
     test_volume();
     test_profile();
     test_capacity();

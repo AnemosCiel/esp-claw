@@ -1,3 +1,11 @@
+.qc-voice .qc-apply span:last-child { display: none; }
+.qc-runtime {
+  border-left: 2px solid var(--cyan);
+  padding-inline-start: 12px;
+}
+.qc-runtime strong { color: var(--cyan); }
+.qc-runtime p + p { margin-top: 4px; }
+.q-console .qc-probe button, .q-console .qc-runtime button { min-height: 44px; }
 .q-console .qc-volume {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

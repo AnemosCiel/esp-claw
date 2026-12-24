@@ -15,7 +15,12 @@ typedef struct {
     char model[96];
     char voice[128];
     char vad_mode[24];
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    unsigned char reserved[1023];
+    unsigned char idle_seconds; /* Last byte of V2. Zero on legacy media. */
+#else
     unsigned char reserved[1024]; /* Keep the V2 blob size. Must be zero on write. */
+#endif
 } qr_config_t;
 
 void qr_config_defaults(qr_config_t *out);

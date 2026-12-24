@@ -25,6 +25,9 @@ typedef struct {
     int64_t followup_deadline_us; // Absolute across WSS retries. Zero uses the normal 30 s guard.
     bool awake;
     bool initial_window;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    uint8_t idle_seconds; // Ordinary answers only. Set from the per-wake snapshot.
+#endif
 } qr_dialog_t;
 
 void qr_dialog_wake(qr_dialog_t *dialog, int64_t now_us);

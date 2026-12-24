@@ -17,6 +17,9 @@ void qr_config_defaults(qr_config_t *out)
     strcpy(out->model, QR_DEFAULT_MODEL);
     strcpy(out->voice, QR_DEFAULT_VOICE);
     strcpy(out->vad_mode, "semantic_vad");
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    out->idle_seconds = 15;
+#endif
 }
 
 const char *qr_config_masked_key(const qr_config_t *cfg)
@@ -149,6 +152,11 @@ static const char *validate_current(const qr_config_t *cfg)
     if (strcmp(cfg->vad_mode, "semantic_vad") && strcmp(cfg->vad_mode, "server_vad")) {
         return "Invalid VAD mode";
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (cfg->idle_seconds != 10 && cfg->idle_seconds != 15 && cfg->idle_seconds != 30) {
+        return "Invalid idle seconds";
+    }
+#endif
     if (!reserved_empty(cfg)) return "Invalid reserved settings";
     return NULL;
 }
@@ -177,6 +185,9 @@ bool qr_config_decode_saved(qr_config_t *cfg)
     if (validate_fields(cfg) || !query_matches(cfg)) return false;
     size_t base_len = (size_t)(strchr(cfg->ws_url, '?') - cfg->ws_url);
     if (sizeof(QR_QUERY QR_DEFAULT_MODEL) > sizeof(cfg->ws_url) - base_len) return false;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (!cfg->idle_seconds || !reserved_empty(cfg)) cfg->idle_seconds = 15;
+#endif
     if (!reserved_empty(cfg)) {
         /* A retired private mode must never silently start an ordinary session. */
         cfg->enabled = false;

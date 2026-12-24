@@ -66,7 +66,13 @@ static uint32_t desired(void)
     if (led.fault) return 0x400000;
     if (led.net == QR_NET_PROVISIONING) return 0x401000;
     if (led.net == QR_NET_OFFLINE) return 0x403000;
-    return led.manual ? led.manual_rgb : voice[led.voice];
+    if (led.manual) return led.manual_rgb;
+    if (led.voice == QR_IND_PROCESSING) {
+        // A 1.28 s triangle on blue only. Stay within the usual 64 peak.
+        unsigned step = (esp_timer_get_time() / 40000) % 32;
+        return 32 + 2 * (step <= 16 ? step : 32 - step);
+    }
+    return voice[led.voice];
 }
 
 static bool pending(void)
@@ -317,8 +323,9 @@ static TickType_t service(void)
     }
     uint32_t rgb = desired();
     bool changed = !led.known || led.displayed != rgb;
+    bool breathe = !overridden() && !led.manual && led.voice == QR_IND_PROCESSING;
     unlock_led();
-    if (!changed) return portMAX_DELAY;
+    if (!changed) return breathe ? pdMS_TO_TICKS(40) + 1 : portMAX_DELAY;
     return refresh(phase, rgb, false) ? retry : 0;
 }
 

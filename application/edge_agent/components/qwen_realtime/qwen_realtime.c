@@ -30,6 +30,8 @@ static struct {
     qr_interrupt_totals_t totals;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     bool health_fault, indicator_fault, publishing;
+    uint64_t saved_revision, applied_revision;
+    qr_config_t *worker_config;
 #endif
 } s_service = {
     .lock = portMUX_INITIALIZER_UNLOCKED,
@@ -279,6 +281,61 @@ static void free_config(qr_config_t *cfg)
     free(cfg);
 }
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+void qr_service_profile_saved(uint64_t revision)
+{
+    portENTER_CRITICAL(&s_service.lock);
+    s_service.saved_revision = revision;
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_service_profile_applied(uint64_t revision)
+{
+    portENTER_CRITICAL(&s_service.lock);
+    s_service.applied_revision = revision;
+    portEXIT_CRITICAL(&s_service.lock);
+}
+
+void qr_service_settings(const qr_config_t *saved, qr_settings_status_t *out)
+{
+    *out = (qr_settings_status_t){0};
+    portENTER_CRITICAL(&s_service.lock);
+    const qr_config_t *running = s_service.config;
+    if (running) {
+        strlcpy(out->voice, running->voice, sizeof(out->voice));
+        strlcpy(out->vad_mode, running->vad_mode, sizeof(out->vad_mode));
+        out->idle_seconds = running->idle_seconds;
+        out->persona_pending = s_service.saved_revision > s_service.applied_revision;
+        out->wake_pending = out->persona_pending || strcmp(saved->voice, running->voice) ||
+                            strcmp(saved->vad_mode, running->vad_mode) ||
+                            saved->idle_seconds != running->idle_seconds;
+    }
+    portEXIT_CRITICAL(&s_service.lock);
+    // Credential fields and the service lifetime never change after boot.
+    out->restart_required = running ? !saved->enabled || strcmp(saved->api_key, running->api_key) ||
+                                      strcmp(saved->ws_url, running->ws_url) : saved->enabled;
+}
+
+// RX owns the mutable subset. No NVS I/O under the status lock and no
+// endpoint or key adoption, even if an HTTPS save changed both at once.
+void qr_service_apply_wake(void)
+{
+    qr_config_t *saved = malloc(sizeof(*saved));
+    if (!saved) return;
+    if (qr_config_load(saved) == ESP_OK) {
+        portENTER_CRITICAL(&s_service.lock);
+        qr_config_t *running = s_service.worker_config;
+        if (running) {
+            strcpy(running->voice, saved->voice);
+            strcpy(running->vad_mode, saved->vad_mode);
+            running->idle_seconds = saved->idle_seconds;
+        }
+        portEXIT_CRITICAL(&s_service.lock);
+    }
+    free_config(saved);
+}
+#endif
+
 esp_err_t qwen_realtime_start(void)
 {
     if (s_service.config) {
@@ -312,6 +369,11 @@ esp_err_t qwen_realtime_start(void)
             }
             qr_status_set("error", reason);
         } else {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            // A newly scheduled RX task may handle a wake before qr_net_start
+            // returns. Publish to that task now, to HTTP only after success.
+            s_service.worker_config = cfg;
+#endif
             err = qr_net_start(cfg, audio);
             if (err == ESP_OK) {
                 portENTER_CRITICAL(&s_service.lock);
@@ -323,6 +385,9 @@ esp_err_t qwen_realtime_start(void)
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
                 return ESP_OK;
             }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            s_service.worker_config = NULL; // No RX task exists on failure.
+#endif
             qr_audio_stop(audio);
             qr_status_set("error", "Cannot start the WebSocket service");
         }

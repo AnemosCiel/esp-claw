@@ -32,6 +32,11 @@ export default defineConfig(({ mode }) => ({
     assetsInlineLimit: 100_000_000,
     chunkSizeWarningLimit: 4_000,
     rollupOptions: {
+      // The dedicated panel only exports helpers and a component. Discard its
+      // module initializer as well as its body when the compat build omits it.
+      treeshake: {
+        moduleSideEffects: (id) => id.endsWith('/QwenLiveSettings.tsx') ? false : undefined,
+      },
       output: {
         codeSplitting: false,
       },

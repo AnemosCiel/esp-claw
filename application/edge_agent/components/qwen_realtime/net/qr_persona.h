@@ -5,11 +5,7 @@
 #include "qr_profile.h"
 #include "qr_protocol.h"
 
-// These bounded excerpts never form part of the persistent profile.
-typedef struct {
-    char user[121];
-    char reply[193];
-} qr_exchange_t;
+#include "qr_update.h"
 
 // RX owns one PSRAM snapshot from local wake through all WSS retries.
 typedef struct {
@@ -18,7 +14,11 @@ typedef struct {
     qr_person_t before;
 #endif
     char endpoint[sizeof(((qr_config_t *)0)->ws_url)];
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    qr_exchange_t prior[QR_HISTORY_TURNS]; // Oldest first, right aligned.
+#else
     qr_exchange_t prior;
+#endif
     qr_exchange_t pending;
     bool collecting;
     bool loaded;

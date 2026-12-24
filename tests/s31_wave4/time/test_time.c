@@ -160,7 +160,20 @@ void portENTER_CRITICAL(portMUX_TYPE *lock) { assert(!held); held = true; }
 void portEXIT_CRITICAL(portMUX_TYPE *lock) { assert(held); held = false; }
 size_t test_strlcpy(char *dst, const char *src, size_t n) { return snprintf(dst, n, "%s", src); }
 void test_log_info(const char *tag, const char *fmt, ...) {}
+#if S31_WAVE4
+static qr_config_t stored = {.enabled=true, .api_key="x", .ws_url="endpoint-a", .voice="Momo",
+                             .vad_mode="semantic_vad", .idle_seconds=15};
+static const qr_config_t *borrowed;
+static bool load_failed;
+int qr_config_load(qr_config_t *cfg)
+{
+    CHECK(!held);
+    *cfg = stored;
+    return load_failed ? ESP_FAIL : ESP_OK;
+}
+#else
 int qr_config_load(qr_config_t *cfg) { cfg->enabled = true; cfg->api_key[0] = 'x'; return 0; }
+#endif
 bool qr_config_needs_workspace(const qr_config_t *cfg) { return false; }
 struct qr_audio { int unused; };
 static struct qr_audio sample;
@@ -173,7 +186,18 @@ int qr_audio_start(qr_audio_handle_t *out, const char *voice)
     audio_live = true;
     return 0;
 }
-int qr_net_start(const qr_config_t *cfg, qr_audio_handle_t a) { return audio_fail ? ESP_FAIL : 0; }
+int qr_net_start(const qr_config_t *cfg, qr_audio_handle_t a)
+{
+#if S31_WAVE4
+    if (!audio_fail) {
+        borrowed = cfg;
+        stored.idle_seconds = 10;
+        qr_service_apply_wake(); // RX can run before qr_net_start returns.
+        CHECK(cfg->idle_seconds == 10);
+    }
+#endif
+    return audio_fail ? ESP_FAIL : 0;
+}
 void qr_audio_stop(qr_audio_handle_t a) { audio_live = false; }
 bool qr_audio_faulted(qr_audio_handle_t a) { CHECK(a == &sample && audio_live && !held); return audio_bad; }
 
@@ -187,8 +211,44 @@ static void local(time_t utc, const char *expected)
 }
 
 #if S31_WAVE4
+static void check_settings(void)
+{
+    qr_settings_status_t state;
+    qr_service_settings(&stored, &state);
+    CHECK(!state.wake_pending && !state.restart_required && state.idle_seconds == 10);
+    strcpy(stored.voice, "Tina");
+    strcpy(stored.vad_mode, "server_vad");
+    stored.idle_seconds = 30;
+    qr_service_profile_saved(2);
+    qr_service_profile_applied(1);
+    qr_service_settings(&stored, &state);
+    CHECK(state.wake_pending && state.persona_pending && !state.restart_required);
+    CHECK(!strcmp(state.voice, "Momo") && !strcmp(state.vad_mode, "semantic_vad") && state.idle_seconds == 10);
+    CHECK(!strcmp(borrowed->voice, "Momo") && borrowed->idle_seconds == 10);
+    load_failed = true;
+    qr_service_apply_wake();
+    CHECK(!strcmp(borrowed->voice, "Momo") && borrowed->idle_seconds == 10);
+    load_failed = false;
+    strcpy(stored.api_key, "y");
+    strcpy(stored.ws_url, "endpoint-b");
+    qr_service_apply_wake();
+    qr_service_profile_applied(2);
+    qr_service_settings(&stored, &state);
+    CHECK(!state.wake_pending && !state.persona_pending && state.restart_required);
+    CHECK(!strcmp(state.voice, "Tina") && !strcmp(state.vad_mode, "server_vad") && state.idle_seconds == 30);
+    CHECK(!strcmp(borrowed->api_key, "x") && !strcmp(borrowed->ws_url, "endpoint-a"));
+    strcpy(stored.api_key, "x");
+    strcpy(stored.ws_url, "endpoint-a");
+    qr_service_settings(&stored, &state);
+    CHECK(!state.restart_required);
+    stored.enabled = false;
+    qr_service_settings(&stored, &state);
+    CHECK(state.restart_required && borrowed->enabled);
+}
+
 static void exercise(void)
 {
+    check_settings();
     CHECK(registrations == 3 && !starts && !inits && net == QR_NET_OFFLINE);
     handler_t got = handlers[IP_EVENT_STA_GOT_IP];
     ip_event_got_ip_t ip = {0};

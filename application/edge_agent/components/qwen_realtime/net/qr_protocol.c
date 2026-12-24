@@ -63,8 +63,13 @@ void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool listening, int64_t n
         return; // No completed audible reply. Keep the original inactivity guard.
     }
     d->last_activity_us = now_us;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    unsigned ordinary = d->idle_seconds ? d->idle_seconds : 15;
+    d->followup_deadline_us = now_us + (f->question ? 30 : f->light_ok ? 8 : ordinary) * 1000000LL;
+#else
     d->followup_deadline_us = now_us + (f->question ? 30000000LL :
                                        f->light_ok ? 3000000LL : 8000000LL);
+#endif
 }
 
 static qr_piece_result_t discard(qr_fragment_t *s)

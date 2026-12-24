@@ -36,7 +36,7 @@ void qr_voice_cancel(qr_voice_lane_t *lane);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
 // RX display only. A physical clip takes precedence over the network.
 // Never treat synthetic cache traffic as a foreground user turn.
-qr_indicator_voice_t qr_voice_indicator(const qr_session_t *s, bool ready,
+qr_indicator_voice_t qr_voice_indicator(const qr_voice_lane_t *lane, const qr_session_t *s, bool ready,
                                         bool refreshing, bool playing, int64_t now_us);
 // Bind after reset, before the first packet. Observe revocation before
 // decrementing the pending-packet counter, including delayed ASR failures.

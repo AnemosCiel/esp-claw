@@ -98,13 +98,13 @@ static void reconnect(void)
     qr_profile_t verified = disk;
     verified.revision++;
     strcpy(verified.people[1].memories[1], "new-record");
-    strcpy(p.prior.user, "old-request");
-    strcpy(p.prior.reply, "old-reply");
+    strcpy(p.prior[2].user, "old-request");
+    strcpy(p.prior[2].reply, "old-reply");
     qr_persona_begin(&p, &s);
     qr_persona_stage(&p, "pending");
     qr_persona_reply(&p, "cancelled");
     qr_persona_refresh(&p, &verified);
-    CHECK(!p.prior.user[0] && !p.prior.reply[0] && !p.pending.user[0] && !p.pending.reply[0] && !p.collecting);
+    CHECK(!p.prior[2].user[0] && !p.prior[2].reply[0] && !p.pending.user[0] && !p.pending.reply[0] && !p.collecting);
     CHECK(p.loaded && !memcmp(&p.profile, &verified, sizeof(verified)));
     CHECK(qr_memory_id(&verified, 9, next) && strcmp(next, old));
     prepare(QR_UPDATE_CAP, 5);
@@ -131,6 +131,59 @@ static void reconnect(void)
     puts(wire);
     CHECK(qr_prefetch_update(wire, sizeof(wire), cfg.model, cfg.voice));
     CHECK(!strstr(wire, "tools") && !strstr(wire, "new-record") && !strstr(wire, "memory_manage"));
+    CHECK(strstr(wire, "千问大小姐") && strstr(wire, "自称"));
+    qr_persona_close(&p);
+}
+
+static void history(void)
+{
+    disk.active = 1;
+    qr_persona_open(&p, &cfg);
+    qr_session_t s = {.asr = QR_ASR_ACCEPTED, .tools_allowed = true,
+                      .turn_completed = true, .has_audio = true};
+    char text[2048];
+    for (unsigned i = 0; i < 4; ++i) {
+        snprintf(text, sizeof(text), "%u:", i);
+        for (unsigned j = 0; j < 400; ++j) strcat(text, "中");
+        qr_persona_begin(&p, &s);
+        qr_persona_stage(&p, text);
+        qr_persona_reply(&p, text);
+        qr_persona_settle(&p, &s, true);
+        CHECK(strlen(p.prior[2].user) == 119 && strlen(p.prior[2].reply) == 191);
+    }
+    // An interrupted reply, a tool receipt and an unfinished response must
+    // never evict a confirmed exchange, even on a reconnect.
+    for (int i = 0; i < 3; ++i) {
+        s.call_count = i == 1;
+        s.turn_completed = i != 2;
+        qr_persona_begin(&p, &s);
+        qr_persona_stage(&p, "do-not-send");
+        qr_persona_reply(&p, "do-not-send");
+        qr_persona_settle(&p, &s, i != 0);
+        prepare(QR_UPDATE_CAP, 5);
+        CHECK(!strstr(wire, "do-not-send") && !p.collecting);
+    }
+    puts(wire);
+    size_t all = strlen(wire);
+    prepare(all, 5); // one byte short with the terminating NUL
+    CHECK(!strstr(wire, "1:中") && strstr(wire, "2:中") && strstr(wire, "3:中"));
+    prepare(strlen(wire), 5);
+    CHECK(!strstr(wire, "2:中") && strstr(wire, "3:中"));
+    prepare(QR_UPDATE_CAP, 5);
+    CHECK(strlen(wire) == all); // budget fallback never mutates the retained turns
+    strcpy(cfg.ws_url, "wss://other.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=" QR_DEFAULT_MODEL);
+    prepare(QR_UPDATE_CAP, 4);
+    CHECK(!p.loaded && !strstr(wire, "3:中") && !p.prior[2].reply[0]);
+    qr_persona_open(&p, &cfg);
+    s.turn_completed = true;
+    qr_persona_begin(&p, &s);
+    qr_persona_stage(&p, "new wake");
+    qr_persona_reply(&p, "new answer");
+    qr_persona_settle(&p, &s, true);
+    CHECK(p.prior[2].user[0] && qr_persona_close(&p) == QR_PROFILE_OK);
+    qr_persona_open(&p, &cfg);
+    prepare(QR_UPDATE_CAP, 5);
+    CHECK(!strstr(wire, "new answer") && !strstr(wire, "已结束的对话节选"));
     qr_persona_close(&p);
 }
 
@@ -179,12 +232,14 @@ static void budget(void)
     skills.snapshot = &snapshot;
     CHECK(prepare(QR_UPDATE_CAP, 16) == 8192 && skills.offered == 0x7ff);
     size_t no_history = strlen(wire) + 1;
-    fill(p.prior.user, sizeof(p.prior.user) - 1);
-    fill(p.prior.reply, sizeof(p.prior.reply) - 1);
+    for (unsigned i = 0; i < QR_HISTORY_TURNS; ++i) {
+        fill(p.prior[i].user, sizeof(p.prior[i].user) - 1);
+        fill(p.prior[i].reply, sizeof(p.prior[i].reply) - 1);
+    }
     CHECK(prepare(sizeof(wire), 16) == 8192 && skills.offered == 0x7ff);
-    CHECK(strstr(wire, "已结束的一轮节选"));
+    CHECK(strstr(wire, "已结束的对话节选"));
     puts(wire);
-    CHECK(prepare(no_history, 16) == 8192 && !strstr(wire, "已结束的一轮节选"));
+    CHECK(prepare(no_history, 16) == 8192 && !strstr(wire, "已结束的对话节选"));
     CHECK(p.loaded && strlen(wire) + 1 == no_history);
     CHECK(prepare(no_history - 1, 15) == 8192 - tail - 1 && skills.offered == 0x3ff);
     sized(10, tail + 1);
@@ -231,6 +286,7 @@ int main(void)
     strcpy(cfg.ws_url, "wss://offline.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=" QR_DEFAULT_MODEL);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     reconnect();
+    history();
     budget();
 #else
     legacy();

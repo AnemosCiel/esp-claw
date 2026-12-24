@@ -5,7 +5,7 @@ if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME)
     set(qr_excluded)
     if(NOT CMAKE_BUILD_EARLY_EXPANSION AND NOT CONFIG_QWEN_REALTIME_ONLY)
         file(GLOB qr_excluded CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/qr_indicator*.c")
-        list(APPEND qr_excluded config/qr_memory.c config/qr_volume.c net/qr_tool_action.c)
+        list(APPEND qr_excluded config/qr_memory.c config/qr_volume.c net/qr_tool_action.c net/qr_probe.c)
     endif()
     idf_component_register(
         SRC_DIRS "." "audio" "net" "config"
@@ -52,12 +52,19 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     file(GLOB wake_files CONFIGURE_DEPENDS
         "${sr_dir}/model/multinet_model/mn7_cn/*"
         "${sr_dir}/model/multinet_model/fst/*")
+    if(CONFIG_QWEN_REALTIME_ONLY)
+        set(wake_variant s31)
+        set(wake_input qr_wake_s31.pcm)
+    else()
+        set(wake_variant compat)
+        set(wake_input qr_wake_input.pcm)
+    endif()
     add_custom_command(OUTPUT "${wake_bin}"
-        COMMAND "${python}" -B "${pack_script}" "${sr_dir}" "${wake_bin}"
+        COMMAND "${python}" -B "${pack_script}" "${sr_dir}" "${wake_bin}" "${wake_variant}"
         DEPENDS "${pack_script}" "${sr_dir}/model/pack_model.py" "${sr_dir}/LICENSE" ${wake_files}
         VERBATIM)
     target_add_binary_data(${COMPONENT_LIB} "${wake_bin}" BINARY)
-    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/audio/qr_wake_input.pcm" BINARY ALIGN 4)
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/audio/${wake_input}" BINARY ALIGN 4)
 
     # Including the file list in the command invalidates a stale package when
     # an input is removed, even if the entire optional set disappears.

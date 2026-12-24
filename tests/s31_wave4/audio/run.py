@@ -31,7 +31,8 @@ def main():
                        check=True, env=env, cwd=out)
         exe = out / "audio4.exe"
         subprocess.run([*flags, out / "test.o", AUDIO / "qr_audio_dsp.c", AUDIO / "qr_ack.c",
-                        AUDIO / "qr_adpcm.c", "-o", exe], check=True, env=env, cwd=out)
+                        AUDIO / "qr_adpcm.c", AUDIO / "qr_cache.c", QR / "config/qr_profile.c",
+                        "-o", exe], check=True, env=env, cwd=out)
         subprocess.run([exe], check=True, env=env, cwd=out)
 
 

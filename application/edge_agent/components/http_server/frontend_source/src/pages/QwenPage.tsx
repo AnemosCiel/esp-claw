@@ -14,13 +14,14 @@ import { Button } from '../components/ui/Button';
 import { SelectInput, TextInput } from '../components/ui/FormField';
 import { SavePanel } from '../components/ui/SavePanel';
 import { Switch } from '../components/ui/Switch';
-import { t } from '../i18n';
+import { currentLocale, t } from '../i18n';
 import { appStatus, configGeneration, deviceConnected, reloadStatus } from '../state/config';
 import { useDirtyTracker } from '../state/dirty';
 import { QwenConversation, validDiagnostics } from './QwenConversation';
 import { createWifiConfig, QwenWifi } from './QwenWifi';
 import './QwenPage.css';
 import { QwenPersonaPage } from './QwenPersonaPage';
+import { QwenLiveSettings, idleChoices, savedIdle } from './QwenLiveSettings';
 
 const stateLabels = {
   disabled: 'qwenDisabled',
@@ -43,6 +44,8 @@ const placeholders = new Set([
   'your-workspaceid', 'your-workspace', 'workspace-id-here', 'ws-trial',
 ]);
 function modelEndpoint(input: string) {
+  if (import.meta.env.MODE === 'realtime' && /^[a-zA-Z0-9-]{1,63}$/.test(input))
+    input += '.cn-beijing.maas.aliyuncs.com';
   const match = /^(wss:\/\/)?(([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)\.cn-beijing\.maas\.aliyuncs\.com)(.*)$/.exec(input);
   if (!match || !match[3] || placeholders.has(match[3].toLowerCase())) return '';
   const tail = match[4];
@@ -198,6 +201,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
       form.ws_url !== initial.ws_url ||
       form.model !== initial.model ||
       form.voice !== initial.voice ||
+      (import.meta.env.MODE === 'realtime' && form.idle_seconds !== savedIdle(base.idle_seconds)) ||
       form.vad_mode !== initial.vad_mode
     );
   });
@@ -217,6 +221,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
     setForm('ws_url', next);
   };
   const validMode = () => form.model === omniDefaults.model && selectable(form.voice) &&
+    (import.meta.env.MODE !== 'realtime' || idleChoices.includes(form.idle_seconds ?? 0)) &&
     (form.vad_mode === 'semantic_vad' || form.vad_mode === 'server_vad');
 
   const apply = (settings: QwenResponse, keepWifi = false) =>
@@ -225,6 +230,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
       if (!keepWifi) wifi.reset();
       // The read mask is a placeholder only. Never post it as a replacement.
       setForm({ ...draftFor(settings), api_key: '' });
+      if (import.meta.env.MODE === 'realtime') setForm('idle_seconds', savedIdle(settings.idle_seconds));
       setClearKey(false);
       setError('');
     });
@@ -273,6 +279,11 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
   });
   onCleanup(() => window.removeEventListener('hashchange', onHashChange));
 
+  const hotSave = () => import.meta.env.MODE === 'realtime' && saved()?.restart_required === false &&
+    !!saved()?.running_voice && form.enabled && saved()?.enabled && !showWifi() && !changedHost() &&
+    !form.api_key && !clearKey() && saved()?.model === form.model;
+  const actionLabel = (id: 'qwenQuickStart') => hotSave()
+    ? (currentLocale() === 'zh-cn' ? '保存，下次唤醒生效' : 'Save for next wake') : t(id);
   const canStart = () =>
     validMode() && !clearKey() && !needsKey() && !!endpoint() &&
     !!(form.api_key || saved()?.api_key) && (!showWifi() || (wifi.router() && !!wifi.payload()));
@@ -281,6 +292,7 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
     (!!endpoint() || (!form.enabled && !form.api_key));
 
   const save = async (mode: 'start' | 'wifi' | 'advanced') => {
+    if (import.meta.env.MODE === 'realtime' && mode === 'start' && hotSave()) mode = 'advanced';
     if (busy() || profileSaving() || wifi.scanning() || !saved()) return;
     if (mode === 'start' && !canStart()) return;
     if (mode === 'wifi' && (!wifi.payload() || dirty())) return;
@@ -318,11 +330,13 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
       );
       if (generation !== configGeneration()) return;
       if (result.model !== form.model ||
+          (import.meta.env.MODE === 'realtime' && savedIdle(result.idle_seconds) !== form.idle_seconds) ||
           result.voice !== form.voice || result.vad_mode !== form.vad_mode)
         throw new Error(t('qwenSaveError'));
       if (mode === 'start' && (result.enabled !== true || !result.api_key || result.recovery_required))
         throw new Error(t('qwenSaveError'));
       apply(result);
+      if (import.meta.env.MODE === 'realtime' && mode === 'advanced' && result.restart_required === false) return;
       if (mode === 'advanced') setConfirmOpen(true);
       else props.onRestartRequest(wifiSaved);
     } catch (err) {
@@ -346,6 +360,13 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
       <option value="Tina">{t('qwenTina')}</option>
     </SelectInput>
   );
+
+  const VoiceSection = import.meta.env.MODE === 'realtime' ? () => (
+    <QwenLiveSettings saved={saved()!} idle={form.idle_seconds} onIdle={(value) => setForm('idle_seconds', value)}
+      endpoint={endpoint()} entered={form.ws_url} apiKey={form.api_key} changedHost={changedHost()} clearKey={clearKey()}>
+      <VoiceSelect />
+    </QwenLiveSettings>
+  ) : VoiceSelect;
 
   const NetworkAndVoice: Component = () => (
     <div class="qc-config">
@@ -406,14 +427,15 @@ const QwenForm: Component<QwenProps & { persona: boolean; onNavigate: (open: boo
               value={form.api_key}
               onInput={(event) => setForm('api_key', event.currentTarget.value.trim())}
             />
-            <VoiceSelect />
+            <VoiceSection />
             <p class="qc-note">{t('qwenInterrupt')}</p>
             <Show when={showWifi() && wifi.router()}>
               <p class="qc-note">{t('qwenCombinedSave')}</p>
             </Show>
-            <Button class="qc-apply" disabled={busy() || wifi.scanning() || !canStart()}
+            <Button class="qc-apply" disabled={busy() || wifi.scanning() ||
+              (import.meta.env.MODE === 'realtime' && hotSave() ? !canSave() : !canStart())}
               onClick={() => void save('start')}>
-              <span>{t('qwenQuickStart')}</span><span>START ›</span>
+              <span>{(import.meta.env.MODE === 'realtime' ? actionLabel : t)('qwenQuickStart')}</span><span>START ›</span>
             </Button>
             <details>
               <summary class="qc-summary">{t('qwenAdvanced')}</summary>

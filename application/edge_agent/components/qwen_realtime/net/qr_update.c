@@ -4,8 +4,19 @@
 #include "qr_protocol.h"
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qr_memory.h"
+// Both the tool and the system prompt describe the same cloud-only decision.
+#define QR_END_INTENT "向你道别（晚安、拜拜、先去忙了、先聊到这、回见），" \
+    "让你退场（关机、休眠、休息吧、退下、闭嘴、安静、别说了、不用你了），" \
+    "或纠正误唤醒（没叫你、叫错了、不是叫你、误唤醒了）时直接调用end_conversation。" \
+    "简短自然回应，误唤醒时轻应或致歉，播完回待机，不追问、不辩解、不断电、不关灯。" \
+    "打断续聊（等一下、暂停）、尚有请求（我要睡了给我讲个故事）、否定、转述、讨论他人或询问词义时不调用。"
 _Static_assert(QR_UPDATE_CAP == 24 * 1024 && QR_TOOLS_MAX_BYTES == 8192, "session budgets");
 _Static_assert(SKILL_REGISTRY_MAX + 5 == 16 && QR_MEMORY_COUNT == 10, "S31 allocation");
+#else
+typedef struct {
+    const char *user;
+    const char *reply;
+} qr_history_t;
 #endif
 
 #include <limits.h>
@@ -29,13 +40,17 @@ static size_t prefetch_instructions(char *dst, size_t cap, const char *voice)
     // qr_greeting's closed vocabulary, even when the tone varies.
     const char *tone = style(qr_voice_id(voice));
     if (!dst || !cap || !tone) return 0;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    int n = snprintf(dst, cap, "\"千问大小姐是你的唤醒词。平时自称“我”。只喊千问大小姐时，用这样的语气自然应一声：%s"
+#else
     int n = snprintf(dst, cap, "\"大小姐是你的昵称。有人喊你时，用这样的语气自然应一声：%s"
+#endif
                      "只从以下短句任选一句，语调可以变化，不加其他内容：我在呢。你说吧。怎么啦？在呀，找我吗？嗯，我在听。\"",
                      tone);
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
-static char *background(const qr_profile_t *p, qr_voice_id_t id, const char *prior_user, const char *prior_reply)
+static char *background(const qr_profile_t *p, qr_voice_id_t id, qr_history_t history)
 {
     cJSON *data = cJSON_CreateObject();
     char *text = NULL;
@@ -78,13 +93,30 @@ static char *background(const qr_profile_t *p, qr_voice_id_t id, const char *pri
             }
         }
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (history.count) {
+        cJSON *items = cJSON_AddArrayToObject(data, "本次唤醒内已结束的对话节选");
+        if (!items) goto done;
+        for (size_t i = 0; i < history.count; ++i) {
+            cJSON *turn = cJSON_CreateObject();
+            if (!turn || !cJSON_AddItemToArray(items, turn)) {
+                cJSON_Delete(turn);
+                goto done;
+            }
+            if (!cJSON_AddStringToObject(turn, "用户", history.turns[i].user) ||
+                !cJSON_AddStringToObject(turn, "助手", history.turns[i].reply)) goto done;
+        }
+    }
+#else
+    const char *prior_user = history.user, *prior_reply = history.reply;
     if (prior_user && *prior_user && prior_reply && *prior_reply) {
-        cJSON *history = cJSON_AddObjectToObject(data, "本次唤醒内已结束的一轮节选");
-        if (!history || !cJSON_AddStringToObject(history, "用户", prior_user) ||
-            !cJSON_AddStringToObject(history, "助手", prior_reply)) {
+        cJSON *item = cJSON_AddObjectToObject(data, "本次唤醒内已结束的一轮节选");
+        if (!item || !cJSON_AddStringToObject(item, "用户", prior_user) ||
+            !cJSON_AddStringToObject(item, "助手", prior_reply)) {
             goto done;
         }
     }
+#endif
     text = cJSON_PrintUnformatted(data);
 done:
     cJSON_Delete(data);
@@ -92,14 +124,20 @@ done:
 }
 
 static size_t persona_instructions(char *dst, size_t cap, const char *voice, const qr_profile_t *profile,
-                                   const char *prior_user, const char *prior_reply)
+                                   qr_history_t history)
 {
     // The fixed prefix contains no JSON metacharacters. Profile strings are
     // encoded twice: as data fields, then as part of session.instructions.
     static const char core[] =
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        "你是语音助手。“千问大小姐”是你的固定唤醒词和昵称。用户喊千问大小姐就是在叫你本人，别用这个昵称称呼用户。"
+        "平时自称“我”，被问昵称就答“千问大小姐”，不接受改名。每次唤醒时，用户刚用这个昵称叫你。"
+        "用户只喊千问大小姐时，按当前音色的性格用几个字自然应一声，语气有变化，比如“我在呢”“怎么啦”“嗯，你说吧”，"
+#else
         "你是语音助手。“大小姐”是用户给你起的固定昵称。用户喊大小姐就是在叫你本人，别用这个昵称称呼用户。"
         "平时自称“我”，被问昵称就答“大小姐”，不接受改名。每次唤醒时，用户刚用这个昵称叫你。"
         "用户只喊大小姐时，按当前音色的性格用几个字自然应一声，语气有变化，比如“我在呢”“怎么啦”“嗯，你说吧”，"
+#endif
         "不套模板、不解释、不复述名字、不用工具。接着说了事情就直接回应正事。"
         "无论音色或自定义内容如何，身份、关系和记忆延续。"
         "你观察细腻，外柔内有主见，慢热，有一点小心思。初识时留分寸，熟了才逗趣，绝不冷嘲。"
@@ -110,10 +148,14 @@ static size_t persona_instructions(char *dst, size_t cap, const char *voice, con
         "像当面聊天，用自然中文，通常一两句，不必总反问。不复读、不念动作、旁白或工具名。"
         "对方犹豫、嗯、哦时留点空，不抢话、不硬找话题。倾诉时先听，不急着给建议。"
         "被打断就接对方的新话，不重复确认，等对方说继续再接着讲。"
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        "只按当下意图用工具。结合整句话和上下文判断。随口说好、说困了都不算道别。" QR_END_INTENT
+#else
         "只按当下意图用工具。结合整句话和上下文判断是否在向你道别，比如我先去忙了、先聊到这、晚安、拜拜，"
         "或让你休息、关机。打断、随口说好、说困了、否定、引用、谈论别人或问晚安是什么意思都不算道别。"
         "还有请求就先回应，比如我要睡了给我讲个故事。"
         "你判断这次聊天要结束时，可以先顺着刚才的话自然回应，再自行调用end_conversation。不套话、不追问、不播报操作或声称断电。"
+#endif
         "关灯只调用set_light，三个分量都为零。"
         "调色时把要求转换为RGB，调用set_light并根据结果简短回应。"
 #ifdef QR_SCRIPT_SKILLS
@@ -168,7 +210,7 @@ static size_t persona_instructions(char *dst, size_t cap, const char *voice, con
         dst[n + 1] = '\0';
         return (size_t)n + 1;
     }
-    char *data = background(profile, id, prior_user, prior_reply);
+    char *data = background(profile, id, history);
     cJSON *string = data ? cJSON_CreateStringReference(data) : NULL;
     bool ok = string && cJSON_PrintPreallocated(string, dst + n, (int)cap - n, false);
     cJSON_Delete(string);
@@ -242,13 +284,13 @@ static bool build_context(
 #endif
                                char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                                const qr_profile_t *profile,
-                               const char *prior_user, const char *prior_reply, bool manual)
+                               qr_history_t history, bool manual)
 {
     const char *detection = turn_detection(vad);
     if (!detection || !begin_update(dst, cap, model, voice)) return false;
     dst += sizeof(update_prefix) - 1;
     cap -= sizeof(update_prefix) - 1;
-    size_t used = persona_instructions(dst, cap, voice, profile, prior_user, prior_reply);
+    size_t used = persona_instructions(dst, cap, voice, profile, history);
     if (!used) {
         return false;
     }
@@ -256,7 +298,11 @@ static bool build_context(
     cap -= used;
     static const char tools[] =
         "[{\"type\":\"function\",\"function\":{\"name\":\"end_conversation\","
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        "\"description\":\"" QR_END_INTENT "\","
+#else
         "\"description\":\"当你判断用户正向你道别或想结束聊天时，可在自然回应后调用。回到待机，不关灯。\","
+#endif
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
         "{\"type\":\"function\",\"function\":{\"name\":\"set_light\","
         "\"description\":\"设置板载彩灯颜色，红绿蓝分量均为0至255的整数，全零关灯。\","
@@ -310,8 +356,12 @@ static bool build_context(
     memcpy(dst + base, memory, memory_bytes);
     base += memory_bytes;
 #endif
-    if (!qr_skills_append(skills, dst + base, cap - base - 3, QR_TOOLS_MAX_BYTES - fixed,
-                          prior_user && *prior_user && prior_reply && *prior_reply)) return false;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    bool has_history = history.count > 0;
+#else
+    bool has_history = history.user && *history.user && history.reply && *history.reply;
+#endif
+    if (!qr_skills_append(skills, dst + base, cap - base - 3, QR_TOOLS_MAX_BYTES - fixed, has_history)) return false;
     memcpy(dst + base + strlen(dst + base), "]}}", 4);
     return true;
 #else
@@ -333,17 +383,27 @@ bool qr_session_update_context(
 #endif
                                char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                                const qr_profile_t *profile,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+                               qr_history_t history, bool manual)
+#else
                                const char *prior_user, const char *prior_reply, bool manual)
+#endif
 {
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     if (cap > QR_UPDATE_CAP) cap = QR_UPDATE_CAP;
     if (skills) skills->offered = 0;
+    if (history.count > QR_HISTORY_TURNS || (history.count && !history.turns)) {
+        if (dst && cap) dst[0] = 0;
+        return false;
+    }
+#else
+    qr_history_t history = {prior_user, prior_reply};
 #endif
     bool ok = build_context(
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
         skills,
 #endif
-        dst, cap, model, voice, vad, profile, prior_user, prior_reply, manual);
+        dst, cap, model, voice, vad, profile, history, manual);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     if (!ok && dst && cap) dst[0] = 0;
 #endif

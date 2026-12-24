@@ -193,7 +193,7 @@ esp_err_t http_server_qwen_tls_start(void)
         config.httpd.stack_size = 12288;
         config.httpd.max_uri_handlers = 10; // 3 assets, status + restart, 2 Qwen settings, Wi-Fi save + scan, profile
 #if CONFIG_QWEN_REALTIME_ONLY && defined(S31_WAVE4) && S31_WAVE4 == 1
-        config.httpd.max_uri_handlers += 2; // Volume GET and POST
+        config.httpd.max_uri_handlers += 3; // Volume GET and POST, connection probe
 #endif
         config.httpd.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
         config.httpd.max_open_sockets = 2;

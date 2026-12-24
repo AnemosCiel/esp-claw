@@ -16,7 +16,6 @@ static unsigned checks;
 } while (0)
 
 static int16_t pcm[48000 + 15], reference[32000 + 10], rendered[32000 + 256];
-static uint8_t encoded[125 * QR_ADPCM_BLOCK];
 static uint32_t seed = 1;
 
 static uint32_t noise(void)
@@ -39,17 +38,12 @@ static size_t oracle(size_t n)
 static void compare_cache(const int16_t *expected, size_t samples)
 {
     qr_cache_clip_t clip;
-    size_t blocks = qr_adpcm_blocks(samples);
-    CHECK(qr_cache_pick(&clip) == blocks * QR_ADPCM_FRAME);
+    size_t blocks = (samples + QR_NATIVE_BLOCK - 1) / QR_NATIVE_BLOCK;
+    CHECK(qr_cache_pick(&clip) == blocks * QR_NATIVE_BLOCK);
     CHECK(clip.samples == samples && clip.data);
-    for (size_t i = 0; i < blocks; ++i) {
-        size_t off = i * QR_ADPCM_FRAME;
-        size_t n = samples - off;
-        qr_adpcm_encode(encoded + i * QR_ADPCM_BLOCK, expected + off,
-                        n < QR_ADPCM_FRAME ? n : QR_ADPCM_FRAME);
-    }
-    CHECK(!memcmp(clip.data, encoded, blocks * QR_ADPCM_BLOCK));
+    CHECK(!memcmp(clip.data, expected, samples * sizeof(*expected)));
     qr_cache_render(&clip, rendered, samples + 16, 0);
+    CHECK(!memcmp(rendered, expected, samples * sizeof(*expected)));
     CHECK(!memcmp(rendered + samples, (int16_t[16]){0}, 16 * sizeof(int16_t)));
 }
 
@@ -122,10 +116,10 @@ static void response(void)
         CHECK(oracle(24000) == 16000);
         CHECK(qr_cache_put(pcm, 24000, 24000));
         compare_cache(reference + 10, 16000);
-        double raw = db(reference + 10), ima = db(rendered);
-        printf("%u Hz: FIR %.2f dB, decoded %.2f dB\n", hz[j], raw, ima);
+        double raw = db(reference + 10), cached = db(rendered);
+        printf("%u Hz: FIR %.2f dB, PCM16 %.2f dB\n", hz[j], raw, cached);
         CHECK(hz[j] < 6000 ? fabs(raw) < 0.1 : raw < -55);
-        CHECK(hz[j] < 6000 ? fabs(ima) < 1 : ima < -50);
+        CHECK(cached == raw);
     }
 }
 

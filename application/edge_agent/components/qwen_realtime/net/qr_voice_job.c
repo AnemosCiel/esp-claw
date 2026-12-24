@@ -35,6 +35,8 @@ struct qr_voice_job {
     atomic_int state;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     atomic_bool revoked;
+    int64_t started_us; // Worker publishes once via EXECUTING, RX reads.
+    bool action_only;
 #endif
     uint32_t epoch;
     int64_t deadline_us;
@@ -44,7 +46,13 @@ struct qr_voice_job {
     voice_payload_t *payload;
 };
 
-enum { RUNNING, READY, QUEUED, PAUSED, RESUMING, SENT, DROPPED };
+enum {
+    RUNNING,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    EXECUTING,
+#endif
+    READY, QUEUED, PAUSED, RESUMING, SENT, DROPPED
+};
 
 void qr_voice_init(qr_voice_lane_t *lane, const atomic_int *fault, const atomic_uint *packets,
                    int64_t (*now_us)(void))
@@ -88,13 +96,20 @@ static bool current(const qr_voice_job_t *job)
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
 // RX display only. A physical clip takes precedence over the network.
 // Never treat synthetic cache traffic as a foreground user turn.
-qr_indicator_voice_t qr_voice_indicator(const qr_session_t *s, bool ready,
+qr_indicator_voice_t qr_voice_indicator(const qr_voice_lane_t *lane, const qr_session_t *s, bool ready,
                                         bool refreshing, bool playing, int64_t now_us)
 {
     if (playing) return QR_IND_SPEAKING;
     if (!s->history) return QR_IND_IDLE; // Boot prefetch has no live wake.
     if (s->speaking || refreshing || s->silent_wake) return QR_IND_LISTENING;
     if (!ready) return QR_IND_CONNECTING;
+
+    // RX owns the active reference. Neither VM queue time nor the wait for
+    // a TX slot counts as execution. Cancellation detaches this reference.
+    qr_voice_job_t *job = atomic_load(&lane->active);
+    if (s->voice_pending && job && atomic_load(&job->state) == EXECUTING &&
+        now_us - job->started_us > 600000 && current(job) &&
+        (!job->action_only || !atomic_load(&job->revoked))) return QR_IND_PROCESSING;
 
     // VAD alone cannot hold blue past the 30 s inactivity limit.
     // Tool processing and continuation have their own bounded lifetimes.
@@ -201,6 +216,21 @@ static void execute(void *ctx, uint32_t epoch)
     bool valid = epoch == job->epoch && epoch == engine_voice_epoch() && current(job);
     executing = job;
     job->light_ok = true;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (valid) {
+        bool action = false, tool = false;
+        for (unsigned i = 0; i < p->batch.count; ++i) {
+            const qr_call_t *call = &p->batch.calls[i];
+            action |= call->kind == QR_ACTION && p->batch.grant.authorized;
+            tool |= call->kind == QR_LIGHT || (call->kind == QR_SKILL && p->batch.authorized);
+        }
+        if (tool || action) {
+            job->action_only = !tool;
+            job->started_us = job->lane->now_us();
+            atomic_store(&job->state, EXECUTING);
+        }
+    }
+#endif
     for (unsigned i = 0; valid && i < p->batch.count; ++i) {
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
         p->running = i;

@@ -91,7 +91,12 @@ void qr_persona_settle(qr_persona_t *p, const qr_session_t *s, bool drained)
 #endif
         if (p->collecting && s->has_audio && !s->call_count &&
             p->pending.user[0] && p->pending.reply[0]) {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            memmove(p->prior, p->prior + 1, sizeof(p->prior) - sizeof(*p->prior));
+            p->prior[QR_HISTORY_TURNS - 1] = p->pending;
+#else
             p->prior = p->pending;
+#endif
         }
     }
     if ((completed || !s || s->asr == QR_ASR_NONE || s->asr == QR_ASR_STARTED) &&
@@ -125,20 +130,30 @@ bool qr_persona_prepare(qr_persona_t *p,
     if (p->loaded && (!trusted(cfg) || strcmp(cfg->ws_url, p->endpoint))) {
         memset(p, 0, sizeof(*p));
     }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    // Trim oldest turns first if their JSON escaping would displace a tool.
+    size_t first = p->loaded ? 0 : QR_HISTORY_TURNS;
+    while (first < QR_HISTORY_TURNS && !p->prior[first].user[0]) ++first;
+#else
     bool history = p->loaded && p->prior.user[0] && p->prior.reply[0];
+#endif
     for (;;) {
         if (qr_session_update_context(
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
                 skills,
 #endif
                 dst, cap, cfg->model, cfg->voice, cfg->vad_mode, p->loaded ? &p->profile : NULL,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+                (qr_history_t){p->prior + first, QR_HISTORY_TURNS - first}, manual)) return true;
+        if (first == QR_HISTORY_TURNS) return false;
+        ++first;
+#else
                 history ? p->prior.user : NULL, history ? p->prior.reply : NULL, manual)) return true;
         // Never sacrifice the profile or its edit permissions for optional history.
         if (history) history = false;
-#if !defined(S31_WAVE4) || S31_WAVE4 != 1
         else if (p->loaded) memset(p, 0, sizeof(*p));
-#endif
         else return false;
+#endif
     }
 }
 

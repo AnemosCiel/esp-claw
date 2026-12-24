@@ -39,6 +39,9 @@
 #include "qr_retry.h"
 #include "qr_transport.h"
 #include "qwen_realtime.h"
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include "qr_probe.h"
+#endif
 
 #ifndef CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK
 #error "Qwen duplex audio requires the WebSocket client separate TX lock"
@@ -586,6 +589,9 @@ static void audio_delta(net_t *n, const char *delta, int64_t arrival_us, bool si
 static void sync_followup(net_t *n, bool listening)
 {
     qr_session_t *s = &n->buf->session;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    n->dialog.idle_seconds = n->cfg->idle_seconds;
+#endif
     qr_dialog_settle(&n->dialog, s, listening, esp_timer_get_time());
     atomic_store(&n->hold_uplink, s->followup.hold_uplink || qr_voice_holds(&n->voice));
 }
@@ -1087,7 +1093,7 @@ static void run_session(net_t *n)
         int64_t start = esp_timer_get_time();
         bool playing = qr_audio_playing(n->audio);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-        qr_indicator_voice(qr_voice_indicator(&n->buf->session, n->ready_us != 0,
+        qr_indicator_voice(qr_voice_indicator(&n->voice, &n->buf->session, n->ready_us != 0,
                                               n->refresh_wait, playing, start));
 #endif
         net_fault_t expired = qr_receive_deadline(&n->dialog, start, n->buf->session.speaking,
@@ -1265,19 +1271,30 @@ static void rx_worker(void *arg)
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
         if (!n->keep_error) {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            qr_status_set("sleeping", "Say 千问大小姐 to start");
+#else
             qr_status_set("sleeping", "Say 大小姐 to start");
+#endif
         }
         while (!qr_audio_take_wake(n->audio, boot ? 250 : 1000)) {
             if (boot && sta_up() && time(NULL) >= 1704067200) {
                 boot = false;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+                qr_probe_voice_active(true);
+#endif
                 prefetch(n);
                 if (n->wake_pending) break;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+                qr_probe_voice_active(false);
+#endif
             }
             qr_transport_expire(n->transport, n->cfg->ws_url);
         }
         boot = false;
         n->wake_us.taken = esp_timer_get_time();
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+        qr_probe_voice_active(true);
         qr_indicator_voice(QR_IND_CONNECTING);
         memset(&n->buf->history, 0, sizeof(n->buf->history));
         n->voice.reload_profile = false;
@@ -1293,7 +1310,20 @@ static void rx_worker(void *arg)
         n->buf->skills = (qr_skill_set_t){.snapshot = skill_registry_acquire()};
 #endif
         qr_profile_session_active(true);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        // The previous TX and audio borrowers have retired. Only a real wake
+        // may change this snapshot, never a WSS retry or silent refresh.
+        qr_voice_id_t previous = qr_voice_id(n->cfg->voice);
+        qr_service_apply_wake();
+        if (previous != qr_voice_id(n->cfg->voice)) {
+            qr_audio_set_voice(n->audio, n->cfg->voice);
+            qr_cache_init(n->cfg->voice);
+        }
+#endif
         qr_persona_open(&n->buf->persona, n->cfg);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        if (n->buf->persona.loaded) qr_service_profile_applied(n->buf->persona.profile.revision);
+#endif
         qr_cache_prepare(n->buf->persona.loaded ? &n->buf->persona.profile : NULL);
         qr_audio_cache_ready(n->audio);
         qr_retry_t retry = {0};
@@ -1373,6 +1403,9 @@ static void rx_worker(void *arg)
         }
         qr_profile_session_active(false);
         qr_diag_end(n->ended_by_tool);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        qr_probe_voice_active(false);
+#endif
     }
 }
 

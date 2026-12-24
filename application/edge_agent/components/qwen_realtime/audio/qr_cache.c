@@ -15,7 +15,11 @@
 #endif
 
 enum { MAX_PCM = 32000 };
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+_Static_assert(MAX_PCM == 2 * QR_NATIVE_RATE, "two seconds of mono PCM16");
+#else
 _Static_assert(MAX_PCM % QR_ADPCM_FRAME == 0, "cache must hold complete IMA blocks");
+#endif
 
 typedef struct {
     char soul[sizeof(((qr_profile_t *)0)->soul)];
@@ -23,7 +27,11 @@ typedef struct {
     uint8_t active;
     qr_person_t person;
     size_t samples;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    int16_t data[MAX_PCM];
+#else
     uint8_t data[MAX_PCM / QR_ADPCM_FRAME * QR_ADPCM_BLOCK];
+#endif
 } qr_cache_bank_t;
 
 static qr_cache_bank_t *bank;
@@ -64,31 +72,17 @@ bool qr_cache_prepare(const qr_profile_t *p)
 }
 
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-// Called only for a validated 80..2000 ms clip. Prime once, discarding
-// the 10 delayed outputs, then consume exactly count inputs including the
-// 15 zero samples after the clip. Each full block starts on phase zero.
-static size_t encode_cloud(const int16_t *pcm, size_t count)
+// Prime the FIR and overwrite its first ten delayed outputs. The remaining
+// inputs plus the zero tail yield (2 * count + 1) / 3 samples, at most 32000.
+static size_t resample_cloud(const int16_t *pcm, size_t count)
 {
-    enum { DELAY = (QR_FIR_TAPS - 1) / 2, INPUT = QR_ADPCM_FRAME * 3 / 2 };
-    _Static_assert(DELAY == 15 && INPUT % 3 == 0, "FIR phase alignment");
+    enum { DELAY = (QR_FIR_TAPS - 1) / 2 };
+    _Static_assert(DELAY == 15, "FIR phase alignment");
     static const int16_t zeros[DELAY] = {0};
     qr_resampler_t state = {0};
-    // Reserve the extra sample allowed by independently rounding up the
-    // capacities of the two calls at the PCM/zero boundary.
-    int16_t frame[QR_ADPCM_FRAME + 1];
-    qr_resample_24_to_16(&state, pcm, DELAY, frame, 100);
-    size_t samples = 0;
-    for (size_t base = 0; base < count; base += INPUT) {
-        size_t n = count - base < INPUT ? count - base : INPUT;
-        size_t available = count - base > DELAY ? count - base - DELAY : 0;
-        size_t real = available < n ? available : n;
-        size_t used = 0;
-        if (real) used = qr_resample_24_to_16(&state, pcm + base + DELAY, real, frame, 100);
-        if (real < n) used += qr_resample_24_to_16(&state, zeros, n - real, frame + used, 100);
-        qr_adpcm_encode(bank->data + base / INPUT * QR_ADPCM_BLOCK, frame, used);
-        samples += used;
-    }
-    return samples;
+    qr_resample_24_to_16(&state, pcm, DELAY, bank->data, 100);
+    size_t n = qr_resample_24_to_16(&state, pcm + DELAY, count - DELAY, bank->data, 100);
+    return n + qr_resample_24_to_16(&state, zeros, DELAY, bank->data + n, 100);
 }
 #endif
 
@@ -113,12 +107,9 @@ bool qr_cache_put(const int16_t *pcm, size_t count, unsigned hz)
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     size_t samples = end - start;
     if (hz == 24000) {
-        samples = encode_cloud(pcm + start, samples);
+        samples = resample_cloud(pcm + start, samples);
     } else {
-        for (size_t base = 0; base < samples; base += QR_ADPCM_FRAME) {
-            size_t n = samples - base < QR_ADPCM_FRAME ? samples - base : QR_ADPCM_FRAME;
-            qr_adpcm_encode(bank->data + base / QR_ADPCM_FRAME * QR_ADPCM_BLOCK, pcm + start + base, n);
-        }
+        memcpy(bank->data, pcm + start, samples * sizeof(*pcm));
     }
 #else
     size_t samples = hz == 16000 ? end - start : (end - start) * 2 / 3;
@@ -151,10 +142,25 @@ size_t qr_cache_pick(qr_cache_clip_t *out)
     *out = (qr_cache_clip_t){0};
     if (!prepared || !bank->samples) return 0;
     *out = (qr_cache_clip_t){bank->data, bank->samples};
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    return (out->samples + QR_NATIVE_BLOCK - 1) / QR_NATIVE_BLOCK * QR_NATIVE_BLOCK;
+#else
     return qr_adpcm_blocks(out->samples) * QR_ADPCM_FRAME;
+#endif
 }
 
 void qr_cache_render(const qr_cache_clip_t *clip, int16_t *mono, size_t count, size_t offset)
 {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (!mono || !count || count > SIZE_MAX / sizeof(*mono)) return;
+    size_t n = 0;
+    if (clip && clip->data && clip->samples <= MAX_PCM && offset < clip->samples) {
+        n = clip->samples - offset;
+        if (n > count) n = count;
+        memcpy(mono, clip->data + offset, n * sizeof(*mono));
+    }
+    if (n < count) memset(mono + n, 0, (count - n) * sizeof(*mono));
+#else
     qr_adpcm_render(clip && clip->samples <= MAX_PCM ? clip : NULL, mono, count, offset);
+#endif
 }

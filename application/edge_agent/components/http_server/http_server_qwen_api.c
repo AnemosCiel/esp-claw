@@ -75,6 +75,21 @@ static bool add_diagnostics(cJSON *root)
            cJSON_AddNumberToObject(obj, "max_stop_ms", d.max_stop_ms);
 }
 
+#if QWEN_HTTP_W4
+static bool add_runtime(cJSON *root, const qr_config_t *cfg)
+{
+    qr_settings_status_t status;
+    qr_service_settings(cfg, &status);
+    return cJSON_AddNumberToObject(root, "idle_seconds", cfg->idle_seconds) &&
+           cJSON_AddStringToObject(root, "running_voice", status.voice) &&
+           cJSON_AddStringToObject(root, "running_vad_mode", status.vad_mode) &&
+           cJSON_AddNumberToObject(root, "running_idle_seconds", status.idle_seconds) &&
+           cJSON_AddBoolToObject(root, "wake_pending", status.wake_pending) &&
+           cJSON_AddBoolToObject(root, "persona_pending", status.persona_pending) &&
+           cJSON_AddBoolToObject(root, "restart_required", status.restart_required);
+}
+#endif
+
 static esp_err_t send_settings(httpd_req_t *req, const qr_config_t *cfg, bool recovery_required)
 {
     cJSON *root = cJSON_CreateObject();
@@ -85,6 +100,9 @@ static esp_err_t send_settings(httpd_req_t *req, const qr_config_t *cfg, bool re
         !cJSON_AddStringToObject(root, "model", cfg->model) ||
         !cJSON_AddStringToObject(root, "voice", cfg->voice) ||
         !cJSON_AddStringToObject(root, "vad_mode", cfg->vad_mode) ||
+#if QWEN_HTTP_W4
+        !add_runtime(root, cfg) ||
+#endif
         (req->method == HTTP_GET && !add_diagnostics(root))) {
         cJSON_Delete(root);
         return httpd_resp_send_500(req);
@@ -106,8 +124,18 @@ static const char *parse_settings(cJSON *root, qr_config_t *next, const qr_confi
 {
     cJSON *enabled = cJSON_GetObjectItemCaseSensitive(root, "enabled");
     cJSON *clear_key = cJSON_GetObjectItemCaseSensitive(root, "clear_api_key");
-    /* Require exactly the seven known fields. Reject obsolete clients with extra settings. */
-    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 7 ||
+    int fields = 7;
+#if QWEN_HTTP_W4
+    const cJSON *idle = cJSON_GetObjectItemCaseSensitive(root, "idle_seconds");
+    next->idle_seconds = saved->idle_seconds; // Previous web clients omit this field.
+    if (idle) {
+        if (!cJSON_IsNumber(idle) || (idle->valuedouble != 10 && idle->valuedouble != 15 &&
+                                      idle->valuedouble != 30)) return "Invalid idle seconds";
+        next->idle_seconds = (unsigned char)idle->valuedouble;
+        ++fields;
+    }
+#endif
+    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != fields ||
         !cJSON_IsBool(enabled) || !cJSON_IsBool(clear_key) ||
         !read_field(root, "api_key", next->api_key, sizeof(next->api_key)) ||
         !read_field(root, "ws_url", next->ws_url, sizeof(next->ws_url)) ||
@@ -191,6 +219,45 @@ static cJSON *receive_settings(httpd_req_t *req, size_t max_size, unsigned max_d
     free(buf);
     return root;
 }
+
+#if QWEN_HTTP_W4
+static esp_err_t probe_handler(httpd_req_t *req)
+{
+    cJSON *body = receive_settings(req, 3072, 1);
+    qr_config_t *pair = calloc(2, sizeof(*pair));
+    const char *result = "invalid";
+    if (pair && cJSON_IsObject(body)) {
+        esp_err_t loaded = qr_config_load(pair);
+        if (loaded == ESP_OK || loaded == ESP_ERR_INVALID_RESPONSE) {
+            qr_config_t *candidate = &pair[1];
+            qr_config_defaults(candidate);
+            candidate->enabled = true;
+            int count = cJSON_GetArraySize(body);
+            bool supplied = count == 2 &&
+                            read_field(body, "ws_url", candidate->ws_url, sizeof(candidate->ws_url)) &&
+                            read_field(body, "api_key", candidate->api_key, sizeof(candidate->api_key));
+            if (!count) strcpy(candidate->ws_url, pair->ws_url);
+            if ((!count || supplied) && !qr_config_prepare(candidate, pair, false) &&
+                candidate->api_key[0]) {
+                result = qr_probe_connection(candidate);
+            }
+        } else {
+            result = "network";
+        }
+    }
+    free_settings(body);
+    if (pair) {
+        wipe(pair, 2 * sizeof(*pair));
+        free(pair);
+    }
+    cJSON *reply = cJSON_CreateObject();
+    if (!reply || !cJSON_AddStringToObject(reply, "result", result)) {
+        cJSON_Delete(reply);
+        return httpd_resp_send_500(req);
+    }
+    return http_server_send_json_response(req, reply);
+}
+#endif
 
 static esp_err_t settings_handler(httpd_req_t *req)
 {
@@ -501,6 +568,9 @@ static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned
     if (!qr_profile_valid(p)) return QR_PROFILE_INVALID;
     if (!http_server_config_try_lock()) return QR_PROFILE_BUSY;
     qr_profile_result_t result = service_idle() ? qr_profile_save_when_idle(p) : QR_PROFILE_BUSY;
+#if QWEN_HTTP_W4
+    if (result == QR_PROFILE_OK) qr_service_profile_saved(p->revision);
+#endif
     http_server_config_unlock();
     return result;
 }
@@ -706,6 +776,10 @@ esp_err_t http_server_register_qwen_routes(httpd_handle_t server)
     err = httpd_register_uri_handler(server, &route);
     if (err != ESP_OK) return err;
     route.method = HTTP_POST;
+    err = httpd_register_uri_handler(server, &route);
+    if (err != ESP_OK) return err;
+    route.uri = "/api/qwen/test-connection";
+    route.handler = probe_handler;
 #endif
     return httpd_register_uri_handler(server, &route);
 }

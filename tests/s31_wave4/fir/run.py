@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host regression for S31 greeting capture, FIR and IMA cache."""
+"""Host regression for S31 greeting capture, FIR and PCM16 cache."""
 import os
 from pathlib import Path
 import shutil

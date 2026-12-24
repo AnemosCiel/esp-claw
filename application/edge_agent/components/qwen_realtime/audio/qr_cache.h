@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "qr_adpcm.h"
 #include "qr_profile.h"
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+typedef struct {
+    const int16_t *data;
+    size_t samples;
+} qr_cache_clip_t;
+#else
+#include "qr_adpcm.h"
 typedef qr_adpcm_clip_t qr_cache_clip_t;
+#endif
 
 // RX owner only. Prepare and replace only while audio has released its clip.
 void qr_cache_init(const char *voice);

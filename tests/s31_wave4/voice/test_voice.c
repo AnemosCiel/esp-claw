@@ -16,6 +16,7 @@
 #include "qr_lua_defaults.h"
 #include "qr_retry.h"
 #include "qr_voice_job.h"
+#include "qr_wake_words.h"
 #include "qr_volume.h"
 #include "store_host.h"
 
@@ -234,17 +235,17 @@ static void asr_fail(unsigned id)
 
 static qr_indicator_voice_t live_state(void)
 {
-    return qr_voice_indicator(&s, true, false, false, now_us());
+    return qr_voice_indicator(&lane, &s, true, false, false, now_us());
 }
 
 static void indicator(void)
 {
     reconnect();
-    CHECK(qr_voice_indicator(&s, false, false, false, 100) == QR_IND_CONNECTING);
-    CHECK(qr_voice_indicator(&s, false, true, false, 100) == QR_IND_LISTENING);
-    CHECK(qr_voice_indicator(&s, false, true, true, 100) == QR_IND_SPEAKING);
+    CHECK(qr_voice_indicator(&lane, &s, false, false, false, 100) == QR_IND_CONNECTING);
+    CHECK(qr_voice_indicator(&lane, &s, false, true, false, 100) == QR_IND_LISTENING);
+    CHECK(qr_voice_indicator(&lane, &s, false, true, true, 100) == QR_IND_SPEAKING);
     s.history = NULL;
-    CHECK(qr_voice_indicator(&s, false, false, false, 100) == QR_IND_IDLE);
+    CHECK(qr_voice_indicator(&lane, &s, false, false, false, 100) == QR_IND_IDLE);
     reconnect();
     s.wake_response = s.silent_wake = true;
     created(++turn);
@@ -257,11 +258,11 @@ static void indicator(void)
     CHECK(input("speech_stopped", turn) == QR_SPEECH_END);
     s.action_deadline_us = 30000100;
     CHECK(live_state() == QR_IND_CONNECTING);
-    CHECK(qr_voice_indicator(&s, true, false, false, 30000100) == QR_IND_LISTENING);
+    CHECK(qr_voice_indicator(&lane, &s, true, false, false, 30000100) == QR_IND_LISTENING);
     CHECK(input("committed", turn) == QR_IGNORE);
     created(turn);
     CHECK(live_state() == QR_IND_CONNECTING);
-    CHECK(qr_voice_indicator(&s, true, false, true, 100) == QR_IND_SPEAKING);
+    CHECK(qr_voice_indicator(&lane, &s, true, false, true, 100) == QR_IND_SPEAKING);
     stage(turn, VOLUME, "{}");
     CHECK(done("completed", "") == QR_TOOLS);
     CHECK(live_state() == QR_IND_CONNECTING);
@@ -273,7 +274,7 @@ static void indicator(void)
     CHECK(live_state() == QR_IND_CONNECTING);
     CHECK(receive("{\"type\":\"response.audio.delta\",\"response_id\":\"r%u\",\"delta\":\"AAAA\"}",
                   turn) == QR_AUDIO);
-    CHECK(qr_voice_indicator(&s, true, false, true, 100) == QR_IND_SPEAKING);
+    CHECK(qr_voice_indicator(&lane, &s, true, false, true, 100) == QR_IND_SPEAKING);
     CHECK(receive("{\"type\":\"response.audio.done\",\"response_id\":\"r%u\"}", turn) == QR_FINISH);
     CHECK(live_state() == QR_IND_LISTENING);
     CHECK(done("completed", "") == QR_IGNORE);
@@ -347,7 +348,7 @@ static void durable(void)
     CHECK(qr_profile_load(&disk) == QR_PROFILE_OK && disk.revision == base + 1);
     CHECK(!strcmp(disk.people[0].memories[0], "fixture-A") && persona.profile.revision == base);
     transmit(1, true);
-    CHECK(persona.profile.revision == base + 1 && !persona.prior.user[0]);
+    CHECK(persona.profile.revision == base + 1 && !persona.prior[QR_HISTORY_TURNS - 1].user[0]);
     check_mapping(1);
     char id[QR_MEMORY_ID_CAP], edit[256];
     CHECK(qr_memory_id(&disk, 0, id));
@@ -535,8 +536,18 @@ static void races(void)
         stage(turn, MEMORY, ADD);
         CHECK(done("completed", "") == QR_TOOLS);
         pause_at = mode == 8 ? AFTER_PREPARE : BEFORE_PREPARE;
-        submit();
+        bool slow = mode == 0 || mode == 8;
+        if (slow) CHECK(qr_voice_submit(&lane, &s, engine_epoch(), 1000000) == QR_VOICE_PENDING);
+        else submit();
         while (!paused) yield_cpu();
+        if (slow) {
+            clock_us = 600100;
+            CHECK(live_state() == QR_IND_CONNECTING);
+            ++clock_us;
+            CHECK(live_state() == QR_IND_PROCESSING && s.voice_pending);
+            CHECK(qr_voice_indicator(&lane, &s, true, false, true, now_us()) == QR_IND_SPEAKING);
+            CHECK(qr_voice_poll(&lane, &s, 0) == QR_VOICE_PENDING && !atomic_load(&lane.tx));
+        }
         CHECK(qr_profile_save_when_idle(&persona.profile) == QR_PROFILE_BUSY);
         switch (mode) {
         case 0: asr_fail(turn); break;
@@ -549,6 +560,7 @@ static void races(void)
         case 7: CHECK(done("completed", ",\"output\":[]") == QR_IGNORE); break;
         case 8: qr_voice_cancel(&lane); break;
         }
+        if (slow) CHECK(live_state() != QR_IND_PROCESSING);
         pause_at = NONE;
         idle();
         if (!mode) transmit(1, false);
@@ -660,8 +672,46 @@ static void conflicts(void)
     CHECK(qr_profile_load(&after) == QR_PROFILE_OK && after.revision == disk.revision && !after.active);
 }
 
+static void wake_and_idle(void)
+{
+    static const char *const phrases[] = {"qian wen da xiao jie", "deng yi xia", "zan ting", "ting yi xia"};
+    CHECK(QR_WAKE_WORD_COUNT == 4);
+    for (int i = 0; i < 4; ++i) {
+        int ranked[] = {i + 1, i ? 1 : 2};
+        CHECK(qr_wake_words[i].id == i + 1 && !strcmp(qr_wake_words[i].syllables, phrases[i]));
+        CHECK(strcmp(qr_wake_words[i].syllables, "da xiao jie"));
+        CHECK(qr_wake_matches(2, ranked, i != 0) && !qr_wake_matches(2, ranked, i == 0));
+    }
+    CHECK(!qr_wake_matches(1, (int[]){5}, false) && !qr_wake_matches(0, NULL, true));
+    qr_dialog_t d;
+    const unsigned seconds[] = {0, 10, 15, 30};
+    for (unsigned i = 0; i < 4; ++i) {
+        qr_dialog_wake(&d, 1);
+        CHECK(qr_dialog_poll(&d, 30000000, false, false));
+        CHECK(!qr_dialog_poll(&d, 30000001, false, false));
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            qr_dialog_wake(&d, 1);
+            qr_dialog_speech_end(&d, 123);
+            d.idle_seconds = seconds[i];
+            qr_session_t s = {.has_audio = true, .turn_completed = true,
+                              .followup = {.terminal = true, .light_ok = mode & 1, .question = mode & 2}};
+            qr_dialog_settle(&d, &s, false, 456);
+            CHECK(!d.followup_deadline_us && s.followup.terminal);
+            qr_dialog_settle(&d, &s, true, 789);
+            unsigned wait = mode & 2 ? 30 : mode & 1 ? 8 : seconds[i] ? seconds[i] : 15;
+            CHECK(d.followup_deadline_us == 789 + wait * 1000000LL);
+            CHECK(qr_dialog_poll(&d, d.followup_deadline_us - 1, false, false));
+            CHECK(!qr_dialog_poll(&d, d.followup_deadline_us, false, false));
+            qr_dialog_wake(&d, 1000000); // local interrupt resets the short window
+            CHECK(!d.followup_deadline_us && qr_dialog_poll(&d, 30999999, false, false));
+            CHECK(!qr_dialog_poll(&d, 31000000, false, false));
+        }
+    }
+}
+
 int main(void)
 {
+    wake_and_idle();
     parser();
     host_volume("volume");
     CHECK(data_store_start() == DATA_OK && qr_profile_migrate() == QR_PROFILE_OK);

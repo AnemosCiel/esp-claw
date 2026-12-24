@@ -889,10 +889,14 @@ def verify_embedded_ack(app_path):
     app = app_path.read_bytes()
     offset = app.find(bundle)
     require(offset >= 0, "Missing embedded acknowledgment pack")
-    wake = (audio / "qr_wake_input.pcm").read_bytes()
+    legacy, dedicated = "qr_wake_input.pcm", "qr_wake_s31.pcm"
+    selected, other = (legacy, dedicated) if COMPAT else (dedicated, legacy)
+    wake = (audio / selected).read_bytes()
     wake_hash = hashlib.sha256(wake).hexdigest()
-    require(wake_hash == "bc80afbd20e4509f84e044a14839678dfa1ff4ade87192d8a2273e24f105561c",
-            "Unexpected synthetic wake input")
+    expected = ("bc80afbd20e4509f84e044a14839678dfa1ff4ade87192d8a2273e24f105561c" if COMPAT else
+                "5e0cdbe49b4bec44f70f5d9da3564c43d0c9be3528c70724b7f8d41b82975b7c")
+    require(wake_hash == expected and (audio / other).read_bytes() not in app,
+            "Unexpected or mixed synthetic wake input")
     wake_offset = app.find(wake)
     require(wake_offset >= 0 and wake_offset % 4 == 0, "Missing or unaligned synthetic wake input")
     REPORT["embedded_ack"] = dict(offset_bytes=offset, size_bytes=len(bundle),
@@ -918,7 +922,7 @@ def verify_embedded_wake(app_path):
     source = ESP_SR / "model/multinet_model"
     expected = {f"mn7_cn/{p.name}": p.read_bytes() for p in (source / "mn7_cn").iterdir() if p.is_file()}
     # Independently require one wake phrase, three interrupts, a NUL and word alignment.
-    commands = [dict(id=1, phrase="da xiao jie"), dict(id=2, phrase="deng yi xia"),
+    commands = [dict(id=1, phrase="da xiao jie" if COMPAT else "qian wen da xiao jie"), dict(id=2, phrase="deng yi xia"),
                 dict(id=3, phrase="zan ting"), dict(id=4, phrase="ting yi xia")]
     text = "".join(f"{c['id']},{c['phrase']}\n" for c in commands).encode("ascii") + b"\0"
     expected["fst/commands_cn.txt"] = text.ljust((len(text) + 3) & ~3, b"\0")
@@ -951,12 +955,13 @@ def verify_embedded_wake(app_path):
 def verify_wave4_build(objects, symbols, commands):
     # Check allocated code, not just archives, discarded sections or cross references.
     dedicated = {QR / "config/qr_memory.c", QR / "config/qr_volume.c", QR / "net/qr_tool_action.c",
-                 QR / "qr_indicator.c", *QR.glob("qr_indicator*.c")}
+                 QR / "net/qr_probe.c", QR / "qr_indicator.c", *QR.glob("qr_indicator*.c")}
     wave_objects = {("qwen_realtime", src.name + ".obj") for src in dedicated}
     wave_symbols = {"qr_memory_id", "qr_memory_mutate", "qr_persona_refresh", "qr_action_parse", "qr_action_run",
                     "qr_volume_init", "qr_volume_get", "qr_volume_set_guarded", "qr_volume_poll",
                     "qr_indicator_start", "qr_indicator_network", "qr_indicator_voice", "qr_indicator_wake",
-                    "qr_light_transmit", "qr_time_mark_synced"}
+                    "qr_light_transmit", "qr_time_mark_synced", "qr_probe_connection", "qr_probe_voice_active",
+                    "qr_service_apply_wake", "qr_service_settings", "qr_audio_set_voice"}
     required = wave_symbols | {"esp_netif_sntp_init", "esp_netif_sntp_start"}
     checks = REPORT["runtime"]["wave4"] = dict(enabled=not COMPAT, symbols=sorted(symbols & required),
                                                objects=sorted(obj for _, obj in objects & wave_objects))
@@ -1430,19 +1435,19 @@ def package(names):
         "Compare the browser certificate SHA-256 fingerprint with UART0 (115200 baud). "
         "USB Serial/JTAG is reserved for control commands.\n"
         "After checking the certificate, enter Wi-Fi settings, the model address and its matching Bailian API key.\n"
-        "核对证书后，填写 Wi-Fi、模型地址和匹配的百炼 API Key。模型地址可填北京专属域名或完整 WSS 地址。\n"
+        "核对证书后，填写 Wi-Fi、模型地址和匹配的百炼 API Key。可填业务空间 ID、北京专属域名或完整 WSS 地址。\n"
         "设备自动补齐固定模型 qwen3.8-omni-flash-realtime。原公共地址须改为专属地址，换主机须重填 Key。\n"
-        "从配网页进入“人设与记忆”。选卡后返回配网页保存并重启，换音色不换档案。\n"
+        "从配网页进入“人设与记忆”。音色、断句、待机时长和人设在下次唤醒生效，换音色不换档案。\n"
         "“自定义”下手动选档，保存后下次唤醒生效。档案保存在设备上，当前档案会随会话背景发给百炼。\n"
         "访客不发送私人档案。管理页无需登录，仅在可信隔离网络使用，勿在档案中填写敏感信息。\n"
-        "保存并启用语音后设备自动重启。待机时只做本地唤醒识别，不上传麦克风音频。\n"
-        "所有音色统一说“大小姐”唤醒，可以直接接着说。若停顿，千问会用所选音色自然回应。仅聆听时上传麦克风音频。\n"
+        "首次启用、切换服务开关、更换主机或 Key 及更改 Wi-Fi 需重启。可在联网空闲时测试连接。待机时只做本地唤醒识别，不上传麦克风音频。\n"
+        "所有音色统一说“千问大小姐”唤醒，可以直接接着说。若停顿，千问会用所选音色自然回应。仅聆听时上传麦克风音频。\n"
         "回答时可直接插话，也可说“等一下”“暂停”或“停一下”后接着说。\n"
         "打断词后停顿时她会用当前音色回“你说”，提示响起后请听完再说。背景声音仍可能误打断。\n"
         f"固件预制反馈语音 {REPORT['embedded_ack']['clip_count']} 条。没有匹配音色时使用 80 毫秒短提示音。\n"
-        "试说“大小姐，把灯改成蓝色”。网络不稳定时可能听到短提示音。\n"
-        "普通回答后约 8 秒无交谈回待机，灯控整批成功且续答后约 3 秒。\n"
-        "部分失败按 8 秒，初始唤醒、打断和问句回答后约 30 秒，问句优先。\n"
+        "试说“千问大小姐，把灯改成蓝色”。网络不稳定时可能听到短提示音。\n"
+        "普通回答后默认约 15 秒无交谈回待机，可选 10、15 或 30 秒。灯控整批成功且续答后约 8 秒。\n"
+        "部分失败按普通回答计时，初始唤醒、打断和问句回答后约 30 秒，问句优先。\n"
         "说“晚安”或“我先去忙了”，她会根据语境回应并决定是否待机。设备不断电。普通超时安静待机。\n"
         "正常联网时待机灯默认为暗绿。手动选色或关灯保持到下次本地唤醒，故障、配网或断网可暂时覆盖。急停清除手动设置并熄灯。\n"
         "可用网页或语音调节音量和静音。语音只读写当前选中的个人档案，访客模式下语音不能读写私人记忆。\n"
@@ -1454,16 +1459,18 @@ def package(names):
         "Only qwen3.8-omni-flash-realtime is supported. Select Momo (default), Tina or Cici.\n"
         "Turn detection defaults to semantic_vad. You can select server_vad instead.\n"
         "Input is 16 kHz. Output defaults to 24 kHz and follows the confirmed session rate.\n"
-        "Open #persona from setup. Return to setup, save and restart to apply a voice. Voices share profiles.\n"
+        "Open #persona from setup. Voice, VAD, idle time and persona apply on the next wake. Voices share profiles.\n"
+        "Enter a Beijing workspace ID, dedicated domain or WSS URL. Test the connection while online and idle.\n"
+        "Restart for changes to Wi-Fi, voice service enablement, the endpoint or API key.\n"
         "Choose a profile under Customize. Saved profiles take effect on the next wake. The device stores them\n"
         "locally and sends the active profile to Bailian during chat. Guest omits personal details. There is no\n"
         "admin login. Use only on a trusted, isolated network and keep sensitive information out of profiles.\n"
-        "Say 大小姐 (da xiao jie) and keep speaking. If you pause, Qwen responds naturally in the selected voice.\n"
+        "Say 千问大小姐 (qian wen da xiao jie) and keep speaking. If you pause, Qwen responds naturally in the selected voice.\n"
         "Speak during a reply, or say deng yi xia, zan ting or ting yi xia and continue speaking.\n"
         "If you pause after a stop phrase, she replies 你说. Wait until it finishes. Background sounds may interrupt.\n"
         "You may hear a short tone if the connection is unstable.\n"
-        "Idle timeout is about 8 seconds after an ordinary answer, 3 after an all-success light batch and reply,\n"
-        "8 after partial failure, and 30 after wake, interruption or a question. Questions take priority.\n"
+        "Idle timeout is 15 seconds by default (10/15/30) after an ordinary answer or partial failure,\n"
+        "8 after an all-success light batch and reply, and 30 after wake, interruption or a question. Questions take priority.\n"
         "Say 晚安 or 我先去忙了 and she can respond and decide whether to enter standby.\n"
         "The device stays powered on. When online and idle, the status light defaults to dim green.\n"
         "A manual color or lights-off setting lasts until the next local wake. Faults, setup and loss of\n"

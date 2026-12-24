@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "host.h"
 #include "qr_audio.c"
+#include "qr_adpcm.h"
 
 enum { N = QR_NATIVE_BLOCK, MAX_FRAMES = 24, ACK_BLOCKS = 5 };
 static struct qr_audio device;
@@ -39,10 +40,6 @@ void xSemaphoreGive(SemaphoreHandle_t lock)
 }
 qr_volume_state_t qr_volume_get(void) { return volume; }
 __attribute__((externally_visible)) const uint8_t *ack_blob(size_t *bytes) { *bytes = sizeof(ack); return ack; }
-void qr_cache_render(const qr_cache_clip_t *clip, int16_t *mono, size_t count, size_t offset)
-{
-    qr_adpcm_render(clip, mono, count, offset);
-}
 
 esp_err_t qr_audio_board_amp(qr_audio_board_t *board, bool on)
 {
@@ -131,7 +128,9 @@ static void sources(void)
     for (int source = 0; source <= QR_RENDER_SOURCES; ++source) {
         reset(2);
         if (source == QR_RENDER_WAKE_CACHE) {
-            device.clip = (qr_cache_clip_t){ack + 10, ACK_BLOCKS * N};
+            static int16_t cached[2 * N];
+            for (int i = 0; i < 2 * N; ++i) cached[i] = 10000;
+            device.clip = (qr_cache_clip_t){cached, 2 * N};
             device.cue_remaining = device.clip_samples = device.clip.samples;
             device.wake_hit_us = 1;
         } else if (source == QR_RENDER_INTERRUPT_ADPCM || source == QR_RENDER_FALLBACK_TONE) {
@@ -144,6 +143,7 @@ static void sources(void)
         }
         play();
         CHECK(enabled == 1 && pa);
+        if (source == QR_RENDER_WAKE_CACHE) CHECK(!device.clip.data && !device.clip_samples);
         for (int i = 0; i < QR_RENDER_SOURCES; ++i)
             CHECK(device.stats.rendered[i] == ((i == source || (source == QR_RENDER_SOURCES && i == QR_RENDER_CLOUD)) ? 2u : 0u));
         if (source == QR_RENDER_INTERRUPT_ADPCM || source == QR_RENDER_FALLBACK_TONE) {
@@ -151,8 +151,8 @@ static void sources(void)
         } else {
             CHECK(device.timing.wake_us && device.timing.wake_cached == (source == QR_RENDER_WAKE_CACHE));
         }
-        if (source == QR_RENDER_FALLBACK_TONE) CHECK(output[1][4] == 358);
-        else CHECK(abs(output[1][0] - 3500) <= 1);
+        if (source == QR_RENDER_FALLBACK_TONE) CHECK(output[1][4] == 532);
+        else CHECK(abs(output[1][0] - 4715) <= 1);
     }
 }
 
@@ -168,13 +168,13 @@ static void transitions(void)
         CHECK(enabled == 2 && disabled == 1 && pa);
         CHECK(off_at == 3 + DRAIN_BLOCKS && on_at == off_at + 1);
         CHECK(device.far_until == qr_mic_echo_until(1000000 + (3 + DRAIN_BLOCKS) * 16000, 0, CONFIG_QR_AEC_DELAY_MS));
-        CHECK(output[1][0] == 3500);
-        CHECK(output[2][0] > 3480 && output[2][N - 1] == 0);
+        CHECK(output[1][0] == 4715);
+        CHECK(output[2][0] == 4698 && output[2][N - 1] == 0);
         for (int j = 1; j < N; ++j)
-            CHECK(output[2][j] <= output[2][j - 1] && output[2][j - 1] - output[2][j] <= 14);
+            CHECK(output[2][j] <= output[2][j - 1] && output[2][j - 1] - output[2][j] <= 19);
         for (unsigned i = 3; i < 3 + DRAIN_BLOCKS; ++i)
             for (int j = 0; j < N; ++j) CHECK(!output[i][j]);
-        CHECK(output[3 + DRAIN_BLOCKS][0] < 20 && output[3 + DRAIN_BLOCKS][N - 1] == 3500);
+        CHECK(output[3 + DRAIN_BLOCKS][0] < 20 && output[3 + DRAIN_BLOCKS][N - 1] == 4715);
     }
     reset(3);
     volume.muted = true;
@@ -208,7 +208,7 @@ static void mute_races(void)
     mute_after = 2;
     play();
     CHECK(enabled == 1 && disabled == 1 && !pa && off_at == 3 + DRAIN_BLOCKS);
-    CHECK(output[2][0] > 3480 && output[2][N - 1] == 0);
+    CHECK(output[2][0] == 4698 && output[2][N - 1] == 0);
     for (unsigned i = 3; i < writes; ++i)
         for (int j = 0; j < N; ++j) CHECK(!output[i][j]);
     CHECK(device.stats.rendered[QR_RENDER_CLOUD] == 3);
@@ -224,7 +224,7 @@ static void mute_races(void)
     CHECK(enabled == 1 && on_at == 2 + DRAIN_BLOCKS && !disabled);
     for (unsigned i = 1; i < 1 + DRAIN_BLOCKS; ++i)
         for (int j = 0; j < N; ++j) CHECK(!output[i][j]);
-    CHECK(output[1 + DRAIN_BLOCKS][N - 1] == -2800);
+    CHECK(output[1 + DRAIN_BLOCKS][N - 1] == -3858);
 
     // A failed or revoked fade must enter the hard stop path immediately.
     for (int fail = 0; fail < 2; ++fail) {
@@ -234,7 +234,7 @@ static void mute_races(void)
         if (fail) fail_at = 3;
         else interrupt_at = 3;
         play();
-        CHECK(output[2][0] > 3480 && output[2][N - 1] == 0);
+        CHECK(output[2][0] == 4698 && output[2][N - 1] == 0);
         CHECK(!pa && enabled == 1 && disabled == 1 && off_at == 3);
         CHECK(device.mute_blocks == DRAIN_BLOCKS && device.playback_epoch == 1);
         CHECK(device.ref.count == REFERENCE_DELAY && device.stats.rendered[QR_RENDER_CLOUD] == 2);
@@ -293,7 +293,7 @@ static void edges(void)
     fill_cloud(QR_NATIVE_RATE, 10000);
     mute_at = 1;
     play();
-    CHECK(!enabled && !pa && output[0][N - 1] == 3500);
+    CHECK(!enabled && !pa && output[0][N - 1] == 4715);
     CHECK(!output[1][N - 1] && !output[2][N - 1]);
 
     reset(2);
@@ -301,8 +301,81 @@ static void edges(void)
     device.cue_kind = QR_ACK_WAKE;
     volume.level = 50;
     play();
-    CHECK(output[1][4] == 179 && device.stats.rendered[QR_RENDER_FALLBACK_TONE] == 2);
+    CHECK(output[1][4] == 266 && device.stats.rendered[QR_RENDER_FALLBACK_TONE] == 2);
     CHECK(!device.timing.cue_us && !device.timing.interrupt_cached);
+}
+
+static void switch_voice(void)
+{
+    // RX prepares a new voice only after the old clip is released. The
+    // previous frame must already have been copied out of the PSRAM bank.
+    reset(2);
+    qr_profile_t profile;
+    qr_profile_defaults(&profile);
+    qr_cache_init("Momo");
+    CHECK(qr_cache_prepare(&profile));
+    for (int i = 0; i < ACK_BLOCKS * N; ++i) queue[i] = 12000;
+    CHECK(qr_cache_put(queue, ACK_BLOCKS * N, QR_NATIVE_RATE));
+    xSemaphoreTake(device.lock, portMAX_DELAY);
+    select_clip_locked(&device);
+    device.cue_remaining = device.clip_samples;
+    xSemaphoreGive(device.lock);
+    playback_t p = {0};
+    CHECK(prepare_playback(&device, &p) && p.cached && device.clip.data);
+    xSemaphoreTake(device.lock, portMAX_DELAY);
+    interrupt_locked(&device, 0);
+    xSemaphoreGive(device.lock);
+    CHECK(!device.clip.data && !device.clip_samples && !device.cue_remaining);
+    char name[] = "Cici";
+    qr_audio_set_voice(&device, name);
+    qr_cache_init(name);
+    strcpy(name, "Tina");
+    CHECK(!strcmp(device.voice, "Cici") && device.interrupt_samples == ACK_BLOCKS * N);
+    qr_cache_clip_t clip;
+    CHECK(qr_cache_prepare(&profile) && !qr_cache_pick(&clip));
+    for (int i = 0; i < N; ++i) CHECK(native[i] == 12000);
+
+    // Give the new voice a distinct polarity, then render it through I2S.
+    for (int i = 0; i < N; ++i) native[i] = -10000;
+    for (int i = ACK_BLOCKS; i < 2 * ACK_BLOCKS; ++i)
+        qr_adpcm_encode(ack + 10 + i * QR_ADPCM_BLOCK, native, N);
+    device.mute_blocks = 0;
+    device.ref.count = 0;
+    device.cue_kind = QR_ACK_INTERRUPT;
+    device.cue_remaining = device.interrupt_samples;
+    play();
+    CHECK(output[1][0] == -4715 && device.stats.rendered[QR_RENDER_INTERRUPT_ADPCM] == 2);
+}
+
+static void compression(void)
+{
+    // Sweep every symmetric input pair. No inversion or hard saturation,
+    // even immediately below the unchanged peak limit.
+    qr_render_t r = {.level = 3500};
+    int prev = 0;
+    for (int base = 0; base < 32768; base += N / 2) {
+        for (int i = 0; i < N; i += 2) {
+            native[i] = base + i / 2;
+            native[i + 1] = -native[i];
+        }
+        CHECK(qr_render_final(&r, 100, native, stereo));
+        for (int i = 0; i < N; i += 2) {
+            CHECK(native[i] == -native[i + 1] && native[i] >= prev && native[i] <= 11468);
+            prev = native[i];
+        }
+    }
+    CHECK(prev == 11468 && native[N - 32] < prev);
+    r = (qr_render_t){0};
+    prev = 0;
+    for (unsigned v = 0; v <= 100; ++v) {
+        for (int i = 0; i < N; ++i) native[i] = 10000;
+        CHECK(qr_render_final(&r, v, native, stereo) == (v != 0));
+        for (int i = 0; i < N; ++i) {
+            CHECK(native[i] >= prev && native[i] - prev <= 2);
+            prev = native[i];
+        }
+        CHECK(prev == (int)(471590 * v / 10000));
+    }
 }
 
 static void ramps(void)
@@ -328,6 +401,8 @@ int main(void)
     transitions();
     mute_races();
     edges();
+    switch_voice();
+    compression();
     ramps();
     printf("audio4: %u/%u checks PASS\n", checks, checks);
     return 0;

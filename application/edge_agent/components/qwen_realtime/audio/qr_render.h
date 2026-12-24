@@ -23,8 +23,8 @@ typedef struct {
 // owner clears level before a forced stop or a discontinuous source change.
 static inline bool qr_render_final(qr_render_t *r, unsigned percent, int16_t *mono, int16_t *stereo)
 {
-    // At the fixed -2 dB DAC setting the validated full-scale setting is 35%.
-    // Interpolate in basis points. |PCM16| * 3500 fits in signed 32 bits.
+    // At the fixed -2 dB DAC setting keep the original full-scale peak.
+    // Apply the volume ramp after compression, including a fade to mute.
     enum {
         CEILING = CONFIG_QR_PLAYBACK_GAIN_PERCENT < 35 ? CONFIG_QR_PLAYBACK_GAIN_PERCENT : 35,
         PEAK = INT16_MAX * CEILING / 100
@@ -34,7 +34,13 @@ static inline bool qr_render_final(qr_render_t *r, unsigned percent, int16_t *mo
     bool nonzero = false;
     for (int i = 0; i < QR_NATIVE_BLOCK; ++i) {
         int gain = from + (target - from) * (i + 1) / QR_NATIVE_BLOCK;
-        int32_t sample = (int32_t)mono[i] * gain / 10000;
+        // Soft knee y = x + x(1 - |x|)/2 for normalized PCM. Slope falls
+        // from 1.5 to 0.5, with no boost at full scale. The product is
+        // bounded by 2^28 and signed division keeps the rounding symmetric.
+        int32_t x = mono[i];
+        int32_t magnitude = x < 0 ? -x : x;
+        int32_t shaped = x + x * (32768 - magnitude) / 65536;
+        int32_t sample = shaped * gain / 10000;
         if (sample > PEAK) sample = PEAK;
         if (sample < -PEAK) sample = -PEAK;
         nonzero |= sample != 0;

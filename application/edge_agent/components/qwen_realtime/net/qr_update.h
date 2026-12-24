@@ -8,6 +8,20 @@
 #include "qr_skills.h"
 #endif
 
+// These bounded excerpts never form part of the persistent profile.
+typedef struct {
+    char user[121];
+    char reply[193];
+} qr_exchange_t;
+
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+enum { QR_HISTORY_TURNS = 3 };
+typedef struct {
+    const qr_exchange_t *turns;
+    size_t count;
+} qr_history_t;
+#endif
+
 // Outbound session.update messages. The caller owns the buffer and supplies
 // any validated profile snapshot. No storage or session state is accessed.
 
@@ -24,7 +38,11 @@ bool qr_session_update_context(
 #endif
                                char *dst, size_t cap, const char *model, const char *voice, const char *vad,
                                const qr_profile_t *profile,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+                               qr_history_t history, bool manual);
+#else
                                const char *prior_user, const char *prior_reply, bool manual);
+#endif
 
 // Restore turn detection without sending instructions or tools a second time.
 bool qr_restore_vad(char *dst, size_t cap, const char *vad);

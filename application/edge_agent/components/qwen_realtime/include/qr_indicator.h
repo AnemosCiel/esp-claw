@@ -13,7 +13,7 @@ typedef enum {
 } qr_indicator_net_t;
 
 typedef enum {
-    QR_IND_IDLE, QR_IND_LISTENING, QR_IND_CONNECTING, QR_IND_SPEAKING
+    QR_IND_IDLE, QR_IND_LISTENING, QR_IND_CONNECTING, QR_IND_PROCESSING, QR_IND_SPEAKING
 } qr_indicator_voice_t;
 
 // Start once after engine_init. True confirms task creation, not optical output.

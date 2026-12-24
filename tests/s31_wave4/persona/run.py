@@ -17,7 +17,7 @@ CJSON = APP / "managed_components/espressif__cjson/cJSON"
 
 
 def verify(lines, legacy_checks):
-    active, guest, worst = [json.loads(line)["session"] for line in lines[:-1]]
+    active, guest, resumed, worst = [json.loads(line)["session"] for line in lines[:-1]]
     checks = int(lines[-1]) + legacy_checks
 
     def check(ok):
@@ -33,6 +33,17 @@ def verify(lines, legacy_checks):
     check(set(tools(active)) == basic | {"memory_manage"})
     check(set(tools(guest)) == basic and "访客模式" in guest["instructions"])
     check("memory_manage" not in guest["instructions"] and "replace_ids" not in guest["instructions"])
+    for session in (active, guest, resumed, worst):
+        end = [item["function"] for item in session["tools"] if item["function"]["name"] == "end_conversation"]
+        check(len(end) == 1 and end[0]["parameters"] == {"type": "object", "properties": {}})
+        for term in ("晚安", "拜拜", "先去忙了", "先聊到这", "回见", "关机", "休眠", "休息吧", "退下", "闭嘴",
+                     "安静", "别说了", "不用你了", "没叫你", "叫错了", "不是叫你", "误唤醒了", "直接调用",
+                     "不追问", "不辩解", "不断电", "不关灯", "等一下", "暂停", "我要睡了给我讲个故事",
+                     "否定", "转述", "讨论他人", "询问词义", "不调用"):
+            check(term in session["instructions"] and term in end[0]["description"])
+        check("千问大小姐" in session["instructions"] and "自称“我”" in session["instructions"])
+    turns = json.loads(resumed["instructions"].split("当前对话背景：", 1)[1])["本次唤醒内已结束的对话节选"]
+    check(turns == [{"用户": f"{i}:" + "中" * 39, "助手": f"{i}:" + "中" * 63} for i in (1, 2, 3)])
     check(len(tools(worst)) == 16)
     check(len(json.dumps(worst["tools"], ensure_ascii=False, separators=(",", ":")).encode()) == 8192)
     for session in (active, worst):

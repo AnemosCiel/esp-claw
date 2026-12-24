@@ -135,6 +135,7 @@ export type QwenSettings = {
   model: string;
   voice: string;
   vad_mode: 'semantic_vad' | 'server_vad';
+  idle_seconds?: number;
 };
 
 export type QwenDiagnostics = {
@@ -159,6 +160,12 @@ export type QwenDiagnostics = {
 export type QwenResponse = QwenSettings & {
   recovery_required: boolean;
   diagnostics?: QwenDiagnostics;
+  running_voice?: string;
+  running_vad_mode?: QwenSettings['vad_mode'] | '';
+  running_idle_seconds?: number;
+  restart_required?: boolean;
+  wake_pending?: boolean;
+  persona_pending?: boolean;
 };
 
 export type HeapInfo = {
@@ -266,10 +273,19 @@ export function fetchStatus(signal?: AbortSignal) {
   return request<StatusInfo>('/api/status', { signal }, 'Failed to load status');
 }
 
-function qwenEndpoint(path: '/api/qwen-realtime' | '/api/qwen-wifi' | '/api/qwen-wifi/scan' | '/api/qwen/profile' | '/api/qwen/volume' = '/api/qwen-realtime') {
+function qwenEndpoint(path: '/api/qwen-realtime' | '/api/qwen-wifi' | '/api/qwen-wifi/scan' | '/api/qwen/profile' | '/api/qwen/volume' | '/api/qwen/test-connection' = '/api/qwen-realtime') {
   if (window.location.protocol !== 'https:') throw new Error('Qwen settings require HTTPS');
   // Resolve against the device origin, independent of the page's base URL.
   return window.location.origin + path;
+}
+
+// Never send a saved key mask or pass an untrusted response to the shared error renderer.
+export function testQwenConnection(signal: AbortSignal, draft?: Pick<QwenSettings, 'ws_url' | 'api_key'>) {
+  return fetch(qwenEndpoint('/api/qwen/test-connection'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(draft ? { ws_url: draft.ws_url, api_key: draft.api_key } : {}),
+    cache: 'no-store', redirect: 'error', signal,
+  });
 }
 
 const memoryBytes = import.meta.env.MODE === 'realtime' ? 128 : 96;
