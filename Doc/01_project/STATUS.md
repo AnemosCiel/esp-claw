@@ -1,10 +1,10 @@
 # 项目状态
 
-2026-12-24（UTC+8）｜`feat/s31-voice-ux-sprint-a`｜Sprint A2 离线候选 `c90f9273` 已通过独立审查，净树 full 126/126、compat 19/19、frontend 12/12，均无跳过。尚未授权烧录。上次留档的现场板为 `d3ff060e`，三字唤醒“大小姐”，`ota_1` 序号 18，原 `ota_0` 序号 13。
+2026-12-24（UTC+8）｜`feat/s31-voice-ux-sprint-a`｜Sprint A2 专用版 `c90f9273` 已按老板与 PM 授权从 `ota_1` 启动。COM4 已释放。APP 与末扇区保留的 3,968 B、8 KiB `otadata` 逐字节回读通过。仅第二条选择记录序号 18 → 20，原版 `ota_0`（`94244d19`）和序号 13 保留。
 
-`d3ff060e` 首次 15.08 秒观察出现两次 ROM 启动及 crash/reset 标志，首次验收未通过，原因未知。后续被动观察有两条待机电平日志，两次只读 HTTPS 稳定，不能抵消首次失败。不得归因于尚未上板的 A2。
+首窗 23.05 秒仅一次 ROM 启动，无异常复位、crash 或 panic。ELF 匹配，MN7 三字“大小姐”与三个打断词、Wi-Fi、语音任务和问候预取正常。上次 `d3ff060e` 的重复启动未重现，根因未定。首窗未捕获待机电平，按要求停止并回报 PM，未发出 HTTPS 请求。电平与只读状态待核，实际自然道别和天气播报尚未测试。
 
-本轮未读取实板。详见 [A2 规格](../../openspec/changes/20261224-s31-farewell-and-weather/delta-spec.md)、[工时与验收](../../openspec/changes/20261224-s31-farewell-and-weather/tasks.md) 和 [产物、回退注意事项与统一试烧清单](../03_qa/bench/S31_voice_ux_sprint_a2.md)。
+独立审查 GO，净树 full 126/126、compat 19/19、frontend 12/12。详见 [A2 规格](../../openspec/changes/20261224-s31-farewell-and-weather/delta-spec.md)、[工时与验收](../../openspec/changes/20261224-s31-farewell-and-weather/tasks.md) 和 [隔离试烧、回读与现场待测项](../03_qa/bench/S31_voice_ux_sprint_a2.md)。
 
 ## Sprint A 与 A+ 历史试烧 `4cb72220`
 
