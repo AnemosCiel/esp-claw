@@ -16,11 +16,9 @@
 #define allocate(n) malloc(n)
 #endif
 
-enum { MAX_PCM = 32000 };
+enum { MAX_PCM = 48000 };
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-_Static_assert(MAX_PCM == 2 * QR_NATIVE_RATE, "two seconds of mono PCM16");
-#else
-_Static_assert(MAX_PCM % QR_ADPCM_FRAME == 0, "cache must hold complete IMA blocks");
+_Static_assert(MAX_PCM == 3 * QR_NATIVE_RATE, "three seconds of mono PCM16");
 #endif
 
 typedef struct {
@@ -33,7 +31,7 @@ typedef struct {
     int16_t data[MAX_PCM];
     char effective_voice[sizeof(((qr_config_t *)0)->custom_voice)];
 #else
-    uint8_t data[MAX_PCM / QR_ADPCM_FRAME * QR_ADPCM_BLOCK];
+    uint8_t data[(MAX_PCM + QR_ADPCM_FRAME - 1) / QR_ADPCM_FRAME * QR_ADPCM_BLOCK];
 #endif
 } qr_cache_bank_t;
 
@@ -101,7 +99,7 @@ bool qr_cache_prepare(const qr_profile_t *p)
 
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
 // Prime the FIR and overwrite its first ten delayed outputs. The remaining
-// inputs plus the zero tail yield (2 * count + 1) / 3 samples, at most 32000.
+// inputs plus the zero tail yield (2 * count + 1) / 3 samples, at most 48000.
 static size_t resample_cloud(const int16_t *pcm, size_t count)
 {
     enum { DELAY = (QR_FIR_TAPS - 1) / 2 };
@@ -116,7 +114,7 @@ static size_t resample_cloud(const int16_t *pcm, size_t count)
 
 bool qr_cache_put(const int16_t *pcm, size_t count, unsigned hz)
 {
-    if (!prepared || !pcm || !count || (hz != 16000 && hz != 24000) || count > 2 * hz) return false;
+    if (!prepared || !pcm || !count || (hz != 16000 && hz != 24000) || count > 3 * hz) return false;
     size_t start = 0, end = count;
     while (start < end && abs(pcm[start]) < 256) ++start;
     while (end > start && abs(pcm[end - 1]) < 256) --end;

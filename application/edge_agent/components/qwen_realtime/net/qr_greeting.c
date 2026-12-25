@@ -20,7 +20,7 @@ typedef struct {
     unsigned hz;
     size_t count;
     bool started, pcm_pending, audio_done, verified, complete;
-    int16_t pcm[48000];
+    int16_t pcm[72000];
 } qr_greeting_capture_t;
 
 static qr_greeting_capture_t *capture;
@@ -69,7 +69,7 @@ void qr_greeting_pcm(const int16_t *pcm, size_t samples)
 {
     qr_greeting_capture_t *r = capture;
     if (!r || r->complete) return;
-    if (!r->started || r->audio_done || !pcm || !samples || samples > 2 * r->hz - r->count) {
+    if (!r->started || r->audio_done || !pcm || !samples || samples > 3 * r->hz - r->count) {
         discard("pcm");
         return;
     }

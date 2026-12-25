@@ -52,8 +52,8 @@ static atomic_flag started = ATOMIC_FLAG_INIT;
 enum {
     IO_BYTES = 4096,
     HANDSHAKE_TIMEOUT_MS = 20000,
-    PREFETCH_TOTAL_MS = 6000,
-    PREFETCH_IO_MS = 1200,
+    PREFETCH_TOTAL_MS = 10000,
+    PREFETCH_IO_MS = 3500,
     PREFETCH_SEND_MS = 300,
     WAKE_TIMEOUT_MS = 6000,
     REFRESH_BIND_MS = 800, // Includes upload and commit. Normal mic FIFO is 1280 ms.
