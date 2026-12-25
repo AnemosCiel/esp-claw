@@ -13,3 +13,7 @@
 - 保留 sparse-checkout；不提交凭据或临时产物；S31 Web 前端由 PM 维护。
 - DATA 可写路径通过 `claw_paths` 或 Lua `storage.get_root_dir()` 获取，SYSTEM 只读。
 - Qwen 音频独占 I2C0、I2S0、ES8311 和 PA，严禁重复初始化或中断时钟。
+
+## 按需技能
+
+- 派活/快跑迭代：`pm-director-mode` · 实板实证：`rd-verify` · 核心新需求规格：`openspec-sdd` · 台架操作：`operate-mcu-bench`。
