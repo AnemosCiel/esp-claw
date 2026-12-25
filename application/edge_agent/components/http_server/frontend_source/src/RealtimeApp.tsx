@@ -182,7 +182,7 @@ export default function RealtimeApp() {
                     {voiceTabActive() ? 'VOICE DEFAULTS // LOCKED' : 'DEVICE LINK // ' + (window.location.protocol === 'https:' ? 'HTTPS' : 'HTTP')}
                   </span>
                   <span>
-                    {voiceTabActive() ? 'qwen3.8 · semantic_vad · 15s' : `IP: ${ip(appStatus()?.ip)}`}
+                    {voiceTabActive() ? 'qwen3.8 · server_vad · 15s' : `IP: ${ip(appStatus()?.ip)}`}
                   </span>
                   <span class="rh-sb-foot-sub">
                     {voiceTabActive()

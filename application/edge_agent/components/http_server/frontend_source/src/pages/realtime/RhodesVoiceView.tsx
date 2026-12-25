@@ -20,7 +20,7 @@ import { RhodesProfileCard } from './RhodesProfileCard';
 import { RhodesVoiceCards } from './RhodesVoiceCards';
 
 const LOCKED_MODEL = 'qwen3.8-omni-flash-realtime';
-const LOCKED_VAD: QwenSettings['vad_mode'] = 'semantic_vad';
+const LOCKED_VAD: QwenSettings['vad_mode'] = 'server_vad';
 const LOCKED_IDLE = 15;
 
 const realtimePath = '/api-ws/v1/realtime';
@@ -452,7 +452,7 @@ export const RhodesVoiceView: Component<{
 
         <div class="rh-hud-right">
           <span class="rh-defaults-chip">
-            {zh() ? '默认锁定：qwen3.8 · semantic_vad · 15s' : 'Locked: qwen3.8 · semantic_vad · 15s'}
+            {zh() ? '默认锁定：qwen3.8 · server_vad · 15s' : 'Locked: qwen3.8 · server_vad · 15s'}
           </span>
           <span
             class="qc-protocol rh-protocol-pill"

@@ -381,7 +381,7 @@ export const RhodesTasksView: Component<{
             </p>
             <div class="rh-task-box">
               <span>{zh() ? '当前策略（默认锁定）' : 'Locked defaults'}</span>
-              <strong>{voice()} · semantic_vad · 15s</strong>
+              <strong>{voice()} · server_vad · 15s</strong>
               <small>qwen3.8-omni-flash-realtime</small>
             </div>
             <a class="rh-task-link" href="#voice">
