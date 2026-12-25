@@ -69,6 +69,9 @@ export const validDefaultCity = (city: string) =>
   !/[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff:/?#\[\]@!$&*+;=%\\"<>]/u.test(city) &&
   new TextEncoder().encode(city.trim()).length <= 63;
 
+export const validAmapKey = (key: string) =>
+  key === '' || /^[A-Za-z0-9_-]{16,63}$/.test(key);
+
 const probeMessages = {
   ok: ['连接成功，已通过鉴权。', 'Connected and authenticated.'],
   busy: ['语音服务正忙，请在待机后重试。', 'Voice service is busy. Try again in standby.'],
@@ -124,10 +127,12 @@ export const RhodesVoiceView: Component<{
     voice: 'Momo',
     custom_voice: '',
     default_city: '',
+    amap_key: '',
     vad_mode: LOCKED_VAD,
     idle_seconds: LOCKED_IDLE,
   });
   const [clearKey, setClearKey] = createSignal(false);
+  const [clearAmapKey, setClearAmapKey] = createSignal(false);
   const [credOpen, setCredOpen] = createSignal(false);
   const [voiceMode, setVoiceMode] = createSignal<'builtin' | 'custom'>('builtin');
   const [lastCustomId, setLastCustomId] = createSignal('');
@@ -157,6 +162,7 @@ export const RhodesVoiceView: Component<{
     voice: selectable(res.voice) ? res.voice : 'Momo',
     custom_voice: res.custom_voice ?? '',
     default_city: res.default_city ?? '',
+    amap_key: '',
     vad_mode: LOCKED_VAD,
     idle_seconds: LOCKED_IDLE,
   });
@@ -176,7 +182,9 @@ export const RhodesVoiceView: Component<{
     const initial = draftFor(base);
     return (
       clearKey() ||
+      clearAmapKey() ||
       !!form.api_key ||
+      !!form.amap_key ||
       form.ws_url !== initial.ws_url ||
       form.voice !== initial.voice ||
       (form.custom_voice ?? '') !== (initial.custom_voice ?? '') ||
@@ -214,6 +222,7 @@ export const RhodesVoiceView: Component<{
         setVoiceMode('builtin');
       }
       setClearKey(false);
+      setClearAmapKey(false);
       setError('');
       // Auto-expand credentials drawer when not yet configured or recovery needed.
       if (!settings.api_key || !modelEndpoint(settings.ws_url) || settings.recovery_required) {
@@ -344,6 +353,7 @@ export const RhodesVoiceView: Component<{
     (voiceMode() === 'builtin' || (!!form.custom_voice && validCustomVoice(form.custom_voice))) &&
     validCustomVoice(form.custom_voice ?? '') &&
     validDefaultCity(form.default_city ?? '') &&
+    validAmapKey(clearAmapKey() ? '' : (form.amap_key ?? '')) &&
     !invalidAddress() &&
     !needsKey() &&
     (clearKey() || (!!endpoint() && !!(form.api_key || saved()?.api_key)));
@@ -383,10 +393,12 @@ export const RhodesVoiceView: Component<{
           voice: form.voice,
           custom_voice: form.custom_voice ?? '',
           default_city: trimmedCity,
+          amap_key: clearAmapKey() ? '' : (form.amap_key ?? ''),
           vad_mode: LOCKED_VAD,
           idle_seconds: LOCKED_IDLE,
         },
         clearKey(),
+        clearAmapKey(),
       );
       if (generation !== configGeneration()) return;
       if (
@@ -726,20 +738,70 @@ export const RhodesVoiceView: Component<{
                     <QwenVolume />
                   </Show>
 
-                  {/* 03 // Default Weather City (Optional single-line input) */}
+                  {/* 03 // AMap Weather Service (Key + Optional Default City) */}
                   <section class="qc-panel rh-card-cyan rh-weather-panel">
                     <div class="rh-panel-head">
                       <h2>
-                        <span>03 //</span> {zh() ? '默认天气城市（选填）' : 'Default Weather City'}
+                        <span>03 //</span> {zh() ? '天气服务（高德 Web 服务）' : 'Weather Service (AMap)'}
                       </h2>
-                      <span class="rh-badge-cyan">Open-Meteo</span>
+                      <span class="rh-badge-cyan">{zh() ? '高德天气' : 'AMap REST'}</span>
+                    </div>
+                    <div class="rh-key-row">
+                      <TextInput
+                        fieldClass="qc-entry"
+                        type="password"
+                        label={zh() ? '高德 Web 服务 Key' : 'AMap Web Service Key'}
+                        autocomplete="new-password"
+                        hint={
+                          saved()?.amap_key
+                            ? zh()
+                              ? '已保存并掩码保护，留空保持不变；下次唤醒免重启生效。'
+                              : 'Saved and masked. Leave blank to keep.'
+                            : zh()
+                              ? '在高德开放平台创建「Web服务」类型 Key 后填入此处。'
+                              : 'Enter an AMap Web Service Key.'
+                        }
+                        error={
+                          !clearAmapKey() &&
+                          !validAmapKey(form.amap_key ?? '') &&
+                          (zh() ? '请输入 16–63 位字母、数字、下划线或短横线。' : 'Use 16–63 ASCII key characters.')
+                        }
+                        disabled={clearAmapKey() || busy()}
+                        placeholder={clearAmapKey() ? '' : saved()?.amap_key || (zh() ? '填入高德 Web 服务 Key' : 'Paste AMap Key')}
+                        maxLength={63}
+                        value={form.amap_key ?? ''}
+                        onInput={(event) => {
+                          setForm('amap_key', event.currentTarget.value.trim());
+                          setSaveNotice('');
+                        }}
+                      />
+                      <Show when={saved()?.amap_key}>
+                        <Button
+                          class="qc-tool rh-clear-key-btn"
+                          size="xs"
+                          aria-pressed={clearAmapKey()}
+                          onClick={() => {
+                            setClearAmapKey((prev) => !prev);
+                            setForm('amap_key', '');
+                            setSaveNotice('');
+                          }}
+                        >
+                          {clearAmapKey()
+                            ? zh()
+                              ? '取消清除'
+                              : 'Keep key'
+                            : zh()
+                              ? '清除 Key'
+                              : 'Clear key'}
+                        </Button>
+                      </Show>
                     </div>
                     <TextArea
-                      label={zh() ? '默认天气城市（留空自动按 IP 定位）' : 'Default weather city (blank for IP location)'}
+                      label={zh() ? '默认天气城市（选填，留空按高德国内 IP 定位）' : 'Default weather city (blank for AMap IP)'}
                       rows={1}
                       style={{ 'min-height': 'auto' }}
                       autocomplete="off"
-                      placeholder={zh() ? '留空 · 自动按公网 IP 定位' : 'Blank · Auto IP geolocation'}
+                      placeholder={zh() ? '留空 · 自动按高德国内 IP 定位' : 'Blank · Auto AMap IP location'}
                       value={form.default_city ?? ''}
                       onInput={(event) => {
                         setForm('default_city', event.currentTarget.value);

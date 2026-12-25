@@ -136,6 +136,7 @@ export type QwenSettings = {
   voice: string;
   custom_voice?: string;
   default_city?: string;
+  amap_key?: string; // A mask on read; empty on write retains the stored key.
   vad_mode: 'semantic_vad' | 'server_vad';
   idle_seconds?: number;
 };
@@ -385,7 +386,7 @@ export function fetchQwenSettings() {
 }
 
 export function saveQwenSettings(
-  settings: QwenSettings, clearKey: boolean,
+  settings: QwenSettings, clearKey: boolean, clearAmapKey = false,
 ) {
   return request<QwenResponse>(
     qwenEndpoint(),
@@ -393,7 +394,7 @@ export function saveQwenSettings(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        ...settings, clear_api_key: clearKey,
+        ...settings, clear_api_key: clearKey, clear_amap_key: clearAmapKey,
       }),
       signal: AbortSignal.timeout(10000),
       redirect: 'error',
