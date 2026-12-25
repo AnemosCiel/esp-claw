@@ -15,9 +15,14 @@ const messages = {
   verifyFailed: ['已生效，回读失败。请重新读取。', 'Applied. Refresh to verify storage.'],
 };
 type Status = keyof typeof messages;
-const valid = (v: VolumeState) => v && Object.keys(v).length === 3 &&
-  Number.isInteger(v.level) && v.level >= 0 && v.level <= 100 &&
-  typeof v.muted === 'boolean' && typeof v.saved === 'boolean';
+const valid = (v: VolumeState) =>
+  v &&
+  Object.keys(v).length === 3 &&
+  Number.isInteger(v.level) &&
+  v.level >= 0 &&
+  v.level <= 100 &&
+  typeof v.muted === 'boolean' &&
+  typeof v.saved === 'boolean';
 
 export const QwenVolume: Component = () => {
   const generation = configGeneration();
@@ -32,7 +37,6 @@ export const QwenVolume: Component = () => {
   let disposed = false;
   const current = () => !disposed && generation === configGeneration() && deviceConnected();
 
-  // Keep one request in flight. During a drag, combine only explicitly edited fields.
   const takeQueued = () => {
     const update = queued;
     queued = undefined;
@@ -51,11 +55,15 @@ export const QwenVolume: Component = () => {
       const response = await requestVolume(controller.signal, update);
       if (!response.ok) throw new Error();
       const next: VolumeState = await response.json();
-      if (!valid(next) || controller.signal.aborted ||
+      if (
+        !valid(next) ||
+        controller.signal.aborted ||
         (update?.level !== undefined && next.level !== update.level) ||
-        (update?.muted !== undefined && next.muted !== update.muted)) throw new Error();
+        (update?.muted !== undefined && next.muted !== update.muted)
+      ) {
+        throw new Error();
+      }
       if (!current()) return;
-      // Do not snap the slider back to a previous position while the user is editing.
       setValue({ level: next.level, muted: next.muted, ...queued });
       if (queued) return;
       const changed = verify && (next.level !== verify.level || next.muted !== verify.muted);
@@ -67,8 +75,6 @@ export const QwenVolume: Component = () => {
         timer = window.setTimeout(() => void run(next, attempt + 1), 650 * (attempt + 1));
       }
     } catch {
-      // A failed write leaves its fields unknown. Do not silently label an unrelated
-      // queued edit as success. A superseded GET can safely yield to the next write.
       if (current() && (update || !queued)) {
         queued = undefined;
         setStatus(verify ? 'verifyFailed' : 'failed');
@@ -100,27 +106,60 @@ export const QwenVolume: Component = () => {
     pending?.abort();
   });
 
+  const pct = () => `${value().level ?? 0}%`;
+
   return (
-    <section class="qc-panel qc-volume" aria-labelledby="volume-title">
-      <div class="qc-row">
-        <h2 id="volume-title">{zh() ? '播放音量' : 'Playback volume'}</h2>
-        <strong>{value().level === undefined ? '—' : value().level + '%'}</strong>
+    <section
+      class="qc-panel qc-volume rh-card-gold rh-volume-panel"
+      aria-labelledby="volume-title"
+      style={{ '--vol-pct': pct() }}
+    >
+      <div class="qc-row rh-vol-head">
+        <div>
+          <h2 id="volume-title">
+            <span>02 //</span> {zh() ? '播放音量与静音' : 'Playback volume'}
+          </h2>
+          <p class="rh-vol-sub">
+            {zh() ? '末级软限幅 DRC · 静音 16ms 渐弱排空' : 'Soft-limiter DRC · 16ms fade mute'}
+          </p>
+        </div>
+        <strong class="rh-vol-num">{value().level === undefined ? '—' : value().level + '%'}</strong>
       </div>
-      <input type="range" min="0" max="100" step="1" aria-labelledby="volume-title"
-        aria-describedby="volume-status" disabled={!enabled()} value={value().level ?? 0}
-        onInput={(event) => change({ level: event.currentTarget.valueAsNumber })} />
-      <div class="qc-row">
-        <Button class="qc-tool" disabled={!enabled()} aria-label={zh() ? '静音' : 'Mute'}
+      <input
+        type="range"
+        min="0"
+        max="100"
+        step="1"
+        aria-labelledby="volume-title"
+        aria-describedby="volume-status"
+        disabled={!enabled()}
+        value={value().level ?? 0}
+        onInput={(event) => change({ level: event.currentTarget.valueAsNumber })}
+      />
+      <div class="qc-row rh-vol-actions">
+        <Button
+          class="qc-tool"
+          disabled={!enabled()}
+          aria-label={zh() ? '静音' : 'Mute'}
           aria-pressed={value().muted}
-          onClick={() => change({ muted: !value().muted })}>
-          {zh() ? '静音' : 'Mute'} · {value().muted === undefined ? '—' :
-            value().muted ? (zh() ? '开' : 'On') : (zh() ? '关' : 'Off')}
+          onClick={() => change({ muted: !value().muted })}
+        >
+          {zh() ? '静音' : 'Mute'} ·{' '}
+          {value().muted === undefined ? '—' : value().muted ? (zh() ? '开' : 'On') : zh() ? '关' : 'Off'}
         </Button>
-        <Button class="qc-tool" disabled={working() || status() === 'applying'}
-          onClick={() => void run()}>{zh() ? '重新读取' : 'Refresh'}</Button>
+        <Button class="qc-tool" disabled={working() || status() === 'applying'} onClick={() => void run()}>
+          {zh() ? '重新读取' : 'Refresh'}
+        </Button>
       </div>
-      <p id="volume-status" role="status" class="qc-note"
-        classList={{ 'qc-warning': ['failed', 'verifyFailed', 'unsaved', 'changed'].includes(status()) }}>
+      <p
+        id="volume-status"
+        role="status"
+        class="qc-note"
+        classList={{
+          'qc-connected': status() === 'saved',
+          'qc-warning': ['failed', 'verifyFailed', 'unsaved', 'changed'].includes(status()),
+        }}
+      >
         {messages[status()][zh() ? 0 : 1]}
       </p>
     </section>
