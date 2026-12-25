@@ -5,14 +5,14 @@
 ## 研发准则（老板明确指示）
 
 - **只做当前 ESP32-S31 专用版主线**：过时代码直接删除，过时功能直接放弃，一切以当前为准；不再维护 `compat` 旧兼容版、旧网页或旧版 NVS/配置回退保护。
-- **快速验证、快速迭代**：日常开发默认增量编译 + 开启 `ccache`，只编 S31 专用版、只跑受影响的 1–2 组核心单测，禁止过度设计与防御性包装（目标 3–10 分钟闭环）；仅在合入主干/正式发版前跑一次全量门禁。
-- **分工红线**：S31 Web 前端由 PM 维护；总监及研发聚焦固件、Lua 技能与测试，遵守对应 Skill 流程。
+- **研发阶段不写、不跑单元测试**：测试代码已全面清理，研发阶段以**增量编译通过 + 实板实测**为唯一快速闭环，禁止过度设计与防御性包装（目标 1–5 分钟闭环）。
+- **快速验证、快速迭代**：默认复用增量构建目录并开启 `ccache`，只编 S31 专用版；遵守对应 Skill 流程。
+- **分工红线**：S31 Web 前端由 PM 维护；总监及研发聚焦固件与 Lua 技能。
 
 ## 命令
 
-- 日常快跑：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode fast`（或直接增量 `idf.py build` + 定向单测）。
-- 仅发版/合主干前全量：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode full`；结果见 `.ci/last-report.json`。
-- 专用网页：在 `application/edge_agent/components/http_server/frontend_source/` 使用 `pnpm typecheck`、`pnpm build:realtime`、`pnpm test:realtime`。
+- 快速编译固件：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -Mode fast`（增量 `idf.py build` + `ccache`，无单元测试）。
+- 专用网页：在 `application/edge_agent/components/http_server/frontend_source/` 使用 `pnpm typecheck`、`pnpm build:realtime`。
 
 ## 硬约束
 

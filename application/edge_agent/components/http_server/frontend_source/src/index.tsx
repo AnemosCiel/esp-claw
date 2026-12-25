@@ -2,7 +2,7 @@
 import { render } from 'solid-js/web';
 import './index.css';
 
-import App from './App';
+import App from './RealtimeApp';
 import { installUnsavedGuard } from './state/dirty';
 
 const root = document.getElementById('root');
