@@ -11,6 +11,7 @@ typedef struct {
     esp_timer_handle_t handle;
     atomic_bool fired;
     int64_t due_us;
+    int duration_sec;
     char label[QR_TIMER_LABEL_BYTES + 1];
 } slot_t;
 
@@ -47,6 +48,7 @@ int qr_timer_set(int seconds, const char *label)
             break;
         }
         s->due_us = deadline;
+        s->duration_sec = seconds;
         strcpy(s->label, label);
         id = i + 1;
         break;
@@ -89,18 +91,22 @@ int qr_timer_cancel(int id)
     return count;
 }
 
-void qr_timer_poll(qr_audio_handle_t audio)
+bool qr_timer_poll(qr_audio_handle_t audio, qr_timer_info_t *fired)
 {
     for (int i = 0; i < QR_TIMER_COUNT; ++i) {
         slot_t *s = &slots[i];
         if (!atomic_load(&s->fired)) continue;
         xSemaphoreTake(lock, portMAX_DELAY);
         // Leave the alarm pending while a reply or a previous ring drains.
-        if (atomic_load(&s->fired) && qr_audio_alarm(audio)) {
+        bool play = atomic_load(&s->fired) && qr_audio_alarm(audio);
+        if (play) {
+            *fired = (qr_timer_info_t){.id = i + 1, .seconds = s->duration_sec};
+            strcpy(fired->label, s->label);
             atomic_store(&s->fired, false);
             s->due_us = 0;
         }
         xSemaphoreGive(lock);
-        break;
+        return play;
     }
+    return false;
 }

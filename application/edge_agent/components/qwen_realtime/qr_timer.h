@@ -15,4 +15,4 @@ void qr_timer_init(void);
 int qr_timer_set(int seconds, const char *label); // 1..3, 0 if full, -1 on error
 int qr_timer_list(qr_timer_info_t out[QR_TIMER_COUNT]);
 int qr_timer_cancel(int id); // 0 cancels all
-void qr_timer_poll(qr_audio_handle_t audio);
+bool qr_timer_poll(qr_audio_handle_t audio, qr_timer_info_t *fired);

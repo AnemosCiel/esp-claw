@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -92,11 +93,15 @@ typedef enum { WIRE_NONE, WIRE_UPDATE, WIRE_COMMIT, WIRE_CREATE,
 } wire_stage_t;
 typedef struct {
     enum { CTRL_UPDATE, CTRL_WAKE, CTRL_CREATE, CTRL_VAD, CTRL_CANCEL,
-           CTRL_FAREWELL,
+           CTRL_FAREWELL, CTRL_ALARM,
     } kind;
     unsigned generation;
-    uint32_t cancel_id;
-    int64_t deadline;
+    union {
+        uint32_t cancel_id;
+        int64_t deadline;
+        qr_timer_info_t alarm;
+        const char *vad_mode;
+    };
 } control_t;
 
 typedef struct {
@@ -160,6 +165,7 @@ typedef struct {
     int64_t prefetch_deadline_us;
     int64_t speech_end_us;
     bool keep_error;
+    qr_timer_info_t alarm_wake; // RX only, until the first proactive audio delta.
     atomic_bool wake_pending; // First attempt only, through the first greeting audio.
     bool greeting_turn; // Diagnostic only. Retained through response.done.
     int64_t wake_deadline_us;
@@ -436,6 +442,30 @@ static bool send_farewell(void *ctx, const char *text, size_t len, bool create)
     return send_text(n, text, len);
 }
 
+static bool send_alarm(net_t *n, const qr_timer_info_t *alarm)
+{
+    static const char prefix[] = "{\"type\":\"conversation.item.create\",\"item\":{"
+        "\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":";
+    static const char suffix[] = "}]}}";
+    char message[320];
+    int len = snprintf(message, sizeof(message),
+        "[系统定时提醒] 你刚才帮用户设置的倒计时（%d秒%s%s）时间到了。"
+        "请结合当前人设，用一句简短自然有温度的话主动提醒用户，不套模板、不调用工具。",
+        alarm->seconds, alarm->label[0] ? "，" : "", alarm->label);
+    char *frame = n->buf->append;
+    cJSON text = {.type = cJSON_String | cJSON_IsReference, .valuestring = message};
+    memcpy(frame, prefix, sizeof(prefix) - 1);
+    if (len <= 0 || len >= (int)sizeof(message) ||
+        !cJSON_PrintPreallocated(&text, frame + sizeof(prefix) - 1,
+                                 sizeof(n->buf->append) - sizeof(prefix) - sizeof(suffix), false)) {
+        fail(n, NET_FRAME);
+        return false;
+    }
+    size_t used = strlen(frame);
+    memcpy(frame + used, suffix, sizeof(suffix));
+    return send_text(n, frame, used + sizeof(suffix) - 1);
+}
+
 static void transmit_control(net_t *n, const control_t *cmd)
 {
     char *scratch = n->buf->append;
@@ -451,6 +481,10 @@ static void transmit_control(net_t *n, const control_t *cmd)
     case CTRL_WAKE:
         upload_wake(n, cmd);
         break;
+    case CTRL_ALARM:
+        if (cmd->generation != atomic_load(&n->generation) || !send_alarm(n, &cmd->alarm)) break;
+        if (cmd->generation != atomic_load(&n->generation)) break;
+        // fall through
     case CTRL_CREATE: {
         static const char create[] = "{\"type\":\"response.create\"}";
         atomic_store(&n->wire, WIRE_CREATE);
@@ -458,7 +492,7 @@ static void transmit_control(net_t *n, const control_t *cmd)
         break;
     }
     case CTRL_VAD:
-        if (!qr_restore_vad(scratch, sizeof(n->buf->append), n->cfg->vad_mode)) {
+        if (!qr_restore_vad(scratch, sizeof(n->buf->append), cmd->vad_mode)) {
             fail(n, NET_FRAME);
         } else {
             send_text(n, scratch, strlen(scratch));
@@ -599,6 +633,19 @@ static void sync_followup(net_t *n, bool listening)
     atomic_store(&n->hold_uplink, s->followup.hold_uplink || qr_voice_holds(&n->voice));
 }
 
+static void request_alarm(net_t *n, const qr_timer_info_t *alarm)
+{
+    // A reminder is a reply, never a new spoken turn authorizing tools.
+    qr_session_t *s = &n->buf->session;
+    atomic_store(&n->hold_uplink, true);
+    s->followup = (qr_followup_t){.hold_uplink = true};
+    s->wait_for_speech = false;
+    s->awaiting_reply = true;
+    n->speech_end_us = 0;
+    qr_dialog_speech_end(&n->dialog, esp_timer_get_time());
+    enqueue(n, (control_t){.kind = CTRL_ALARM, .alarm = *alarm});
+}
+
 static void commit_wake(net_t *n)
 {
     n->wake_us.upload = esp_timer_get_time();
@@ -613,7 +660,7 @@ static void start_uplink(net_t *n, bool greeting)
     // Restore only turn detection. WS ordering puts this before all mic
     // appends, even if response.created precedes the second session.updated.
     if (n->wake_pending) {
-        if (!enqueue(n, (control_t){.kind = CTRL_VAD})) return;
+        if (!enqueue(n, (control_t){.kind = CTRL_VAD, .vad_mode = n->cfg->vad_mode})) return;
         n->wake_pending = greeting;
     }
     n->ready_us = esp_timer_get_time();
@@ -738,7 +785,14 @@ static void handle_packet(net_t *n, const packet_t *packet)
         if (n->wake_pending && qr_audio_wake_greeting(n->audio)) {
             commit_wake(n);
         } else {
-            // A cached greeting already answered the wake locally.
+            if (n->alarm_wake.id) {
+                // Release any Sophia probe that started while WSS was connecting.
+                qr_audio_wake_quiet(n->audio, true);
+                if (strcmp(n->cfg->vad_mode, "server_vad")) {
+                    enqueue(n, (control_t){.kind = CTRL_VAD, .vad_mode = "server_vad"});
+                }
+                request_alarm(n, &n->alarm_wake);
+            }
             start_uplink(n, false);
         }
         ESP_LOGI(TAG, "Session ready, 16000 Hz input / %u Hz output", session->output_hz);
@@ -800,6 +854,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
                          elapsed_ms(n->wake_us.confirmed, packet->arrival_us));
             }
             n->wake_pending = false;
+            n->alarm_wake.id = 0;
         }
         break;
     case QR_SPEECH_END:
@@ -931,8 +986,10 @@ static void poll_playback(net_t *n, int64_t arrival_us)
     }
     qr_persona_settle(&n->buf->persona, s, listening || tool_ready);
     if (listening && !arrival_us && !n->wake_pending && !s->speaking && !s->active &&
-        !s->voice_pending && !s->awaiting_reply && n->pending_tool == QR_IGNORE) {
-        qr_timer_poll(n->audio);
+        !s->voice_pending && !s->awaiting_reply && !s->user_turn && !s->tools_allowed &&
+        n->pending_tool == QR_IGNORE && !atomic_load(&n->pending_packets)) {
+        qr_timer_info_t fired;
+        if (qr_timer_poll(n->audio, &fired)) request_alarm(n, &fired);
     }
     if (tool_ready && n->pending_tool != QR_IGNORE && !atomic_load(&n->pending_packets)) {
         qr_action_t action = n->pending_tool;
@@ -1138,6 +1195,8 @@ static bool run_session(net_t *n)
     // for the first fault, but cannot update a completed or subsequent wake.
     net_fault_t fault = atomic_load(&n->fault);
     qr_diag_issue(qr_session_issue(fault, n->ready_us != 0, n->ended_by_tool));
+    // The local chime already delivered the alarm. Don't retry or hold a red fault.
+    if (n->alarm_wake.id) n->dialog.awake = false;
     if (n->dialog.awake && fault != NET_REPLY) {
         qr_status_set("error", reasons[fault]);
     }
@@ -1279,8 +1338,12 @@ static void rx_worker(void *arg)
         if (!n->keep_error) {
             qr_status_set("sleeping", "Say Sophia to start");
         }
+        n->alarm_wake.id = 0;
         while (!qr_audio_take_wake(n->audio, 125)) {
-            qr_timer_poll(n->audio);
+            if (qr_timer_poll(n->audio, &n->alarm_wake)) {
+                if (sta_up() && time(NULL) >= 1704067200) break;
+                n->alarm_wake.id = 0;
+            }
             if (b->history_until && esp_timer_get_time() >= b->history_until) clear_history(b);
             if (boot && sta_up() && time(NULL) >= 1704067200) {
                 boot = false;
@@ -1297,8 +1360,8 @@ static void rx_worker(void *arg)
         qr_indicator_voice(QR_IND_CONNECTING);
         bool idle_timeout = false;
         n->voice.reload_profile = false;
-        qr_audio_connecting(n->audio);
-        n->wake_pending = true;
+        n->wake_pending = !n->alarm_wake.id;
+        if (n->wake_pending) qr_audio_connecting(n->audio);
         n->wake_deadline_us = 0;
         qr_diag_wake();
         n->ended_by_tool = false;
@@ -1323,7 +1386,7 @@ static void rx_worker(void *arg)
         }
         if (n->buf->persona.loaded) qr_service_profile_applied(n->buf->persona.profile.revision);
         qr_cache_prepare(n->buf->persona.loaded ? &n->buf->persona.profile : NULL);
-        qr_audio_cache_ready(n->audio);
+        if (n->wake_pending) qr_audio_cache_ready(n->audio);
         qr_retry_t retry = {0};
         int64_t retry_at = 0;
         while (qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
@@ -1336,15 +1399,16 @@ static void rx_worker(void *arg)
                 qr_transport_expire(n->transport, NULL);
                 wake_failed(n);
                 qr_diag_issue(connected ? QR_ISSUE_CLOCK : QR_ISSUE_WIFI);
+                if (n->alarm_wake.id) break;
                 qr_status_set("standby", connected ? "Waiting for clock synchronization" : "Waiting for Wi-Fi");
                 retry_at = esp_timer_get_time() + 1000000;
                 continue;
             }
             if (!qr_rx_pool_acquire(&n->rx_pool, allocate_rx)) {
-                n->keep_error = true;
+                n->keep_error = !n->alarm_wake.id;
                 n->dialog.awake = false;
                 qr_diag_issue(QR_ISSUE_LOCAL);
-                qr_status_set("error", "Insufficient contiguous PSRAM for audio reception. Wake again to retry");
+                if (n->keep_error) qr_status_set("error", "Insufficient contiguous PSRAM for audio reception. Wake again to retry");
                 ESP_LOGE(TAG, "RX pool needs %zuB PSRAM, largest block=%zuB", sizeof(qr_rx_pool_t),
                          heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
                 break;
@@ -1354,10 +1418,10 @@ static void rx_worker(void *arg)
                                     &n->buf->skills,
                                     n->cfg, n->buf->update,
                                     sizeof(n->buf->update), n->wake_pending)) {
-                n->keep_error = true;
+                n->keep_error = !n->alarm_wake.id;
                 n->dialog.awake = false;
                 qr_diag_issue(QR_ISSUE_LOCAL);
-                qr_status_set("error", "Cannot prepare session. Check the model and voice");
+                if (n->keep_error) qr_status_set("error", "Cannot prepare session. Check the model and voice");
                 break;
             }
             idle_timeout = run_session(n);

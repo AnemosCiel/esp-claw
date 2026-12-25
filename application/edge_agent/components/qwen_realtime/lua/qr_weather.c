@@ -16,12 +16,13 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #endif
 
-enum { BODY_LIMIT = 4096, HTTP_BLOCK = 512, QUERY_CAP = 320 };
+enum { BODY_LIMIT = 4096, HTTP_BLOCK = 1024, QUERY_CAP = 320 };
 typedef enum { GEOCODE, LOCATE_IP, FORECAST } endpoint_t;
 static const struct { const char *host, *path; } endpoints[] = {
     [GEOCODE] = { "geocoding-api.open-meteo.com", "/v1/search" },
@@ -36,6 +37,7 @@ static atomic_flag busy = ATOMIC_FLAG_INIT;
 typedef struct {
     atomic_uint refs;
     atomic_bool done, cancelled;
+    _Atomic(const char *) step;
     int64_t deadline;
     const char *error;
     qr_weather_result_t result;
@@ -168,6 +170,63 @@ static const char *location(weather_job_t *job, char *body, double *lat, double 
     return error;
 }
 
+// Approximate city centres in hundredths of a degree (latitude, longitude).
+static const struct { const char *name; int16_t lat, lon; } cities[] = {
+    {"北京", 3990, 11641}, {"上海", 3123, 12147}, {"广州", 2313, 11326},
+    {"深圳", 2254, 11406}, {"东莞", 2302, 11375}, {"佛山", 2302, 11312},
+    {"珠海", 2227, 11358}, {"惠州", 2311, 11442}, {"中山", 2252, 11339},
+    {"杭州", 3027, 12016}, {"南京", 3206, 11880}, {"苏州", 3130, 12059},
+    {"无锡", 3150, 12031}, {"宁波", 2987, 12155}, {"温州", 2799, 12070},
+    {"成都", 3057, 10407}, {"重庆", 2956, 10655}, {"武汉", 3059, 11431},
+    {"西安", 3434, 10894}, {"天津", 3908, 11720}, {"郑州", 3475, 11363},
+    {"长沙", 2823, 11294}, {"青岛", 3607, 12038}, {"济南", 3665, 11712},
+    {"厦门", 2448, 11809}, {"福州", 2607, 11930}, {"合肥", 3182, 11723},
+    {"沈阳", 4181, 12343}, {"大连", 3891, 12161}, {"哈尔滨", 4580, 12653},
+    {"长春", 4382, 12532}, {"昆明", 2488, 10283}, {"贵阳", 2665, 10663},
+    {"南宁", 2282, 10837}, {"海口", 2004, 11020}, {"兰州", 3606, 10383},
+    {"太原", 3787, 11255}, {"石家庄", 3804, 11451}, {"南昌", 2868, 11586},
+    {"乌鲁木齐", 4383, 8762}, {"拉萨", 2965, 9114}, {"呼和浩特", 4084, 11175},
+    {"香港", 2232, 11417}, {"澳门", 2220, 11354}, {"台北", 2503, 12157},
+};
+
+// Only the single weather worker touches the cache. An empty key means IP lookup.
+static const char *resolve(weather_job_t *job, char *body, double *lat, double *lon)
+{
+    static struct {
+        char key[64], city[64];
+        double lat, lon;
+        int64_t until;
+    } last;
+    char *city = job->result.city;
+    size_t len = strlen(city);
+    const size_t suffix = sizeof("市") - 1;
+    if (len >= suffix && !strcmp(city + len - suffix, "市")) len -= suffix;
+    for (size_t i = 0; i < sizeof(cities) / sizeof(cities[0]); ++i) {
+        if (strlen(cities[i].name) == len && !memcmp(cities[i].name, city, len)) {
+            *lat = cities[i].lat / 100.0;
+            *lon = cities[i].lon / 100.0;
+            return NULL;
+        }
+    }
+    if (esp_timer_get_time() < last.until && !strcmp(city, last.key)) {
+        strcpy(city, last.city);
+        *lat = last.lat;
+        *lon = last.lon;
+        return NULL;
+    }
+    char key[sizeof(job->result.city)];
+    strcpy(key, city);
+    const char *error = location(job, body, lat, lon);
+    if (!error) {
+        strcpy(last.key, key);
+        strcpy(last.city, city);
+        last.lat = *lat;
+        last.lon = *lon;
+        last.until = esp_timer_get_time() + 3600000000LL;
+    }
+    return error;
+}
+
 static bool weather_code(const cJSON *v)
 {
     return within(v, 0, 99) && v->valuedouble == v->valueint;
@@ -210,8 +269,9 @@ static bool forecast(const cJSON *root, qr_weather_result_t *out)
 static const char *query(weather_job_t *job, char *body)
 {
     double lat = 0, lon = 0;
-    const char *error = location(job, body, &lat, &lon);
+    const char *error = resolve(job, body, &lat, &lon);
     if (error) return error;
+    atomic_store(&job->step, "forecast");
     char params[QUERY_CAP];
     int n = snprintf(params, sizeof(params),
                      "latitude=%.5f&longitude=%.5f"
@@ -237,26 +297,35 @@ static void weather_worker(void *arg)
     vTaskDelete(NULL);
 }
 
+static const char *failure(const char *step, const char *error, int64_t start)
+{
+    ESP_LOGW("qr_weather", "step=%s error=%s elapsed_ms=%u", step, error,
+             (unsigned)((esp_timer_get_time() - start) / 1000));
+    return error;
+}
+
 const char *qr_weather_query(const char *city, const char *default_city,
                              bool (*current)(void *), void *ctx, qr_weather_result_t *out)
 {
     // Reserve two scheduler ticks for the waiting task to wake and return.
-    int64_t deadline = esp_timer_get_time() + 5000000 - 2 * portTICK_PERIOD_MS * 1000;
-    if (!out || !current || !current(ctx)) return "cancelled";
+    int64_t start = esp_timer_get_time();
+    int64_t deadline = start + 12000000 - 2 * portTICK_PERIOD_MS * 1000;
+    if (!out || !current || !current(ctx)) return failure("setup", "cancelled", start);
     char name[64];
-    if ((city && strlen(city) > 48) || !qr_city_normalize(city ? city : "", name)) return "invalid_city";
+    if ((city && strlen(city) > 48) || !qr_city_normalize(city ? city : "", name)) return failure("setup", "invalid_city", start);
     const char *source = "voice";
     if (!name[0]) {
-        if (!qr_city_normalize(default_city ? default_city : "", name)) return "invalid_city";
+        if (!qr_city_normalize(default_city ? default_city : "", name)) return failure("setup", "invalid_city", start);
         source = name[0] ? "default" : "ip";
     }
-    if (atomic_flag_test_and_set(&busy)) return "busy";
+    if (atomic_flag_test_and_set(&busy)) return failure("setup", "busy", start);
     weather_job_t *job = heap_caps_calloc(1, sizeof(*job), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!job) {
         atomic_flag_clear(&busy);
-        return "network";
+        return failure("setup", "network", start);
     }
     atomic_init(&job->refs, 2);
+    atomic_init(&job->step, name[0] ? "geocode" : "ip");
     atomic_init(&job->done, false);
     atomic_init(&job->cancelled, false);
     job->deadline = deadline;
@@ -265,7 +334,7 @@ const char *qr_weather_query(const char *city, const char *default_city,
     if (xTaskCreate(weather_worker, "qr_weather", 8192, job, 3, NULL) != pdPASS) {
         free(job);
         atomic_flag_clear(&busy);
-        return "network";
+        return failure("setup", "network", start);
     }
     const char *error;
     for (;;) {
@@ -285,6 +354,7 @@ const char *qr_weather_query(const char *city, const char *default_city,
         vTaskDelay(1);
     }
     atomic_store(&job->cancelled, true);
+    if (error) failure(atomic_load(&job->step), error, start);
     release(job);
     return error;
 }
