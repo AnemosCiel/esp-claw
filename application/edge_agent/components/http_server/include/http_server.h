@@ -16,6 +16,8 @@ extern "C" {
 
 typedef struct {
     bool wifi_connected;
+    char wifi_ssid[33];
+    bool wifi_has_password;
     const char *ip;
     bool ap_active;
     const char *ap_ssid;

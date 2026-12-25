@@ -40,7 +40,9 @@ static esp_err_t status_handler(httpd_req_t *req)
     if (!ctx->storage_readonly && httpd_get_global_transport_ctx(req->handle)) {
         qr_settings_status_t running;
         qr_service_settings(NULL, &running);
-        if (!cJSON_AddStringToObject(root, "qwen_voice", running.voice) ||
+        if (!cJSON_AddStringToObject(root, "wifi_ssid", status.wifi_ssid) ||
+            !cJSON_AddBoolToObject(root, "wifi_has_password", status.wifi_has_password) ||
+            !cJSON_AddStringToObject(root, "qwen_voice", running.voice) ||
             !cJSON_AddStringToObject(root, "qwen_custom_voice", running.custom_voice)) {
             cJSON_Delete(root);
             return httpd_resp_send_500(req);

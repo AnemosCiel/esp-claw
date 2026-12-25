@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+#include <string.h>
+
 #include "app_config.h"
 #include "captive_dns.h"
 #include "esp_board_manager_includes.h"
@@ -7,9 +9,11 @@
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
 #include "esp_system.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "http_server.h"
+#include "mbedtls/platform_util.h"
 #include "nvs_flash.h"
 #include "qwen_realtime.h"
 #include "realtime_control_platform.h"
@@ -107,6 +111,15 @@ static esp_err_t get_wifi_status(http_server_wifi_status_t *status)
         .ap_ip = wifi.ap_ip,
         .wifi_mode = wifi.mode,
     };
+    if (wifi.sta_connected) {
+        wifi_config_t config = {0};
+        if (esp_wifi_get_config(WIFI_IF_STA, &config) == ESP_OK) {
+            // A full 32-byte STA SSID has no terminator. The status buffer has one extra zero.
+            memcpy(status->wifi_ssid, config.sta.ssid, sizeof(config.sta.ssid));
+            status->wifi_has_password = config.sta.password[0] != 0;
+        }
+        mbedtls_platform_zeroize(&config, sizeof(config));
+    }
     return ESP_OK;
 }
 
