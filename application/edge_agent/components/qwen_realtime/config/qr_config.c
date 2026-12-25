@@ -16,7 +16,7 @@ void qr_config_defaults(qr_config_t *out)
     strcpy(out->ws_url, QR_DEFAULT_WS_URL);
     strcpy(out->model, QR_DEFAULT_MODEL);
     strcpy(out->voice, QR_DEFAULT_VOICE);
-    strcpy(out->vad_mode, "semantic_vad");
+    strcpy(out->vad_mode, "server_vad");
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     out->idle_seconds = 15;
 #endif
