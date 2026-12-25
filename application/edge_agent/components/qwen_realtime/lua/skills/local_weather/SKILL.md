@@ -18,4 +18,4 @@
 
 # 当地天气
 
-运行 `{CUR_SKILL_DIR}/scripts/main.lua`。城市优先采用用户指定值，其次为默认设置，最后才用出口 IP 估算。天气数据来自 Open-Meteo。
+运行 `{CUR_SKILL_DIR}/scripts/main.lua`。城市优先采用用户指定值，其次为默认设置，最后才用出口 IP 估算。天气数据来自高德 Web 服务，需在语音台配置高德 Key。

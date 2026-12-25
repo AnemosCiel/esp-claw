@@ -89,10 +89,17 @@ static bool add_runtime(cJSON *root, const qr_config_t *cfg)
 
 static esp_err_t send_settings(httpd_req_t *req, const qr_config_t *cfg, bool recovery_required)
 {
+    char amap_mask[9] = "";
+    size_t len = strlen(cfg->amap_key);
+    if (len >= 4) {
+        memcpy(amap_mask, "****", 4);
+        memcpy(amap_mask + 4, cfg->amap_key + len - 4, 4);
+    }
     cJSON *root = cJSON_CreateObject();
     if (!root || !cJSON_AddBoolToObject(root, "recovery_required", recovery_required) ||
         !cJSON_AddBoolToObject(root, "enabled", cfg->enabled) ||
         !cJSON_AddStringToObject(root, "api_key", qr_config_masked_key(cfg)) ||
+        !cJSON_AddStringToObject(root, "amap_key", amap_mask) ||
         !cJSON_AddStringToObject(root, "ws_url", cfg->ws_url) ||
         !cJSON_AddStringToObject(root, "model", cfg->model) ||
         !cJSON_AddStringToObject(root, "voice", cfg->voice) ||
@@ -120,6 +127,20 @@ static const char *parse_settings(cJSON *root, qr_config_t *next, const qr_confi
     cJSON *enabled = cJSON_GetObjectItemCaseSensitive(root, "enabled");
     cJSON *clear_key = cJSON_GetObjectItemCaseSensitive(root, "clear_api_key");
     int fields = 7;
+    const cJSON *clear_amap = cJSON_GetObjectItemCaseSensitive(root, "clear_amap_key");
+    if (clear_amap) {
+        if (!cJSON_IsBool(clear_amap)) return "Invalid AMap clear switch";
+        ++fields;
+    }
+    if (cJSON_GetObjectItemCaseSensitive(root, "amap_key")) {
+        if (!read_field(root, "amap_key", next->amap_key, sizeof(next->amap_key))) return "Invalid AMap key";
+        ++fields;
+    }
+    if (cJSON_IsTrue(clear_amap)) {
+        if (next->amap_key[0]) return "Cannot set and clear the AMap key together";
+    } else if (!next->amap_key[0]) {
+        strcpy(next->amap_key, saved->amap_key);
+    }
     if (cJSON_GetObjectItemCaseSensitive(root, "custom_voice")) {
         if (!read_field(root, "custom_voice", next->custom_voice, sizeof(next->custom_voice))) {
             return "Invalid custom voice ID";

@@ -56,6 +56,7 @@ void qr_voice_init(qr_voice_lane_t *lane, const atomic_int *fault, const atomic_
     lane->now_us = now_us;
     lane->persona = NULL;
     lane->default_city = NULL;
+    lane->amap_key = NULL;
     lane->reload_profile = false;
 }
 
@@ -264,6 +265,7 @@ qr_voice_state_t qr_voice_submit(qr_voice_lane_t *lane, qr_session_t *s,
     atomic_init(&job->revoked, false);
     voice_payload_t *p = job->payload;
     if (lane->default_city) strcpy(p->access.default_city, lane->default_city);
+    if (lane->amap_key) strcpy(p->access.amap_key, lane->amap_key);
     p->access.current = skill_current;
     p->access.ctx = job;
     for (unsigned i = 0; i < p->batch.count; ++i) {

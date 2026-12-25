@@ -312,6 +312,12 @@ static int wake_guard(lua_State *L)
     return 1;
 }
 
+static void put_string(lua_State *L, const char *key, const char *value)
+{
+    lua_pushstring(L, value);
+    lua_setfield(L, -2, key);
+}
+
 static int weather(lua_State *L)
 {
     run_t *r = context(L);
@@ -327,7 +333,8 @@ static int weather(lua_State *L)
     // Suspend only the script's wall clock while the bounded network call
     // owns the wait. The instruction budget and original epoch never reset.
     int64_t start = now_us();
-    const char *error = qr_weather_query(city, r->access->default_city, weather_current, r, &w);
+    const char *error = qr_weather_query(city, r->access->default_city, r->access->amap_key,
+                                         weather_current, r, &w);
     r->deadline += now_us() - start;
     if (cancelled(r)) return fail(L, "cancelled");
     if (error) {
@@ -336,20 +343,19 @@ static int weather(lua_State *L)
         return 2;
     }
     lua_createtable(L, 0, 9);
-    lua_pushstring(L, w.city);
-    lua_setfield(L, -2, "city");
-    lua_pushstring(L, w.source);
-    lua_setfield(L, -2, "source");
+    put_string(L, "city", w.city);
+    put_string(L, "source", w.source);
+    put_string(L, "weather", w.weather);
     put_integer(L, "temperature", w.temperature);
-    put_integer(L, "apparent", w.apparent);
     put_integer(L, "humidity", w.humidity);
-    put_integer(L, "wind", w.wind);
-    put_integer(L, "code", w.code);
+    put_string(L, "winddirection", w.winddirection);
+    put_string(L, "windpower", w.windpower);
     for (int i = 0; i < 2; ++i) {
-        lua_createtable(L, 0, 3);
-        put_integer(L, "high", w.days[i].high);
-        put_integer(L, "low", w.days[i].low);
-        put_integer(L, "code", w.days[i].code);
+        lua_createtable(L, 0, 4);
+        put_string(L, "dayweather", w.days[i].dayweather);
+        put_string(L, "nightweather", w.days[i].nightweather);
+        put_integer(L, "daytemp", w.days[i].daytemp);
+        put_integer(L, "nighttemp", w.days[i].nighttemp);
         lua_setfield(L, -2, i ? "tomorrow" : "today");
     }
     return 1;

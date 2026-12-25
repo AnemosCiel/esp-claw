@@ -35,6 +35,7 @@ const char *qr_lua_run_bundle(const skill_view_t *view, const qr_lua_arg_t *args
                               size_t count, qr_lua_result_t *out);
 typedef struct qr_skill_access {
     char default_city[64];
+    char amap_key[64]; // Native weather client only, never pushed to Lua.
     bool (*current)(void *);
     void *ctx;
     const skill_view_t *strict_view; // Borrowed from the retained job snapshot until resume.

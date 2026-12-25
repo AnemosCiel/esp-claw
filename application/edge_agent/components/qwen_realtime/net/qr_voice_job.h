@@ -15,6 +15,7 @@ typedef struct {
     int64_t (*now_us)(void);
     qr_persona_t *persona; // RX only. Never borrowed by a cancelled worker.
     const char *default_city; // RX wake snapshot. Copied into each retained job.
+    const char *amap_key;
     bool reload_profile;
 } qr_voice_lane_t;
 

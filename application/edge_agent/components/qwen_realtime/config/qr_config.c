@@ -180,6 +180,12 @@ static const char *validate_fields(const qr_config_t *cfg)
     if (cfg->api_key[0] && !valid_token(cfg->api_key, sizeof(cfg->api_key))) {
         return "Invalid API key";
     }
+    size_t len = strnlen(cfg->amap_key, sizeof(cfg->amap_key));
+    if (len && (len < 16 || len == sizeof(cfg->amap_key))) return "Invalid AMap key";
+    for (size_t i = 0; i < len; ++i) {
+        char c = cfg->amap_key[i];
+        if (!alphanumeric(c) && c != '-' && c != '_') return "Invalid AMap key";
+    }
     if (!valid_token(cfg->model, sizeof(cfg->model)) || !valid_token(cfg->voice, sizeof(cfg->voice))) {
         return "Invalid model or voice";
     }

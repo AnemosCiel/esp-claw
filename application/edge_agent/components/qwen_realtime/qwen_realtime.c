@@ -290,6 +290,7 @@ void qr_service_settings(const qr_config_t *saved, qr_settings_status_t *out)
     *out = (qr_settings_status_t){0};
     portENTER_CRITICAL(&s_service.lock);
     const qr_config_t *running = s_service.config;
+    bool amap_pending = running && saved && strcmp(saved->amap_key, running->amap_key);
     if (running) {
         strlcpy(out->voice, running->voice, sizeof(out->voice));
         strlcpy(out->default_city, running->default_city, sizeof(out->default_city));
@@ -300,18 +301,18 @@ void qr_service_settings(const qr_config_t *saved, qr_settings_status_t *out)
     }
     portEXIT_CRITICAL(&s_service.lock);
     if (!saved) return;
-    out->wake_pending = running && (out->persona_pending || strcmp(saved->voice, out->voice) ||
+    out->wake_pending = running && (amap_pending || out->persona_pending || strcmp(saved->voice, out->voice) ||
                                    strcmp(saved->default_city, out->default_city) ||
                                    strcmp(saved->custom_voice, out->custom_voice) ||
                                    strcmp(saved->vad_mode, out->vad_mode) ||
                                    saved->idle_seconds != out->idle_seconds);
-    // Credential fields and the service lifetime never change after boot.
+    // Qwen credentials and the service lifetime never change after boot.
     out->restart_required = running ? !saved->enabled || strcmp(saved->api_key, running->api_key) ||
                                       strcmp(saved->ws_url, running->ws_url) : saved->enabled;
 }
 
 // RX owns the mutable subset. No NVS I/O under the status lock and no
-// endpoint or key adoption, even if an HTTPS save changed both at once.
+// Qwen endpoint or Qwen key adoption, even if an HTTPS save changed both at once.
 void qr_service_apply_wake(void)
 {
     qr_config_t *saved = malloc(sizeof(*saved));
@@ -321,6 +322,7 @@ void qr_service_apply_wake(void)
         qr_config_t *running = s_service.worker_config;
         if (running) {
             strcpy(running->voice, saved->voice);
+            memcpy(running->amap_key, saved->amap_key, sizeof(running->amap_key));
             memcpy(running->default_city, saved->default_city, sizeof(running->default_city));
             strcpy(running->custom_voice, saved->custom_voice);
             strcpy(running->vad_mode, saved->vad_mode);

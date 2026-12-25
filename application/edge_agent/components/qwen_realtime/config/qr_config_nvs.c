@@ -8,7 +8,7 @@
 #define QR_NVS_KEY "settings_v1"
 
 _Static_assert(offsetof(qr_config_t, reserved) == 1017 && sizeof(qr_config_t) == 2041, "Update Qwen NVS schema version");
-_Static_assert(offsetof(qr_config_t, default_city) == 1719 &&
+_Static_assert(offsetof(qr_config_t, amap_key) == 1655 && offsetof(qr_config_t, default_city) == 1719 &&
                offsetof(qr_config_t, custom_voice) == 1783 && offsetof(qr_config_t, idle_seconds) == 2040,
                "Keep V2 idle timeout and voice offsets");
 

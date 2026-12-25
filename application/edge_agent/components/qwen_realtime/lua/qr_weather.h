@@ -3,16 +3,18 @@
 #include <stdbool.h>
 
 typedef struct {
-    int high, low, code;
+    char dayweather[48], nightweather[48];
+    int daytemp, nighttemp;
 } qr_weather_day_t;
 
 typedef struct {
     char city[64];
     const char *source;  // "voice", "default" or "ip"
-    int temperature, apparent, humidity, wind, code;  // Celsius, %, km/h, WMO
+    char weather[48], winddirection[24], windpower[24];
+    int temperature, humidity;
     qr_weather_day_t days[2];  // today and tomorrow in the city's timezone
 } qr_weather_result_t;
 
 // Returns NULL on success or a stable error code. Only the caller invokes current.
-const char *qr_weather_query(const char *city, const char *default_city,
+const char *qr_weather_query(const char *city, const char *default_city, const char *amap_key,
                              bool (*current)(void *), void *ctx, qr_weather_result_t *out);

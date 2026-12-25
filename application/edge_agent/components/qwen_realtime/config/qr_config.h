@@ -15,7 +15,8 @@ typedef struct {
     char model[96];
     char voice[128];
     char vad_mode[24];
-    unsigned char reserved[702];
+    unsigned char reserved[638];
+    char amap_key[64];
     char default_city[64]; /* Empty selects IP location for local weather. */
     char custom_voice[257]; /* V2 reserved tail. Empty keeps the built-in voice. */
     unsigned char idle_seconds;

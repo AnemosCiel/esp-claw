@@ -1046,6 +1046,7 @@ static void reset_session(net_t *n)
     if (!n->prefetch_deadline_us) {
         qr_voice_bind(&n->voice, &n->buf->session, &n->buf->history, &n->buf->persona);
         n->voice.default_city = n->cfg->default_city;
+        n->voice.amap_key = n->cfg->amap_key;
     }
     n->buf->session.skills = n->buf->skills;
     n->greeting_turn = false;
