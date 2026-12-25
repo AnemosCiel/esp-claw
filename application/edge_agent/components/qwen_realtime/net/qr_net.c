@@ -199,6 +199,12 @@ static void fail(net_t *n, net_fault_t reason)
     qr_first_fault(&n->fault, reason);
 }
 
+static void fail_reply(net_t *n, const char *branch)
+{
+    fail(n, NET_REPLY);
+    ESP_LOGW(TAG, "NET_REPLY branch=%s", branch);
+}
+
 static void collect_fragment(net_t *n, const esp_websocket_event_data_t *d)
 {
     if (d->op_code & 0x08) {
@@ -342,7 +348,7 @@ static bool prefetch_stop(net_t *n)
         n->wake_pending = true;
         fail(n, NET_SLEEP);
     } else if (esp_timer_get_time() >= n->prefetch_deadline_us) {
-        fail(n, NET_REPLY);
+        fail_reply(n, "prefetch_deadline");
     }
     return atomic_load(&n->fault) != NET_OK;
 }
@@ -421,7 +427,7 @@ static void upload_wake(net_t *n, const control_t *cmd)
             return;
         }
         if (expired) {
-            fail(n, NET_REPLY);
+            fail_reply(n, "wake_upload_deadline");
             return;
         }
         if (!samples) break;
@@ -734,7 +740,7 @@ static void prefetch_packet(net_t *n, qr_action_t action, qr_event_t *event, int
     case QR_IGNORE:
         break;
     default:
-        fail(n, NET_REPLY);
+        fail_reply(n, "prefetch_packet");
         return;
     }
     qr_greeting_event(s, action, event);
@@ -861,7 +867,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
                 break;
             }
             if (!qr_audio_begin_greeting(n->audio)) {
-                fail(n, NET_REPLY);
+                fail_reply(n, "begin_greeting");
                 break;
             }
         }
@@ -907,17 +913,14 @@ static void handle_packet(net_t *n, const packet_t *packet)
         break;
     case QR_FINISH:
         if (n->wake_pending) {
-            fail(n, NET_REPLY);
+            fail_reply(n, "greeting_finished_without_audio");
             break;
         }
         qr_audio_finish(n->audio, false);
         n->turn_end = event.server_stop == QR_STOP_INCOMPLETE ? "length_limit" : "complete";
         break;
     case QR_MUTE:
-        if (n->wake_pending) {
-            fail(n, NET_REPLY);
-            break;
-        }
+        n->wake_pending = false;
         n->speech_end_us = 0;
         qr_persona_discard_turn(&n->buf->persona);
         if (!session->speaking) {
@@ -926,6 +929,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
         }
         break;
     case QR_BARGE:
+        n->wake_pending = false;
         n->speech_end_us = 0;
         qr_persona_discard_turn(&n->buf->persona);
         // Playback already drained. The server was only missing response.done.
@@ -944,7 +948,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
         ESP_LOGW(TAG, "Input transcription failed");
         break;
     case QR_SERVER_ERROR:
-        fail(n, NET_REPLY);
+        fail_reply(n, "server_error");
         break;
     case QR_AUTH_ERROR:
         fail(n, NET_AUTH);
@@ -1185,7 +1189,7 @@ static void run_session(net_t *n)
                                 playing, n->ready_us ? 0 : deadline,
                                 received ? packet.arrival_us : 0);
         if (n->wake_pending && !n->refresh_wait && n->wake_deadline_us && start >= n->wake_deadline_us) {
-            fail(n, NET_REPLY);
+            fail_reply(n, "wake_response_deadline");
         }
         if (expired != NET_OK) {
             fail(n, expired);
@@ -1234,7 +1238,7 @@ static void run_session(net_t *n)
     // for the first fault, but cannot update a completed or subsequent wake.
     net_fault_t fault = atomic_load(&n->fault);
     qr_diag_issue(qr_session_issue(fault, n->ready_us != 0, n->ended_by_tool));
-    if (n->dialog.awake) {
+    if (n->dialog.awake && fault != NET_REPLY) {
         qr_status_set("error", reasons[fault]);
     }
     close_client(n, &lease);
@@ -1459,15 +1463,20 @@ static void rx_worker(void *arg)
                 break;
             }
             run_session(n);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
-            qr_indicator_voice(QR_IND_CONNECTING);
-#endif
             if (!qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
                 break;
             }
             bool stable = n->ready_us && esp_timer_get_time() - n->ready_us >= STABLE_SEC * 1000000LL;
             net_fault_t fault = atomic_load(&n->fault);
             unsigned delay_sec = qr_retry_delay(&retry, fault, stable);
+            // A minute-long retry outlasts the entire wake window. Re-arm now.
+            if (delay_sec >= 60) {
+                n->dialog.awake = false;
+                break;
+            }
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            qr_indicator_voice(QR_IND_CONNECTING);
+#endif
             ESP_LOGW(TAG, "%s. Retry in %u s if awake", reasons[fault], delay_sec);
             retry_at = esp_timer_get_time() + delay_sec * 1000000LL;
         }

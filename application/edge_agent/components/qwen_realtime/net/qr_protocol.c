@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_protocol.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include "esp_log.h"
 #include "s31_json.h"
 
 enum { WS_CONT = 0, WS_TEXT = 1, WS_CONTROL = 8, JSON_DEPTH_LIMIT = 16, JSON_NODE_LIMIT = 1024 };
@@ -569,9 +572,54 @@ bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t)
 }
 #endif
 
+// Only log identifiers and a short, single-line diagnostic. Never echo
+// reflected credentials, header values or an entire error object.
+static const char *error_text(const char *s, bool message, char out[65])
+{
+    if (!s || !*s) return "-";
+    size_t n = 0;
+    for (; *s && n < 64; ++s) {
+        unsigned char c = *s;
+        if (message && (c == '\r' || c == '\n' || c == ':' || c == '=')) break;
+        if (message && (c < ' ' || c > '~')) continue;
+        if (!strncasecmp(s, "sk-", 3) || !strncasecmp(s, "sk_", 3) ||
+            !strncasecmp(s, "eyJ", 3)) return "[redacted]";
+        if (!message) {
+            if (!isalnum(c) && c != '_' && c != '-' && c != '.') return "[redacted]";
+        } else {
+            static const char *const sensitive[] = {
+                "authorization", "bearer", "basic ", "cookie", "password", "secret",
+                "token", "api_key", "api-key", "api key", "apikey", "header",
+            };
+            for (size_t i = 0; i < sizeof(sensitive) / sizeof(sensitive[0]); ++i) {
+                if (!strncasecmp(s, sensitive[i], strlen(sensitive[i]))) return "[redacted]";
+            }
+        }
+        out[n++] = c;
+    }
+    out[n] = 0;
+    return n ? out : "-";
+}
+
+static void log_server_error(const cJSON *err, const char *source)
+{
+    char code[65], type[65], message[65];
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(err, "code");
+    const char *label = error_text(cJSON_GetStringValue(id), false, code);
+    if (cJSON_IsNumber(id)) {
+        snprintf(code, sizeof(code), "%d", id->valueint);
+        label = code;
+    }
+    ESP_LOGW("qwen_ws", "DashScope %s code=%s type=%s message=%s", source,
+             label,
+             error_text(field(err, "type"), false, type),
+             error_text(field(err, "message"), true, message));
+}
+
 static qr_action_t server_error(const cJSON *root)
 {
     const cJSON *err = cJSON_GetObjectItemCaseSensitive(root, "error");
+    log_server_error(err, "error");
     const char *code = field(err, "code");
     const char *id = field(err, "event_id");
     if (equals(code, "InvalidApiKey") || equals(code, "InvalidApiKeyError") ||
@@ -586,7 +634,7 @@ static qr_action_t server_error(const cJSON *root)
     if ((id && !strncmp(id, "qr_cancel_", 10)) || equals(code, "response_cancel_not_active")) {
         return QR_IGNORE;
     }
-    return QR_SERVER_ERROR; // Do not log arbitrary error strings or reflected headers.
+    return QR_SERVER_ERROR;
 }
 
 bool qr_session_interrupt(qr_session_t *s)
@@ -725,6 +773,8 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
             s->asr = QR_ASR_NONE;
         }
         if (equals(status, "failed")) {
+            const cJSON *details = cJSON_GetObjectItemCaseSensitive(response, "status_details");
+            log_server_error(cJSON_GetObjectItemCaseSensitive(details, "error"), "response.done/failed");
             return QR_SERVER_ERROR;
         }
         bool incomplete = equals(status, "incomplete");
