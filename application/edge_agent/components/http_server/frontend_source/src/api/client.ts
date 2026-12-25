@@ -192,6 +192,8 @@ export type StatusInfo = {
   qwen_https?: boolean;
   boot_id: string;
   wifi_connected: boolean;
+  wifi_ssid?: string;
+  wifi_has_password?: boolean;
   ip: string;
   ap_active: boolean;
   ap_ssid: string;

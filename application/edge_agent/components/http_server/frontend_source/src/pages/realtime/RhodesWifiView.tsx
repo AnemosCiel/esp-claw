@@ -1,4 +1,4 @@
-import { batch, createSignal, For, onCleanup, onMount, Show, type Component } from 'solid-js';
+import { batch, createEffect, createSignal, For, onCleanup, onMount, Show, type Component } from 'solid-js';
 import { createStore } from 'solid-js/store';
 import { saveQwenWifi, scanQwenWifi, type QwenWifiSettings } from '../../api/client';
 import { Banner } from '../../components/ui/Banner';
@@ -41,8 +41,12 @@ export const RhodesWifiView: Component<{
   const available = () => secure && !!appStatus()?.qwen_state && appStatus()?.qwen_https === true;
   const extended = () => appStatus()?.qwen_wifi_modes === true;
   const voiceActive = () => appStatus()?.qwen_state === 'ready' || appStatus()?.qwen_state === 'connecting';
+  const connectedSsid = () => appStatus()?.wifi_ssid?.trim() || '';
+  const connectedHasPassword = () => appStatus()?.wifi_has_password === true;
+  const isConnected = () => appStatus()?.wifi_connected === true;
 
   const [form, setForm] = createStore({ ssid: '', password: '' });
+  const [userTouchedSsid, setUserTouchedSsid] = createSignal(false);
   const [scanning, setScanning] = createSignal(false);
   const [networks, setNetworks] = createSignal<Network[]>();
   const [scanFailed, setScanFailed] = createSignal(false);
@@ -52,23 +56,7 @@ export const RhodesWifiView: Component<{
   const [clock, setClock] = createSignal(new Date());
 
   let disposed = false;
-  onMount(() => {
-    const timer = window.setInterval(() => setClock(new Date()), 1000);
-    onCleanup(() => {
-      disposed = true;
-      window.clearInterval(timer);
-    });
-  });
-
-  const edited = () => !!(form.ssid || form.password);
-  useDirtyTracker('basic', edited);
-
-  const canConnect = () =>
-    available() &&
-    !saving() &&
-    !scanning() &&
-    validName(form.ssid, 31) &&
-    (!form.password || validPassword(form.password));
+  let autoScanned = false;
 
   const mayScan = () =>
     !disposed &&
@@ -81,7 +69,6 @@ export const RhodesWifiView: Component<{
   const scan = async () => {
     if (scanning() || !mayScan()) return;
     setScanning(true);
-    setNetworks(undefined);
     setScanFailed(false);
     setError('');
     try {
@@ -96,6 +83,60 @@ export const RhodesWifiView: Component<{
     } finally {
       if (!disposed) setScanning(false);
     }
+  };
+
+  onMount(() => {
+    const timer = window.setInterval(() => setClock(new Date()), 1000);
+    onCleanup(() => {
+      disposed = true;
+      window.clearInterval(timer);
+    });
+  });
+
+  // Pre-fill connected SSID once status arrives unless user already edited SSID.
+  createEffect(() => {
+    const current = connectedSsid();
+    if (current && !userTouchedSsid() && form.ssid !== current) {
+      setForm('ssid', current);
+    }
+  });
+
+  // Auto-scan nearby 2.4 GHz Wi-Fi once when the view opens and device is idle.
+  createEffect(() => {
+    if (!autoScanned && mayScan() && !scanning()) {
+      autoScanned = true;
+      void scan();
+    }
+  });
+
+  const viewingConnected = () => isConnected() && !!connectedSsid() && form.ssid === connectedSsid();
+  const showingSavedDots = () => viewingConnected() && connectedHasPassword() && !form.password;
+  const edited = () => (userTouchedSsid() && form.ssid !== connectedSsid()) || !!form.password;
+  useDirtyTracker('basic', edited);
+
+  const canConnect = () =>
+    available() &&
+    !saving() &&
+    !scanning() &&
+    validName(form.ssid, 31) &&
+    (!form.password || validPassword(form.password)) &&
+    (!viewingConnected() || !!form.password);
+
+  const dropdownNetworks = () => {
+    const list = networks() ?? [];
+    const cur = connectedSsid();
+    if (cur && isConnected() && !list.some((n) => n.ssid === cur)) {
+      return [{ ssid: cur, secure: connectedHasPassword(), rssi: 0 }, ...list];
+    }
+    return list;
+  };
+
+  const pickSsid = (nextSsid: string) => {
+    setUserTouchedSsid(true);
+    setForm({
+      ssid: nextSsid,
+      password: '',
+    });
   };
 
   const connect = async () => {
@@ -281,119 +322,152 @@ export const RhodesWifiView: Component<{
           >
             <Banner kind="error" message={error()} />
 
-            {/* Card 01: Nearby Wi-Fi Scan */}
-            <section class="qc-panel rh-card-gold rh-scan-panel">
-              <div class="rh-panel-head">
-                <div>
-                  <span class="rh-mono-eyebrow">01 // {zh() ? '附近 2.4 GHz 无线热点' : 'NEARBY 2.4 GHZ NETWORKS'}</span>
-                  <h2>{zh() ? '热点扫描' : 'Hotspot Scan'}</h2>
-                </div>
-                <Show when={extended()}>
-                  <Button
-                    class="qc-tool rh-btn-outline-gold"
-                    disabled={saving() || scanning() || voiceActive()}
-                    onClick={() => void scan()}
-                  >
-                    {scanning() ? t('qwenScanning') : `↻ ${t('qwenScan')}`}
-                  </Button>
-                </Show>
-              </div>
-
-              <div class="rh-scan-status" role="status">
-                {!extended()
-                  ? zh()
-                    ? '当前固件未启用主动扫网，请直接在下方输入 Wi-Fi 名称。'
-                    : 'Active scanning unavailable on this firmware; enter SSID below.'
-                  : voiceActive()
-                    ? t('qwenScanBusy')
-                    : scanFailed()
-                      ? t('qwenScanError')
-                      : networks()?.length === 0
-                        ? t('qwenScanEmpty')
-                        : networks()?.length
-                          ? zh()
-                            ? `已扫描到 ${networks()!.length} 个附近热点，点击「选用」自动填入名称`
-                            : `Found ${networks()!.length} networks. Pick one to fill SSID.`
-                          : zh()
-                            ? '点击右上角「扫描附近网络」查看周边 2.4 GHz 热点'
-                            : 'Click Scan to list nearby 2.4 GHz Wi-Fi networks.'}
-              </div>
-
-              <Show when={networks()?.length}>
-                <ul class="rh-net-list">
-                  <For each={networks()}>
-                    {(network) => (
-                      <li
-                        class="rh-net-row"
-                        classList={{ 'rh-net-selected': form.ssid === network.ssid }}
-                      >
-                        <span class="rh-net-ssid">{network.ssid}</span>
-                        <span class="rh-net-sec">{network.secure ? t('qwenLocked') : t('qwenOpen')}</span>
-                        <span
-                          class="rh-net-rssi"
-                          classList={{ 'rh-rssi-good': network.rssi >= -60, 'rh-rssi-mid': network.rssi < -60 }}
-                        >
-                          {network.rssi} dBm
-                        </span>
-                        <Button
-                          class="qc-tool rh-net-pick"
-                          disabled={saving()}
-                          onClick={() => setForm({ ssid: network.ssid, password: '' })}
-                        >
-                          {zh() ? '选用' : 'Pick'}
-                        </Button>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              </Show>
-            </section>
-
-            {/* Card 02: Simplified Provisioning (SSID + Password + Single Yellow CONNECT CTA) */}
+            {/* Card 01: Unified Wi-Fi Scan Dropdown + Connected Status + Provisioning */}
             <section class="qc-panel rh-card-cyan rh-provision-panel">
               <div class="rh-panel-head">
                 <div>
-                  <span class="rh-mono-eyebrow">02 // {zh() ? '无线网络接入（已精简 · 默认稳定配网）' : 'WI-FI PROVISIONING'}</span>
-                  <h2>{zh() ? '接入配网' : 'Connect Wi-Fi'}</h2>
+                  <span class="rh-mono-eyebrow">01 // {zh() ? '无线网络接入与热点选择' : 'WI-FI SCAN & PROVISIONING'}</span>
+                  <h2>{zh() ? '无线接入配网' : 'Wi-Fi Connection'}</h2>
                 </div>
-                <span class="rh-badge-cyan">DHCP AUTO</span>
+                <Show
+                  when={isConnected()}
+                  fallback={<span class="rh-badge-cyan">DHCP AUTO</span>}
+                >
+                  <span class="rh-badge-connected">● {zh() ? '已连接' : 'CONNECTED'}</span>
+                </Show>
               </div>
 
-              <fieldset class="qc-config" disabled={saving() || scanning()}>
+              <Show when={isConnected()}>
+                <div class="rh-wifi-connected-bar">
+                  <div class="rh-wifi-connected-meta">
+                    <span>{zh() ? '当前已连接 WI-FI' : 'CURRENTLY CONNECTED'}</span>
+                    <strong>{connectedSsid() || ip(appStatus()?.ip)}</strong>
+                  </div>
+                  <span class="rh-badge-connected">{ip(appStatus()?.ip)}</span>
+                </div>
+              </Show>
+
+              <fieldset class="qc-config" disabled={saving()}>
+                <Show when={extended()}>
+                  <div class="rh-wifi-select-row">
+                    <select
+                      class="rh-wifi-select"
+                      aria-label={zh() ? '选择附近 Wi-Fi 热点' : 'Select nearby Wi-Fi network'}
+                      disabled={saving() || scanning()}
+                      value={dropdownNetworks().some((n) => n.ssid === form.ssid) ? form.ssid : ''}
+                      onChange={(event) => {
+                        const picked = event.currentTarget.value;
+                        if (picked) pickSsid(picked);
+                      }}
+                    >
+                      <option value="">
+                        {scanning()
+                          ? zh()
+                            ? '正在扫描附近 2.4 GHz Wi-Fi…'
+                            : 'Scanning nearby 2.4 GHz Wi-Fi…'
+                          : dropdownNetworks().length
+                            ? zh()
+                              ? `— 下拉选择附近 Wi-Fi（共 ${dropdownNetworks().length} 个）—`
+                              : `— Pick nearby Wi-Fi (${dropdownNetworks().length}) —`
+                            : zh()
+                              ? '— 点击右侧扫描附近 Wi-Fi 或在下方手动输入 —'
+                              : '— Click Scan or type SSID below —'}
+                      </option>
+                      <For each={dropdownNetworks()}>
+                        {(network) => (
+                          <option value={network.ssid}>
+                            {network.ssid}
+                            {isConnected() && network.ssid === connectedSsid()
+                              ? zh()
+                                ? '（已连接）'
+                                : ' (Connected)'
+                              : ''}
+                            {network.rssi < 0
+                              ? ` · ${network.secure ? t('qwenLocked') : t('qwenOpen')} · ${network.rssi} dBm`
+                              : ''}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                    <Button
+                      class="qc-tool rh-btn-outline-gold"
+                      disabled={saving() || scanning() || voiceActive()}
+                      onClick={() => void scan()}
+                    >
+                      {scanning() ? t('qwenScanning') : `↻ ${t('qwenScan')}`}
+                    </Button>
+                  </div>
+
+                  <Show when={voiceActive() || scanFailed() || networks()?.length === 0}>
+                    <div class="rh-scan-status" role="status">
+                      {voiceActive()
+                        ? zh()
+                          ? '当前正在语音对话中，待机后可点击「扫描附近网络」刷新热点列表。'
+                          : t('qwenScanBusy')
+                        : scanFailed()
+                          ? t('qwenScanError')
+                          : t('qwenScanEmpty')}
+                    </div>
+                  </Show>
+                </Show>
+
                 <TextInput
                   fieldClass="qc-entry"
                   label={t('wifiSsid')}
                   value={form.ssid}
                   spellcheck={false}
                   autocapitalize="none"
-                  placeholder={zh() ? '输入或从上方选择 Wi-Fi 名称' : 'Enter or pick Wi-Fi SSID'}
-                  onInput={(event) => setForm('ssid', event.currentTarget.value)}
+                  placeholder={zh() ? '输入或从上方下拉框选择 Wi-Fi' : 'Enter or select Wi-Fi SSID'}
+                  onInput={(event) => {
+                    setUserTouchedSsid(true);
+                    setForm('ssid', event.currentTarget.value);
+                  }}
                   error={!!form.ssid && !validName(form.ssid, 31) && t('qwenSsidLength')}
                 />
                 <TextInput
-                  fieldClass="qc-entry"
+                  fieldClass={showingSavedDots() ? 'qc-entry rh-pw-saved' : 'qc-entry'}
                   label={t('wifiPassword')}
                   type="password"
                   autocomplete="new-password"
                   value={form.password}
-                  hint={t('qwenPasswordHint')}
-                  placeholder={zh() ? '开放网络可留空 · 至少 8 位密码' : 'Blank for open network · min 8 chars'}
+                  hint={
+                    showingSavedDots()
+                      ? zh()
+                        ? '已保存当前 Wi-Fi 密码（原点隐藏）。如需更换网络或修改密码，请直接输入新密码。'
+                        : 'Saved password hidden. Enter a new password to change.'
+                      : t('qwenPasswordHint')
+                  }
+                  placeholder={
+                    showingSavedDots()
+                      ? '••••••••'
+                      : zh()
+                        ? '开放网络可留空 · 至少 8 位密码'
+                        : 'Blank for open network · min 8 chars'
+                  }
                   onInput={(event) => setForm('password', event.currentTarget.value)}
                 />
                 <p class="qc-note">{t('qwenWifiNotice')}</p>
                 <Button class="qc-apply rh-cta-yellow" disabled={!canConnect()} onClick={() => void connect()}>
-                  <span>{zh() ? '保存并连接新 Wi-Fi（自动重启生效）' : 'Save & connect Wi-Fi (restarts device)'}</span>
-                  <span>CONNECT ▶</span>
+                  <span>
+                    {viewingConnected() && !form.password
+                      ? zh()
+                        ? '当前已连接此 Wi-Fi（切换网络或修改密码后可保存）'
+                        : 'Already connected to this Wi-Fi'
+                      : zh()
+                        ? '保存并连接 Wi-Fi（自动重启生效）'
+                        : 'Save & connect Wi-Fi (restarts device)'}
+                  </span>
+                  <span>{viewingConnected() && !form.password ? 'CONNECTED ✓' : 'CONNECT ▶'}</span>
                 </Button>
               </fieldset>
             </section>
 
-            {/* Card 03: Maintenance, Security Certificate & Reboot */}
+            {/* Card 02: Maintenance, Security Certificate & Reboot */}
             <section class="rh-maint-panel">
               <div class="rh-hazard-bar" aria-hidden="true" />
               <div class="rh-maint-inner">
                 <div class="rh-maint-info">
-                  <span class="rh-mono-eyebrow">03 // {zh() ? '系统维护与安全证书' : 'SYSTEM & TLS'}</span>
+                  <span class="rh-mono-eyebrow">02 // {zh() ? '系统维护与安全证书' : 'SYSTEM & TLS'}</span>
                   <h2>{zh() ? '设备维护与重启' : 'Device Maintenance'}</h2>
                   <p class="qc-note">{t('qwenVerify')}</p>
                 </div>
