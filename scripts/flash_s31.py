@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_APP = ROOT / ".ci/build-rt/edge_agent.bin"
 OTA1_OFFSET = "0x520000"
 CRASH_PAT = re.compile(r"Guru Meditation|Backtrace:|assert failed|ESP_ERROR_CHECK failed|abort\(\)", re.I)
-IP_PAT = re.compile(r"https://(\d+\.\d+\.\d+\.\d+)/")
+IP_PAT = re.compile(r"(?:https://|sta ip:|got ip:)\s*(\d+\.\d+\.\d+\.\d+)", re.I)
 
 
 def flash_app(port: str, baud: int, app: Path) -> float:
