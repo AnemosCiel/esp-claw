@@ -141,8 +141,6 @@ export const RhodesVoiceView: Component<{
   // Connection probe state
   const [testing, setTesting] = createSignal(false);
   const [probeResult, setProbeResult] = createSignal<ProbeResult>();
-  const [refreshing, setRefreshing] = createSignal(false);
-  const [refreshFailed, setRefreshFailed] = createSignal(false);
 
   let probeCtrl: AbortController | undefined;
   let mounted = true;
@@ -217,7 +215,6 @@ export const RhodesVoiceView: Component<{
       }
       setClearKey(false);
       setError('');
-      setRefreshFailed(false);
       // Auto-expand credentials drawer when not yet configured or recovery needed.
       if (!settings.api_key || !modelEndpoint(settings.ws_url) || settings.recovery_required) {
         setCredOpen(true);
@@ -332,22 +329,6 @@ export const RhodesVoiceView: Component<{
     }
   };
 
-  const refreshRuntime = async () => {
-    if (refreshing() || !saved()) return;
-    const base = saved();
-    setRefreshing(true);
-    try {
-      const next = await fetchQwenSettings();
-      if (!mounted || generation !== configGeneration() || base !== saved()) return;
-      setSnapshot(next);
-      setRefreshFailed(false);
-    } catch {
-      if (mounted && base === saved()) setRefreshFailed(true);
-    } finally {
-      if (mounted) setRefreshing(false);
-    }
-  };
-
   const hotSave = () =>
     saved()?.restart_required === false &&
     !!saved()?.running_voice &&
@@ -432,15 +413,6 @@ export const RhodesVoiceView: Component<{
     } finally {
       if (mounted) setBusy(false);
     }
-  };
-
-  const describe = (voice?: string, custom?: string, city?: string) => {
-    if (!voice || !selectable(voice)) return '—';
-    const voiceLabel = custom
-      ? `${custom}${zh() ? `（语气 ${voice}）` : ` (style ${voice})`}`
-      : voice;
-    const cityLabel = city || (zh() ? '自动按 IP 定位' : 'Auto IP location');
-    return `${voiceLabel} · ${cityLabel}`;
   };
 
   const workspaceHost = () => {
@@ -834,12 +806,25 @@ export const RhodesVoiceView: Component<{
                     </button>
                   </div>
 
-                  {/* Dedicated 04 Custom Cloned Voice Panel (Shown prominently when Custom Mode is active) */}
-                  <Show when={voiceMode() === 'custom'}>
+                  {/* Mode-exclusive Voice Area: Built-in shows 3 cards, Custom shows ID input only */}
+                  <Show
+                    when={voiceMode() === 'custom'}
+                    fallback={
+                      <RhodesVoiceCards
+                        voice={form.voice}
+                        savedVoice={saved()!.custom_voice ? '' : saved()!.voice}
+                        disabled={busy() || profileSaving()}
+                        onSelect={(voice) => {
+                          setForm('voice', voice);
+                          setSaveNotice('');
+                        }}
+                      />
+                    }
+                  >
                     <div class="rh-custom-hero-card">
                       <div class="rh-custom-hero-top">
                         <div>
-                          <span class="rh-mono-eyebrow">04 // {zh() ? '百炼自定义复刻发声（覆盖内置原声）' : 'CLONED VOICE OUTPUT'}</span>
+                          <span class="rh-mono-eyebrow">04 // {zh() ? '百炼自定义复刻发声' : 'CLONED VOICE OUTPUT'}</span>
                           <strong class="rh-custom-hero-name">
                             {form.custom_voice
                               ? shortVoiceTag(form.custom_voice)
@@ -879,13 +864,13 @@ export const RhodesVoiceView: Component<{
                           }}
                           hint={
                             zh()
-                              ? '复刻音色接管实际发声（打断提示自动切为 80 ms 短提示音）；切回内置音色只需点上方「MODE 01 内置干员音色」再保存，本 ID 会自动记住。'
-                              : 'Cloned voice handles speech output (80 ms stop cue). Click MODE 01 above to switch back without losing this ID.'
+                              ? '填写复刻 voice_id 后点下方保存，下次唤醒即生效；切回自选音色点上方「MODE 01 内置干员音色」即可，本 ID 会自动记住。'
+                              : 'Save to apply on next wake. Switch back to MODE 01 anytime; this ID is remembered.'
                           }
                           error={
                             !form.custom_voice
                               ? zh()
-                                ? '自定义复刻模式下请填写 8–256 位 voice_id，或点上方切回「内置干员音色」。'
+                                ? '自定义音色模式下请填写 8–256 位 voice_id，或点上方切回「内置干员音色」。'
                                 : 'Enter a voice_id or switch back to Built-in mode above.'
                               : !validCustomVoice(form.custom_voice ?? '') &&
                                 (zh()
@@ -908,66 +893,14 @@ export const RhodesVoiceView: Component<{
                     </div>
                   </Show>
 
-                  <div class="rh-archetype-head">
-                    <span class="rh-mono-eyebrow">
-                      {voiceMode() === 'custom'
-                        ? zh()
-                          ? '05 // 性格与语气基底（仅决定说话风格，实际声音由上方复刻音色发声）'
-                          : '05 // STYLE ARCHETYPE (TONE ONLY · CLONED VOICE SPEAKS)'
-                        : zh()
-                          ? '05 // 选择内置干员发声音色与语气风格'
-                          : '05 // SELECT BUILT-IN OPERATOR VOICE'}
-                    </span>
-                  </div>
-
-                  <RhodesVoiceCards
-                    voice={form.voice}
-                    savedVoice={saved()!.voice}
-                    customActive={voiceMode() === 'custom'}
-                    disabled={busy() || profileSaving()}
-                    onSelect={(voice) => {
-                      setForm('voice', voice);
-                      setSaveNotice('');
-                    }}
-                  />
-
-                  {/* Running vs Next-Wake Snapshot */}
-                  <div class="qc-note qc-runtime rh-runtime-box" aria-live="polite">
-                    <div class="qc-row rh-runtime-head">
-                      <strong>{zh() ? '本次运行' : 'Running now'}</strong>
-                      <Button size="xs" class="qc-tool" disabled={refreshing()} onClick={() => void refreshRuntime()}>
-                        {zh() ? '刷新运行值' : 'Refresh runtime'}
-                      </Button>
-                    </div>
-                    <p class="rh-runtime-live">
-                      {snapshot()?.running_voice === ''
-                        ? zh()
-                          ? '语音服务未运行'
-                          : 'Voice service is inactive'
-                        : describe(
-                            snapshot()?.running_voice ?? saved()?.voice,
-                            snapshot()?.running_custom_voice ?? saved()?.custom_voice,
-                            snapshot()?.running_default_city ?? saved()?.default_city,
-                          )}
+                  <Show when={snapshot()?.wake_pending && snapshot()?.running_voice}>
+                    <p class="rh-runtime-pending">
+                      ● {zh() ? '新音色或城市已保存，将在下次唤醒时自动切换生效。' : 'Saved changes apply on next wake.'}
                     </p>
-                    <Show when={snapshot()?.wake_pending && snapshot()?.running_voice}>
-                      <p class="rh-runtime-pending">
-                        {zh() ? '已保存 · 下次唤醒' : 'Saved · Next wake'} ·{' '}
-                        {describe(snapshot()?.voice, snapshot()?.custom_voice, snapshot()?.default_city)}
-                      </p>
-                    </Show>
-                    <Show when={snapshot()?.persona_pending && snapshot()?.running_voice}>
-                      <p class="rh-runtime-pending">
-                        {zh() ? '已保存人设，下次唤醒生效。' : 'Saved persona applies on next wake.'}
-                      </p>
-                    </Show>
-                    <Show when={snapshot()?.restart_required}>
-                      <p class="qc-warning">{zh() ? '凭据或地址已更改，待重启生效。' : 'Restart required for saved credentials.'}</p>
-                    </Show>
-                    <Show when={refreshFailed()}>
-                      <p class="qc-warning">{zh() ? '未能刷新，请重试。' : 'Refresh failed.'}</p>
-                    </Show>
-                  </div>
+                  </Show>
+                  <Show when={snapshot()?.restart_required}>
+                    <p class="qc-warning">{zh() ? '凭据或地址已更改，待重启生效。' : 'Restart required for saved credentials.'}</p>
+                  </Show>
 
                   {/* SINGLE Primary Yellow Chamfered Save Button */}
                   <Button

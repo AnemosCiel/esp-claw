@@ -45,7 +45,6 @@ export type OperatorVoiceId = (typeof cards)[number]['id'];
 type VoiceCardsProps = {
   voice: string;
   savedVoice: string;
-  customActive?: boolean;
   disabled: boolean;
   onSelect: (voice: OperatorVoiceId) => void;
 };
@@ -54,25 +53,14 @@ type VoiceCardsProps = {
 export const RhodesVoiceCards: Component<VoiceCardsProps> = (props) => {
   const zh = () => currentLocale() === 'zh-cn';
   return (
-    <div
-      class="qc-voice-cards rh-voice-cards"
-      classList={{ 'rh-voice-cards-style-only': !!props.customActive }}
-      role="group"
-      aria-label={t('qwenVoice')}
-    >
+    <div class="qc-voice-cards rh-voice-cards" role="group" aria-label={t('qwenVoice')}>
       <For each={cards}>
         {(card) => {
           const selected = () => props.voice === card.id;
           const saved = () => props.savedVoice === card.id;
           const status = () => {
-            if (props.customActive) {
-              if (selected() && saved()) return zh() ? '当前语气基底' : 'Active style';
-              if (selected()) return zh() ? '待保存语气' : 'Style draft';
-              if (saved()) return zh() ? '已保存语气' : 'Saved style';
-              return '';
-            }
-            if (selected() && saved()) return zh() ? '当前发声' : 'Active voice';
-            if (selected()) return zh() ? '待保存发声' : 'Selected';
+            if (selected() && saved()) return zh() ? '当前发声' : 'Active';
+            if (selected()) return zh() ? '待保存' : 'Selected';
             if (saved()) return zh() ? '已保存' : 'Saved';
             return '';
           };
@@ -100,15 +88,7 @@ export const RhodesVoiceCards: Component<VoiceCardsProps> = (props) => {
               <span class="rh-op-rule" aria-hidden="true" />
               <span class="qc-voice-line rh-op-desc">{zh() ? card.zh : card.enDesc}</span>
               <span class="rh-op-tags" aria-hidden="true">
-                <span class="rh-op-tag rh-op-tag-accent">
-                  {props.customActive
-                    ? zh()
-                      ? '仅作语气风格'
-                      : 'Style base only'
-                    : zh()
-                      ? card.chipZh
-                      : card.chipEn}
-                </span>
+                <span class="rh-op-tag rh-op-tag-accent">{zh() ? card.chipZh : card.chipEn}</span>
               </span>
             </button>
           );

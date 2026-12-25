@@ -1619,18 +1619,6 @@
   background: var(--rh-emerald);
   color: #09120d;
 }
-.rh-archetype-head {
-  padding-top: 4px;
-}
-.rh-voice-cards-style-only .rh-op-card[aria-pressed='true'] {
-  border-color: var(--rh-cyan);
-  box-shadow: inset 0 0 0 1px rgba(101, 230, 253, 0.6);
-}
-.rh-voice-cards-style-only .rh-op-card[aria-pressed='true'] .rh-op-badge {
-  background: rgba(101, 230, 253, 0.2);
-  border: 1px solid var(--rh-cyan);
-  color: var(--rh-cyan);
-}
 .rh-custom-voice-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
