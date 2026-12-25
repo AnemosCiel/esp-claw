@@ -11,23 +11,17 @@
 #include "esp_mn_speech_commands.h"
 #include "model_path.h"
 #include "zlib.h"
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "esp_timer.h"
 #include "esp_wn_models.h"
 #include "freertos/FreeRTOS.h"
 #include "qr_indicator.h"
 #include "qr_wake_guard.h"
-#endif
 
 static const char *TAG = "qr_wake";
 extern const uint8_t wake_start[] asm("_binary_qr_mn7_z_start");
 extern const uint8_t wake_end[] asm("_binary_qr_mn7_z_end");
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 enum { MAX_MODEL_BYTES = 4 * 1024 * 1024 };
-#else
-enum { MAX_MODEL_BYTES = 3 * 1024 * 1024 };
-#endif
 
 struct qr_wake {
     void *image;
@@ -36,7 +30,6 @@ struct qr_wake {
     model_iface_data_t *data;
     size_t chunk;
     qr_wake_filter_t filter;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     const esp_wn_iface_t *wn;
     model_iface_data_t *wn_data;
     int16_t *frame;
@@ -45,10 +38,8 @@ struct qr_wake {
     float base;
     int64_t log_at, retry_at;
     qr_wake_guard_t guard;
-#endif
 };
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 static portMUX_TYPE guard_lock = portMUX_INITIALIZER_UNLOCKED;
 static int64_t guard_deadline;
 
@@ -110,7 +101,7 @@ static qr_mn_result_t standby(qr_wake_handle_t w, const int16_t *mono, int64_t n
 {
     qr_wake_filter_feed(&w->filter, mono, w->chunk);
     if (now >= w->log_at) {
-        qr_wake_decision_t levels = qr_wake_decide(&w->filter, 0.0f);
+        qr_wake_levels_t levels = qr_wake_levels(&w->filter);
         ESP_LOGI(TAG, "standby_timeout bg=%u recent=%u guard=%s threshold=%.4f",
                  levels.background, levels.recent, w->guard.until_us ? "strict" : "normal",
                  (double)w->wn->get_det_threshold(w->wn_data, 1));
@@ -140,7 +131,6 @@ static qr_mn_result_t standby(qr_wake_handle_t w, const int16_t *mono, int64_t n
     }
     return QR_MN_LISTENING;
 }
-#endif
 
 static esp_err_t load_model(qr_wake_handle_t w, size_t *chunk)
 {
@@ -186,14 +176,7 @@ static esp_err_t load_model(qr_wake_handle_t w, size_t *chunk)
     ESP_RETURN_ON_FALSE(!esp_mn_commands_update(), ESP_ERR_INVALID_STATE, TAG, "wake grammar");
     *chunk = samples;
     w->chunk = samples;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     return load_sophia(w);
-#else
-    ESP_LOGI(TAG, "offline MultiNet7 wake: %s; stop: %s / %s / %s, 16kHz frame=%d",
-             qr_wake_words[0].syllables, qr_wake_words[1].syllables,
-             qr_wake_words[2].syllables, qr_wake_words[3].syllables, samples);
-    return ESP_OK;
-#endif
 }
 
 esp_err_t qr_wake_open(qr_wake_handle_t *out, size_t *chunk)
@@ -213,7 +196,6 @@ esp_err_t qr_wake_open(qr_wake_handle_t *out, size_t *chunk)
 
 qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, bool interrupt)
 {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     int64_t now = esp_timer_get_time();
     reset = reset || interrupt != w->interrupt;
     if (reset) {
@@ -226,14 +208,6 @@ qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, boo
     }
     sync_guard(w, now, reset);
     if (!interrupt) return standby(w, mono, now);
-#else
-    if (reset) {
-        w->iface->clean(w->data);
-        w->filter = (qr_wake_filter_t){0};
-    }
-    // Keep acoustic history across periodic MN timeouts, never across epochs.
-    if (!interrupt) qr_wake_filter_feed(&w->filter, mono, w->chunk);
-#endif
     esp_mn_state_t state = w->iface->detect(w->data, mono);
     if (state == ESP_MN_STATE_DETECTING) {
         return QR_MN_LISTENING;
@@ -241,21 +215,11 @@ qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, boo
     esp_mn_results_t *result = state == ESP_MN_STATE_DETECTED ? w->iface->get_results(w->data) : NULL;
     qr_mn_result_t outcome = state == ESP_MN_STATE_TIMEOUT ? QR_MN_TIMEOUT : QR_MN_EMPTY;
     if (result && result->num > 0) {
-        outcome = qr_wake_matches(result->num, result->command_id, interrupt) ? QR_MN_MATCH : QR_MN_OTHER;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        outcome = qr_wake_matches(result->command_id[0]) ? QR_MN_MATCH : QR_MN_OTHER;
         if (outcome == QR_MN_OTHER) {
             ESP_LOGI(TAG, "mn_other command_id=%d score=%.4f interrupt=%u",
                      result->command_id[0], (double)result->prob[0], (unsigned)interrupt);
         }
-#else
-        if (!interrupt && outcome == QR_MN_MATCH) {
-            float score = result->prob[0];
-            qr_wake_decision_t d = qr_wake_decide(&w->filter, score);
-            if (!d.accepted) outcome = QR_MN_OTHER;
-            ESP_LOGI(TAG, "candidate score=%.4f bg=%u recent=%u threshold_pct=%u accepted=%u",
-                     (double)score, d.background, d.recent, d.threshold_pct, (unsigned)d.accepted);
-        }
-#endif
     }
     w->iface->clean(w->data);
     return outcome;
@@ -264,10 +228,8 @@ qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, boo
 void qr_wake_close(qr_wake_handle_t w)
 {
     if (w) {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         if (w->wn_data) w->wn->destroy(w->wn_data);
         heap_caps_free(w->frame);
-#endif
         if (w->data) {
             w->iface->destroy(w->data);
         }

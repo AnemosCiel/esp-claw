@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -32,29 +31,22 @@ static inline void qr_wake_filter_feed(qr_wake_filter_t *f, const int16_t *pcm, 
 }
 
 typedef struct {
-    unsigned background, recent, threshold_pct;
-    bool accepted;
-} qr_wake_decision_t;
+    unsigned background, recent;
+} qr_wake_levels_t;
 
-static inline qr_wake_decision_t qr_wake_decide(const qr_wake_filter_t *f, float score)
+static inline qr_wake_levels_t qr_wake_levels(const qr_wake_filter_t *f)
 {
-    unsigned recent = 0, background = 0, active = 0, bins = 0;
+    unsigned recent = 0, background = 0, bins = 0;
     for (unsigned i = 0; i < f->count; ++i) {
         unsigned mean = f->mean[(f->next + QR_WAKE_HISTORY - 1 - i) % QR_WAKE_HISTORY];
         if (i < QR_WAKE_RECENT) {
             recent += mean;
         } else {
             background += mean;
-            active += mean >= 96;
             ++bins;
         }
     }
     if (bins) background /= bins;
     if (f->count) recent /= f->count - bins;
-    // MN7's reported candidate scores differ from its internal threshold.
-    // Trust the winning command except for weak scores in sustained noise.
-    bool sustained = bins >= 12 && active * 3 >= bins * 2 && recent * 2 < 3 * background;
-    unsigned threshold = sustained ? 12 : 0;
-    return (qr_wake_decision_t){background, recent, threshold,
-                                score >= threshold / 100.0f && score <= 1.0f};
+    return (qr_wake_levels_t){background, recent};
 }

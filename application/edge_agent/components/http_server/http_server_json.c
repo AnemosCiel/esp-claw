@@ -4,12 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "http_server_priv.h"
-#if CONFIG_QWEN_REALTIME_ONLY
-#include "s31_json.h"
-#endif
 
 #include <stdlib.h>
-#include <string.h>
 
 esp_err_t http_server_send_embedded_file(httpd_req_t *req,
                                          const uint8_t *start,
@@ -52,47 +48,4 @@ esp_err_t http_server_send_json_response(httpd_req_t *req, cJSON *root)
     esp_err_t err = httpd_resp_sendstr(req, payload);
     free(payload);
     return err;
-}
-
-esp_err_t http_server_parse_json_body(httpd_req_t *req, cJSON **out_root)
-{
-    if (!out_root || req->content_len <= 0 || req->content_len > 8192) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    char *body = calloc(1, req->content_len + 1);
-    if (!body) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    size_t received = 0;
-    while (received < req->content_len) {
-        int ret = httpd_req_recv(req, body + received, req->content_len - received);
-        if (ret <= 0) {
-            free(body);
-            return (ret == HTTPD_SOCK_ERR_TIMEOUT) ? ESP_ERR_TIMEOUT : ESP_FAIL;
-        }
-        received += ret;
-    }
-
-#if CONFIG_QWEN_REALTIME_ONLY
-    cJSON *root = s31_json_parse(body, received, 8192, 8, 256);
-#else
-    cJSON *root = cJSON_Parse(body);
-#endif
-    free(body);
-    if (!root) {
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-
-    *out_root = root;
-    return ESP_OK;
-}
-
-void http_server_json_read_string(cJSON *root, const char *key, char *buffer, size_t buffer_size)
-{
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(root, key);
-    if (cJSON_IsString(item)) {
-        strlcpy(buffer, item->valuestring, buffer_size);
-    }
 }

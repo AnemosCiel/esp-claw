@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -54,4 +53,3 @@ static inline qr_guard_hit_t qr_guard_hit(qr_wake_guard_t *g, int64_t now)
     g->pending = false;
     return QR_GUARD_CONFIRMED;
 }
-#endif

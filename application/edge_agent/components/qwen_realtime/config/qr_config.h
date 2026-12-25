@@ -15,14 +15,10 @@ typedef struct {
     char model[96];
     char voice[128];
     char vad_mode[24];
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     unsigned char reserved[702];
     char default_city[64]; /* Empty selects IP location for local weather. */
     char custom_voice[257]; /* V2 reserved tail. Empty keeps the built-in voice. */
-    unsigned char idle_seconds; /* Last byte of V2. Zero on legacy media. */
-#else
-    unsigned char reserved[1024]; /* Keep the V2 blob size. Must be zero on write. */
-#endif
+    unsigned char idle_seconds;
 } qr_config_t;
 
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
@@ -37,8 +33,6 @@ static inline const char *qr_effective_voice(const qr_config_t *cfg)
 #endif
 
 void qr_config_defaults(qr_config_t *out);
-/* NVS decode only. Upgrade validated legacy records in memory, never persist here. */
-bool qr_config_decode_saved(qr_config_t *cfg);
 bool qr_config_valid(const qr_config_t *cfg);
 bool qr_config_needs_workspace(const qr_config_t *cfg);
 const char *qr_config_masked_key(const qr_config_t *cfg);

@@ -3,7 +3,7 @@
 
 #include <string.h>
 
-// These slots are shared by QRP1 style records and QRA2 interruption audio.
+// These slots are shared by profile styles and QRA2 interruption audio.
 // Changing their order would require migrating both formats.
 typedef enum {
     QR_VOICE_MOMO = 0,

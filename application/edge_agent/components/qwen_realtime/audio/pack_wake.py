@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Package the installed ESP-SR models for the selected OTA image."""
+"""Package the installed ESP-SR models for the S31 OTA image."""
 
 import argparse
 from pathlib import Path
@@ -31,7 +31,7 @@ def align_s31(raw: bytes) -> bytes:
     return bytes(image)
 
 
-def pack(sr: Path, output: Path, s31: bool = False) -> None:
+def pack(sr: Path, output: Path) -> None:
     sys.path.insert(0, str(sr / "model"))
     from pack_model import pack_models
 
@@ -41,32 +41,26 @@ def pack(sr: Path, output: Path, s31: bool = False) -> None:
         # MN7 creates its initial registry from this memory-mapped text. End
         # explicitly at NUL and keep the following model data word aligned.
         (root / "fst").mkdir()
-        phrases = ("da xiao jie", "deng yi xia", "zan ting", "ting yi xia")
-        if s31:
-            shutil.copytree(sr / "model" / "wakenet_model" / "wn10_sophia", root / "wn10_sophia")
-            phrases = phrases[1:]
+        shutil.copytree(sr / "model" / "wakenet_model" / "wn10_sophia", root / "wn10_sophia")
+        phrases = ("deng yi xia", "zan ting", "ting yi xia")
         commands = "".join(f"{i},{phrase}\n" for i, phrase in enumerate(phrases, 1)).encode("ascii")
         (root / "fst" / "commands_cn.txt").write_bytes(commands + bytes(4 - len(commands) % 4))
         vocab = set((root / "mn7_cn" / "vocab").read_text(encoding="utf-8").split())
         if not all("▁" + syllable in vocab for phrase in phrases for syllable in phrase.split()):
-            raise ValueError("Missing Chinese wake syllable")
+            raise ValueError("Missing Chinese interrupt syllable")
         pack_models(str(root))
-        raw = (root / "srmodels.bin").read_bytes()
-        if s31:
-            raw = align_s31(raw)
+        raw = align_s31((root / "srmodels.bin").read_bytes())
 
-    if not 0 < len(raw) <= (4 if s31 else 3) * 1024 * 1024:
+    if not 0 < len(raw) <= 4 * 1024 * 1024:
         raise ValueError("Unexpected ESP-SR model size")
     payload = zlib.compress(raw, level=9)
     # Retain the Espressif license in the firmware, outside the compressed stream.
     output.write_bytes(struct.pack("<II", len(raw), len(payload)) + payload + (sr / "LICENSE").read_bytes())
-    models = "WakeNet10 Sophia + MultiNet7 CN" if s31 else "MultiNet7 CN"
-    print(f"{models}: {len(raw)} bytes in PSRAM, {output.stat().st_size} bytes in flash")
+    print(f"WakeNet10 Sophia + MultiNet7 CN: {len(raw)} bytes in PSRAM, {output.stat().st_size} bytes in flash")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("sr", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--s31", action="store_true")
     pack(**vars(parser.parse_args()))

@@ -9,7 +9,6 @@
 #include "engine.h"
 #include "esp_log.h"
 #include "qr_output.h"
-#include "qr_profile.h"
 #include "qr_script_store.h"
 #include "realtime_control_platform.h"
 #if S31_WAVE3
@@ -101,9 +100,6 @@ void s31_runtime_init(void)
         const char *error = s31_seed_defaults();
         seeded = !error;
         if (error) ESP_LOGW(TAG, "Scripts unavailable: %s", error);
-        if (qr_profile_migrate() != QR_PROFILE_OK) {
-            ESP_LOGW(TAG, "Guest mode: %s", qr_profile_diag());
-        }
     } else {
         ESP_LOGW(TAG, "Guest mode, DATA unavailable: %s", data_store_reason());
     }

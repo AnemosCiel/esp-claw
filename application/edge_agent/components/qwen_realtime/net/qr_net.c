@@ -1319,15 +1319,10 @@ static void prefetch(net_t *n)
     qr_persona_t *p = &n->buf->persona;
     qr_persona_open(p, n->cfg);
     bool prepared = p->loaded && qr_cache_prepare(&p->profile);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     prepared = prepared && !prefetch_stop(n) &&
                qr_prefetch_update(n->buf->update, sizeof(n->buf->update), n->cfg, &p->profile);
-#endif
     qr_persona_close(p);
     if (!prepared || prefetch_stop(n) ||
-#if !defined(S31_WAVE4) || S31_WAVE4 != 1
-        !qr_prefetch_update(n->buf->update, sizeof(n->buf->update), n->cfg->model, n->cfg->voice) ||
-#endif
         tcpip_try_callback(resolve_boot_host, n) != ERR_OK) goto done;
     while (!atomic_load(&boot_dns) && !prefetch_stop(n)) vTaskDelay(pdMS_TO_TICKS(POLL_MS));
     if (atomic_load(&boot_dns) != 1 || prefetch_stop(n) || !sta_up() ||
@@ -1374,11 +1369,7 @@ static void rx_worker(void *arg)
         qr_audio_set_ready(n->audio, false, 0);
         qr_audio_arm_wake(n->audio);
         if (!n->keep_error) {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
             qr_status_set("sleeping", "Say Sophia to start");
-#else
-            qr_status_set("sleeping", "Say 大小姐 to start");
-#endif
         }
         while (!qr_audio_take_wake(n->audio, boot ? 250 : 1000)) {
             if (boot && sta_up() && time(NULL) >= 1704067200) {

@@ -233,45 +233,6 @@ static void set_model_query(qr_config_t *cfg, size_t base_len)
     strcpy(cfg->ws_url + base_len, QR_QUERY QR_DEFAULT_MODEL);
 }
 
-bool qr_config_decode_saved(qr_config_t *cfg)
-{
-    /* Validate the original address and model pair before normalizing it.
-     * Never change the host associated with an existing key. */
-    if (validate_fields(cfg) || !query_matches(cfg)) return false;
-    size_t base_len = (size_t)(strchr(cfg->ws_url, '?') - cfg->ws_url);
-    if (sizeof(QR_QUERY QR_DEFAULT_MODEL) > sizeof(cfg->ws_url) - base_len) return false;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
-    bool retired = !reserved_empty(cfg);
-    if (!cfg->idle_seconds) {
-        /* Before the idle setting existed, all 1024 tail bytes were reserved.
-         * Never interpret private record bytes as voice or location data. */
-        for (size_t i = 0; i < sizeof(cfg->default_city); ++i) {
-            if (cfg->default_city[i]) retired = true;
-        }
-        for (size_t i = 0; i < sizeof(cfg->custom_voice); ++i) {
-            if (cfg->custom_voice[i]) retired = true;
-        }
-    }
-    if (!cfg->idle_seconds || retired) cfg->idle_seconds = 15;
-    if (retired) {
-#else
-    if (!reserved_empty(cfg)) {
-#endif
-        /* A retired private mode must never silently start an ordinary session. */
-        cfg->enabled = false;
-        memset(cfg->reserved, 0, sizeof(cfg->reserved));
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
-        memset(cfg->default_city, 0, sizeof(cfg->default_city));
-        memset(cfg->custom_voice, 0, sizeof(cfg->custom_voice));
-#endif
-        strcpy(cfg->vad_mode, "semantic_vad");
-    }
-    if (qr_voice_id(cfg->voice) == QR_VOICE_COUNT) strcpy(cfg->voice, QR_DEFAULT_VOICE);
-    strcpy(cfg->model, QR_DEFAULT_MODEL);
-    set_model_query(cfg, base_len);
-    return !validate_current(cfg);
-}
-
 const char *qr_config_prepare(qr_config_t *next, const qr_config_t *saved, bool clear_key)
 {
     if (!next || !qr_config_valid(saved) || saved == next) {
@@ -286,7 +247,7 @@ const char *qr_config_prepare(qr_config_t *next, const qr_config_t *saved, bool 
     const char *err = validate_current(next);
     if (err) return err;
     if (*end && strcmp(end, QR_QUERY QR_DEFAULT_MODEL)) return "Unexpected endpoint model";
-    /* Keep legacy records readable and allow disabling an incomplete setup. */
+    /* Allow disabling an incomplete setup. */
     if (qr_config_needs_workspace(next)) {
         bool default_template = equal_part(next->ws_url, end, "wss://dashscope.aliyuncs.com" QR_PATH);
         if (next->enabled || (changed && !default_template)) {
