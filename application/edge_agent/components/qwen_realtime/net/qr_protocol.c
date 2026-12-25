@@ -630,8 +630,11 @@ static qr_action_t server_error(const cJSON *root)
         equals(code, "QuotaExceeded") || equals(code, "insufficient_quota")) {
         return QR_LIMIT_ERROR;
     }
-    // An overflow cancellation can cross the end of the same response.
-    if ((id && !strncmp(id, "qr_cancel_", 10)) || equals(code, "response_cancel_not_active")) {
+    // DashScope can omit both identifiers when cancellation races response creation or completion.
+    const char *message = field(err, "message");
+    static const char prefix[] = "Cannot cancel response";
+    if ((id && !strncmp(id, "qr_cancel_", 10)) || equals(code, "response_cancel_not_active") ||
+        (message && (!strncmp(message, prefix, sizeof(prefix) - 1) || strstr(message, "no active response")))) {
         return QR_IGNORE;
     }
     return QR_SERVER_ERROR;
