@@ -1,8 +1,10 @@
 """Incremental ESP32-S31 voice firmware build. No flashing."""
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "application/edge_agent"
@@ -10,6 +12,21 @@ BUILD = ROOT / ".ci/build-rt"
 IDF = Path(os.getenv("IDF_PATH") or Path(os.environ["LOCALAPPDATA"]) / "EdgeCraft/idf611")
 TOOLS = Path(os.getenv("IDF_TOOLS_PATH") or "C:/Espressif/tools")
 SLOT = 5 * 1024 * 1024
+
+
+def check_sophia(app):
+    packed = (BUILD / "esp-idf/qwen_realtime/qr_mn7.z").read_bytes()
+    if packed not in app.read_bytes():
+        sys.exit("S31 wake model missing from APP")
+    raw = zlib.decompress(packed[8:])
+    # ESP-SR stores a 32-byte model name and file count, then 40-byte file entries.
+    header = struct.pack("<32sI", b"wn10_sophia", 2)
+    offset = raw.find(header)
+    if offset < 0:
+        sys.exit("Expected two files in wn10_sophia")
+    files = struct.unpack_from("<32s8x32s", raw, offset + len(header))
+    if {name.rstrip(b"\0") for name in files} != {b"wn10_data", b"_MODEL_INFO_"}:
+        sys.exit("Invalid wn10_sophia filenames")
 
 
 def main():
@@ -45,6 +62,7 @@ def main():
         sys.stdout.buffer.write(result.stdout)
         return result.returncode
     app = BUILD / "edge_agent.bin"
+    check_sophia(app)
     size = app.stat().st_size
     print(f"{app}  {size:,} B  OTA {size / SLOT:.4%}")
     if size > SLOT * 0.95:

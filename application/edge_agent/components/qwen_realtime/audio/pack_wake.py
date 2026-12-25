@@ -13,8 +13,7 @@ import zlib
 def align_s31(raw: bytes) -> bytes:
     # srmodel_load points directly into PSRAM. The SDK writes payloads in
     # filesystem order, so move tensors before the variable-length metadata.
-    # Header (472) + terminated commands (40) puts the first tensor at 512.
-    order = [b"commands_cn.txt", b"wn10_data_p1", b"wn10_data_p2", b"mn7_index", b"mn7_data"]
+    order = [b"commands_cn.txt", b"wn10_data", b"mn7_index", b"mn7_data"]
     pos, entries = 4, []
     for _ in range(struct.unpack_from("<I", raw)[0]):
         count = struct.unpack_from("<I", raw, pos + 32)[0]
@@ -33,15 +32,16 @@ def align_s31(raw: bytes) -> bytes:
 
 def pack(sr: Path, output: Path) -> None:
     sys.path.insert(0, str(sr / "model"))
+    from movemodel import copy_wn10_model
     from pack_model import pack_models
 
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         shutil.copytree(sr / "model" / "multinet_model" / "mn7_cn", root / "mn7_cn")
+        copy_wn10_model(sr / "model" / "wakenet_model" / "wn10_sophia", root / "wn10_sophia", "esp32s31")
         # MN7 creates its initial registry from this memory-mapped text. End
         # explicitly at NUL and keep the following model data word aligned.
         (root / "fst").mkdir()
-        shutil.copytree(sr / "model" / "wakenet_model" / "wn10_sophia", root / "wn10_sophia")
         phrases = ("deng yi xia", "zan ting", "ting yi xia")
         commands = "".join(f"{i},{phrase}\n" for i, phrase in enumerate(phrases, 1)).encode("ascii")
         (root / "fst" / "commands_cn.txt").write_bytes(commands + bytes(4 - len(commands) % 4))
