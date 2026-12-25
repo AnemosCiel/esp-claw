@@ -187,8 +187,8 @@ export default function RealtimeApp() {
                   <span class="rh-sb-foot-sub">
                     {voiceTabActive()
                       ? zh()
-                        ? '唤醒词：大小姐'
-                        : 'Wake: 大小姐'
+                        ? '唤醒词：Sophia'
+                        : 'Wake: Sophia'
                       : `MODE: ${appStatus()?.wifi_mode?.toUpperCase() || '—'}`}
                   </span>
                 </>

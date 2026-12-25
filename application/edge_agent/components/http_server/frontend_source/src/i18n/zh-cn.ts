@@ -70,12 +70,16 @@ export const zhCn: Dict = {
   navLlm: 'LLM 设置',
   navQwen: 'Qwen Realtime',
   qwenDescription: '待机和播放时不上传麦克风音频。确认插话后会发送暂存的开头。开始聆听后，设备会将声音发给百炼，连接期间最多暂存 1.28 秒。服务可能产生费用，请征得在场人员同意并使用可信网络。',
-  qwenSleeping: '等待唤醒 · 大小姐',
+  qwenSleeping: import.meta.env.MODE === 'realtime' ? '等待唤醒 · Sophia' : '等待唤醒 · 大小姐',
   qwenConversation: '最近一次对话',
-  qwenWakeNone: '开机后尚未识别到唤醒词。请确认已启用语音对话，再靠近设备说“大小姐”。',
+  qwenWakeNone: import.meta.env.MODE === 'realtime'
+    ? '开机后尚未识别到唤醒词。请确认已启用语音对话，再靠近设备说“Sophia”。'
+    : '开机后尚未识别到唤醒词。请确认已启用语音对话，再靠近设备说“大小姐”。',
   qwenWakePending: '已唤醒，正在连接或重连。请稍后刷新。',
   qwenWakeReady: '读取时对话连接已就绪。',
-  qwenWakeIdle: '已自动待机。再说“大小姐”即可唤醒。',
+  qwenWakeIdle: import.meta.env.MODE === 'realtime'
+    ? '已自动待机。再说“Sophia”即可唤醒。'
+    : '已自动待机。再说“大小姐”即可唤醒。',
   qwenWakeCommand: '已按语音指令结束对话，设备仍在待机。',
   qwenWakeFailed: '连接未能建立或恢复。请检查后重新唤醒。',
   qwenWakeUnknown: '本次唤醒状态不明，请稍后刷新。',
@@ -93,7 +97,9 @@ export const zhCn: Dict = {
   qwenIssueReceive: '接收消息异常或积压，请检查服务地址和网络后重试。',
   qwenIssueLocal: '设备未能准备好连接，请重启后重试。',
   qwenIssueEndpoint: '服务地址发生重定向，请填写业务空间的最终 WSS 地址。',
-  qwenNoConversation: '本次唤醒后还没有就绪的连接。说“大小姐”后可以直接提问，再刷新查看。',
+  qwenNoConversation: import.meta.env.MODE === 'realtime'
+    ? '本次唤醒后还没有就绪的连接。说“Sophia”后可以直接提问，再刷新查看。'
+    : '本次唤醒后还没有就绪的连接。说“大小姐”后可以直接提问，再刷新查看。',
   qwenStatsRefresh: '刷新统计',
   qwenStatsError: '刷新失败，仍显示上次读取的统计。请稍后重试。',
   qwenStatsHint: '请手动刷新。统计保留至下次唤醒或重启，不保存录音。用打断词正常插话也计入本地打断。',
@@ -113,10 +119,10 @@ export const zhCn: Dict = {
   qwenMaxGap: '下行音频最大到包间隔',
   qwenOverflows: '播放缓冲溢出次数',
   qwenWakeGuide: import.meta.env.MODE === 'realtime'
-    ? '说“大小姐”后可以直接提问。如果停顿，千问会用当前音色自然回应。网络异常时可能听到短提示音。普通回答后默认可追问 15 秒，灯控成功后 8 秒，唤醒、打断或她提问后 30 秒。试试“把灯调成蓝色”。说“晚安”“我先去忙了”“就聊到这吧”“关机”或“没叫你”，她会根据语境回应并决定是否待机。设备不断电，普通超时安静待机。'
+    ? '说“Sophia”后可以直接提问。如果停顿，千问会用当前音色自然回应。普通回答后默认可追问 15 秒，灯控成功后 8 秒，唤醒、打断或她提问后 30 秒。说“我在看电影/打电话/没叫你”会自动通过内置 Lua 技能开启高门槛两声 Sophia 防误唤；说“晚安”“关机”或“闭嘴”她会自然道别并待机。'
     : '说“大小姐”后可以直接提问。如果停顿，千问会用当前音色自然回应。网络异常时可能听到短提示音。普通回答后可追问 8 秒，灯控成功后 3 秒，唤醒、打断或她提问后 30 秒。试试“把灯调成蓝色”。说“晚安”“我先去忙了”“就聊到这吧”或“关机”，她会根据语境回应并决定是否待机。设备不断电，普通超时安静待机。',
-  qwenConsole: '大小姐 · 无线与语音设置',
-  qwenPersonaTitle: '大小姐 · 人设',
+  qwenConsole: import.meta.env.MODE === 'realtime' ? 'Sophia · 无线与语音设置' : '大小姐 · 无线与语音设置',
+  qwenPersonaTitle: import.meta.env.MODE === 'realtime' ? 'Sophia · 人设' : '大小姐 · 人设',
   qwenPersonaOpen: '人设与记忆 →',
   qwenPersonaBack: '← 返回配网页',
   qwenPersonaDiscard: '确定放弃本页的音色选择和未保存的自定义内容吗？',
@@ -129,7 +135,9 @@ export const zhCn: Dict = {
   qwenProfileTitle: '表达与记忆',
   qwenProfileOpen: '自定义',
   qwenProfileClose: '收起自定义',
-  qwenProfileVoices: '说“大小姐”唤醒。换个声音，性格底色和共同记忆不变。',
+  qwenProfileVoices: import.meta.env.MODE === 'realtime'
+    ? '说“Sophia”唤醒。换个声音，性格底色和共同记忆不变。'
+    : '说“大小姐”唤醒。换个声音，性格底色和共同记忆不变。',
   qwenProfileMore: '更多 · 情绪、记忆与共同底色',
   qwenProfileStyle: '{voice} 表达补充（选填）',
   qwenProfileStyleHint: '只影响 {voice} 的说话方式，对所有人有效。留空使用默认风格。保存时一并保存各音色的补充。',
@@ -179,7 +187,9 @@ export const zhCn: Dict = {
   qwenProfileGuest: '访客',
   qwenProfileActive: '当前使用 · {slot}',
   qwenProfileViewing: '正在查看 · {slot}',
-  qwenProfileManual: '大小姐不会自动识别谁在说话。选下方档案只查看，点「保存并切换」才会换人。',
+  qwenProfileManual: import.meta.env.MODE === 'realtime'
+    ? 'Sophia 不会自动识别谁在说话。选下方档案只查看，点「保存并切换」才会换人。'
+    : '大小姐不会自动识别谁在说话。选下方档案只查看，点「保存并切换」才会换人。',
 
   qwenProfileRelation: '我们的关系和相处方式',
   qwenProfileCare: '情绪与陪伴',
@@ -231,7 +241,9 @@ export const zhCn: Dict = {
   qwenSaveError: '语音配置未确认，请检查 API Key 后重试。',
   qwenPartial: 'Wi-Fi 已保存，语音配置未确认。未请求重启，请检查 API Key 和网络后重试。',
   qwenAdvancedWifi: '配网信息已修改。请先完成配网，或撤销网络更改后单独保存高级设置。',
-  qwenReconnect: '设置已保存，尚未确认设备重新上线。热点可能暂时断开，请重新连接热点或从同一局域网访问设备。上线后说“大小姐”即可接着提问。',
+  qwenReconnect: import.meta.env.MODE === 'realtime'
+    ? '设置已保存，尚未确认设备重新上线。热点可能暂时断开，请重新连接热点或从同一局域网访问设备。上线后说“Sophia”即可接着提问。'
+    : '设置已保存，尚未确认设备重新上线。热点可能暂时断开，请重新连接热点或从同一局域网访问设备。上线后说“大小姐”即可接着提问。',
   qwenVerify: '设备使用自签名证书。首次打开 HTTPS 页面或证书变更时，请查看浏览器证书详情，逐位比对开发板串口输出的 SHA-256 证书指纹。指纹一致后再输入密码和密钥，无法确认时请关闭页面。',
   qwenOpenHttps: '通过 HTTPS 配置 Qwen Realtime',
   qwenStorageReadonly: '配置存储初始化失败，或数据格式与当前固件不兼容。设备已进入只读模式，未擦除原数据。请保留现有数据，查看开发板串口日志，先备份配置分区，再恢复兼容的固件或备份。恢复前无法配网、设置密钥或启动对话。',

@@ -376,8 +376,8 @@ export const RhodesTasksView: Component<{
             <code class="rh-task-file">qwen_realtime.c</code>
             <p class="rh-task-desc">
               {zh()
-                ? '独占 I2C0 / I2S0 / ES8311 与功放，本地唤醒「大小姐」并连接百炼实时语音。'
-                : 'Owns I2C0/I2S0/ES8311/PA, listens for wake word and streams realtime voice.'}
+                ? '独占 I2C0 / I2S0 / ES8311 与功放，本地 WakeNet 10 唤醒「Sophia」并连接百炼实时语音。'
+                : 'Owns I2C0/I2S0/ES8311/PA, listens for WakeNet 10 “Sophia” and streams realtime voice.'}
             </p>
             <div class="rh-task-box">
               <span>{zh() ? '当前策略（默认锁定）' : 'Locked defaults'}</span>

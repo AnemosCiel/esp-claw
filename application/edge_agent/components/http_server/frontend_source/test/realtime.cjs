@@ -110,7 +110,7 @@ async function mountApp(opts = {}) {
     wifi_mode: 'apsta',
     storage_base_path: '/data',
     qwen_state: 'sleeping',
-    qwen_reason: 'Say 大小姐 to start',
+    qwen_reason: 'Say Sophia to start',
     qwen_https: true,
     qwen_model: omni38,
     qwen_wifi_modes: true,
@@ -270,10 +270,10 @@ async function mountApp(opts = {}) {
 }
 
 async function runTests() {
-  // 1. Static bundle security & 3-syllable wake invariants
-  check(html.includes('“大小姐”') && html.includes('· 大小姐') && !html.includes('千问大小姐'),
-    'Dedicated bundle uses only the three-syllable wake word');
-  for (const retired of ['Serena', 'xuxiaoqiao_v3.1']) {
+  // 1. Static bundle security & WakeNet 10 Sophia invariants
+  check(html.includes('“Sophia”') && html.includes('· Sophia') && !html.includes('千问大小姐') && !html.includes('大小姐'),
+    'Dedicated bundle uses WakeNet 10 Sophia wake word consistently');
+  for (const retired of ['Serena', 'xuxiaoqiao_v3.1', 'Cherry', 'Chelsie']) {
     check(!html.includes(retired), 'No retired legacy voice label in dedicated bundle: ' + retired);
   }
   const models = [...new Set(html.match(/qwen[a-z0-9._-]*-(?:omni|audio)(?:-[a-z0-9._]+)*-realtime(?:-[a-z0-9._]+)*/gi) || [])];

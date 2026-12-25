@@ -406,7 +406,7 @@ export const RhodesVoiceView: Component<{
       <header class="qc-hud rh-hud">
         <div class="rh-hud-left">
           <h1>
-            ESP-CLAW S31 <span>//</span> {zh() ? '语音交互控制台 · 大小姐' : 'VOICE CONSOLE · 大小姐'}
+            ESP-CLAW S31 <span>//</span> {zh() ? '语音交互控制台 · Sophia' : 'VOICE CONSOLE · Sophia'}
           </h1>
           <Show when={available()}>
             <div class="rh-subtabs" role="tablist" aria-label={zh() ? '语音台子页' : 'Voice sub-views'}>
@@ -678,8 +678,8 @@ export const RhodesVoiceView: Component<{
                         </b>
                         <span class="rh-hero-sub">
                           {zh()
-                            ? '唤醒词「大小姐」 · 打断词：等一下 / 暂停 / 停一下'
-                            : 'Wake: 大小姐 · Stop: 等一下 / 暂停 / 停一下'}
+                            ? 'WakeNet 10「Sophia」 · 打断词：等一下 / 暂停 / 停一下'
+                            : 'WakeNet 10 “Sophia” · Stop: 等一下 / 暂停 / 停一下'}
                         </span>
                       </div>
                     </div>
@@ -688,8 +688,8 @@ export const RhodesVoiceView: Component<{
 
                     <div class="rh-voice-cap-strip">
                       {zh()
-                        ? '问候预取就绪 · 自然道别已启用 · 主动休眠全意图（晚安/关机/闭嘴/没叫你）'
-                        : 'Greeting prefetch · Natural farewell · Full-intent sleep'}
+                        ? '问候预取就绪 · 自然道别 · Lua 语义防误唤（观影/通话/没叫你→两声 Sophia）'
+                        : 'Greeting prefetch · Natural farewell · Lua double-wake guard'}
                     </div>
                     <Show when={voiceState() !== 'sleeping' && appStatus()?.qwen_reason}>
                       <p class="qc-note" classList={{ 'qc-warning': voiceState() === 'error' }}>
