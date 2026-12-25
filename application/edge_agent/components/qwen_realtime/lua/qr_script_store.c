@@ -218,7 +218,8 @@ static data_status_t seed_catalog(bool upgrade)
 {
     for (size_t i = 0; i < ARRAY_LEN(qr_builtins); ++i) {
         const skill_builtin_t *b = &qr_builtins[i];
-        if (upgrade && strcmp(b->name, "local_weather") && strcmp(b->name, "wake_guard")) continue;
+        if (upgrade && strcmp(b->name, "local_weather") && strcmp(b->name, "wake_guard") &&
+            strcmp(b->name, "timer_alarm")) continue;
         char script[DATA_CATALOG_PATH], manifest[DATA_CATALOG_PATH];
         int n = snprintf(script, sizeof(script), "scripts/%s.lua", b->name);
         int m = snprintf(manifest, sizeof(manifest), "skills/%s.json", b->name);

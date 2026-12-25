@@ -22,7 +22,7 @@ typedef struct {
     uint8_t present;
     int32_t values[4];
     qr_skill_set_t set; // Borrowed from the wake or the retaining voice job.
-    char city[49];
+    char text[49];
     struct qr_skill_access *access; // Bound only by the retaining job.
 } qr_skill_call_t;
 

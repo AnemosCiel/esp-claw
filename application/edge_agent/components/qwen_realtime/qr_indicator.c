@@ -2,6 +2,7 @@
 #include "include/qr_indicator.h"
 #include "include/qr_output.h"
 #include "qr_light.h"
+#include "qr_wake.h"
 #include "engine.h"
 
 #ifdef ESP_PLATFORM
@@ -67,6 +68,7 @@ static uint32_t desired(void)
     if (led.net == QR_NET_OFFLINE) return 0x403000;
     if (led.manual) return led.manual_rgb;
     if (led.voice == QR_IND_IDLE && led.pulse_until > esp_timer_get_time()) return 0x002010;
+    if (led.voice == QR_IND_IDLE && qr_wake_guard_active()) return 0x080400;
     if (led.voice == QR_IND_PROCESSING) {
         // A 1.28 s triangle on blue only. Stay within the usual 64 peak.
         unsigned step = (esp_timer_get_time() / 40000) % 32;
@@ -344,7 +346,9 @@ static TickType_t service(void)
     bool changed = !led.known || led.displayed != rgb;
     bool animate = !overridden() && !led.manual &&
                    (led.voice == QR_IND_PROCESSING || (led.voice == QR_IND_IDLE && rgb == 0x002010));
+    bool amber = !led.manual && rgb == 0x080400;
     unlock_led();
+    if (!changed && amber) return pdMS_TO_TICKS(1000);
     if (!changed) return animate ? pdMS_TO_TICKS(40) + 1 : portMAX_DELAY;
     return refresh(phase, rgb, false) ? retry : 0;
 }

@@ -10,7 +10,7 @@
     "结合人设和语境用一句话自然道别，不套模板，播完回待机，不追问、不辩解、不断电、不关灯、不声称断电。" \
     "打断续聊（等一下、暂停）、尚有请求（我要睡了给我讲个故事）、否定、转述、讨论他人或询问词义时不调用。"
 _Static_assert(QR_UPDATE_CAP == 24 * 1024 && QR_TOOLS_MAX_BYTES == 8192, "session budgets");
-_Static_assert(SKILL_REGISTRY_MAX + 5 == 18 && QR_MEMORY_COUNT == 10, "S31 allocation");
+_Static_assert(SKILL_REGISTRY_MAX + 5 == 19 && QR_MEMORY_COUNT == 10, "S31 allocation");
 
 #include <limits.h>
 #include <stdio.h>
@@ -90,7 +90,7 @@ static char *background(const qr_profile_t *p, qr_voice_id_t id, qr_history_t hi
         }
     }
     if (history.count) {
-        cJSON *items = cJSON_AddArrayToObject(data, "本次唤醒内已结束的对话节选");
+        cJSON *items = cJSON_AddArrayToObject(data, "近期已结束的对话节选");
         if (!items) goto done;
         for (size_t i = 0; i < history.count; ++i) {
             cJSON *turn = cJSON_CreateObject();
@@ -131,6 +131,7 @@ static size_t persona_instructions(char *dst, size_t cap, const char *voice, con
         "本人本轮说正在看电影、看电视、刷视频（reason=media）、打电话、开会（call）或纠正误唤醒（false_wake），"
         "先单独调用skill_wake_guard，mode=strict，明确时长用minutes。成功后简短确认需连喊两声Sophia，"
         "随即调用end_conversation。误唤醒时轻应或致歉。失败或缺少技能则如实说明。看完了、打完电话了、恢复正常唤醒用skill_wake_guard，mode=normal。"
+        "倒计时或定时提醒请用skill_timer_alarm，时长5秒至3小时。"
         "关灯只调用set_light，三个分量都为零。"
         "调色时把要求转换为RGB，调用set_light并根据结果简短回应。"
         "问你会什么、有哪些功能或技能时调用list_skills，按清单介绍本地技能，也可提及聊天、控灯等基本功能。"

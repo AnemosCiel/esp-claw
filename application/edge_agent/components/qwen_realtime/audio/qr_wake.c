@@ -43,6 +43,19 @@ struct qr_wake {
 static portMUX_TYPE guard_lock = portMUX_INITIALIZER_UNLOCKED;
 static int64_t guard_deadline;
 
+static int64_t guard_until(void)
+{
+    portENTER_CRITICAL(&guard_lock);
+    int64_t deadline = guard_deadline;
+    portEXIT_CRITICAL(&guard_lock);
+    return deadline;
+}
+
+bool qr_wake_guard_active(void)
+{
+    return guard_until() > esp_timer_get_time();
+}
+
 int qr_wake_guard_set(bool strict, int minutes)
 {
     int duration = qr_guard_minutes(strict, minutes);
@@ -77,9 +90,7 @@ static esp_err_t load_sophia(qr_wake_handle_t w)
 
 static void sync_guard(qr_wake_handle_t w, int64_t now, bool reset)
 {
-    portENTER_CRITICAL(&guard_lock);
-    int64_t deadline = guard_deadline;
-    portEXIT_CRITICAL(&guard_lock);
+    int64_t deadline = guard_until();
     // Playback uses the model's base threshold. Preserve the global standby deadline.
     qr_guard_sync(&w->guard, w->interrupt ? 0 : deadline, now, reset);
     bool strict = w->guard.until_us != 0;
@@ -216,12 +227,14 @@ static qr_mn_result_t stop_result(qr_wake_handle_t w, esp_mn_state_t state)
     return outcome;
 }
 
-qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, bool interrupt)
+qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, bool interrupt, bool alarm)
 {
     int64_t now = esp_timer_get_time();
-    reset = reset || interrupt != w->interrupt;
+    // An offline ring accepts one Sophia without arming MN7 in standby.
+    bool playback = interrupt || alarm;
+    reset = reset || playback != w->interrupt;
     if (reset) {
-        w->interrupt = interrupt;
+        w->interrupt = playback;
         clean_detectors(w);
         w->log_at = now + 6000000;
         w->filter = (qr_wake_filter_t){0};

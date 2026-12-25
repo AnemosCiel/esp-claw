@@ -13,7 +13,7 @@ typedef struct {
 } qr_lua_arg_t;
 
 typedef struct {
-    char text[321]; // Two forecasts plus a 63-byte city. Other skills remain limited to 192.
+    char text[321]; // Two forecasts or three labeled timers. Other skills remain limited to 192.
     bool set_guard;
     int guard_minutes; // Staged until the retaining job validates the output. Zero restores normal.
     bool set_light;
@@ -40,5 +40,5 @@ typedef struct qr_skill_access {
     const skill_view_t *strict_view; // Borrowed from the retained job snapshot until resume.
 } qr_skill_access_t;
 
-const char *qr_lua_run_weather(const skill_view_t *view, const qr_lua_arg_t *args,
+const char *qr_lua_run_trusted(const skill_view_t *view, const qr_lua_arg_t *args,
                                size_t count, const qr_skill_access_t *access, qr_lua_result_t *out);

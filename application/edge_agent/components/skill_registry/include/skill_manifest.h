@@ -20,7 +20,7 @@ typedef enum {
     SKILL_PARAM_BOOL,
     SKILL_PARAM_ENUM,
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-    SKILL_PARAM_CITY,
+    SKILL_PARAM_TEXT,
 #endif
 } skill_param_type_t;
 
@@ -41,6 +41,7 @@ typedef struct {
     bool allow_light;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     bool allow_weather;
+    bool allow_timer;
     bool allow_wake_guard;
 #endif
     skill_param_t params[SKILL_MAX_PARAMS];
@@ -65,8 +66,8 @@ bool skill_manifest_args(const skill_manifest_t *m, const char *json, size_t len
                          uint8_t *present, int32_t values[SKILL_MAX_PARAMS]);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
 // Only the trusted local_weather manifest has a non-enum string.
-bool skill_manifest_args_city(const skill_manifest_t *m, const char *json, size_t len,
-                              uint8_t *present, int32_t values[SKILL_MAX_PARAMS], char city[49]);
+bool skill_manifest_args_text(const skill_manifest_t *m, const char *json, size_t len,
+                              uint8_t *present, int32_t values[SKILL_MAX_PARAMS], char text[49]);
 #endif
 bool skill_manifest_validate_args(const skill_manifest_t *m, uint8_t present,
                                   const int32_t values[SKILL_MAX_PARAMS]);

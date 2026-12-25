@@ -278,9 +278,10 @@ static bool parameter(skill_manifest_t *m, size_t *used, const cJSON *spec)
         return fields == 1;
     }
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-    if (m->allow_weather && !strcmp(p->name, "city")) {
+    if ((m->allow_weather && !strcmp(p->name, "city")) ||
+        (m->allow_timer && !strcmp(p->name, "label"))) {
         int32_t bytes;
-        p->type = SKILL_PARAM_CITY;
+        p->type = SKILL_PARAM_TEXT;
         return fields == 2 && is_text(type, "string") &&
                integer(field(spec, "maxLength"), &bytes) && bytes == 48;
     }
@@ -322,6 +323,7 @@ static bool decode(skill_manifest_t *m, const cJSON *root, const char *stem, boo
     unsigned fields = 1 + (light != NULL);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     // trusted is set by the registry only after byte comparison of BOTH files.
+    m->allow_timer = trusted && !m->lib_count && !strcmp(stem, "timer_alarm");
     m->allow_weather = trusted && !m->lib_count && !strcmp(stem, "local_weather");
     const cJSON *guard = field(rt, "allow_wake_guard");
     if (guard || !strcmp(stem, "wake_guard")) {
@@ -411,11 +413,11 @@ static bool argument(const skill_manifest_t *m, unsigned i, const cJSON *item, i
 bool skill_manifest_args(const skill_manifest_t *m, const char *json, size_t len,
                          uint8_t *present, int32_t values[SKILL_MAX_PARAMS])
 {
-    return skill_manifest_args_city(m, json, len, present, values, NULL);
+    return skill_manifest_args_text(m, json, len, present, values, NULL);
 }
 
-bool skill_manifest_args_city(const skill_manifest_t *m, const char *json, size_t len,
-                              uint8_t *present, int32_t values[SKILL_MAX_PARAMS], char city[49])
+bool skill_manifest_args_text(const skill_manifest_t *m, const char *json, size_t len,
+                              uint8_t *present, int32_t values[SKILL_MAX_PARAMS], char text[49])
 #else
 bool skill_manifest_args(const skill_manifest_t *m, const char *json, size_t len,
                          uint8_t *present, int32_t values[SKILL_MAX_PARAMS])
@@ -423,7 +425,7 @@ bool skill_manifest_args(const skill_manifest_t *m, const char *json, size_t len
 {
     if (!present || !values) return false;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-    if (city) city[0] = 0;
+    if (text) text[0] = 0;
 #endif
     *present = 0;
     memset(values, 0, sizeof(*values) * SKILL_MAX_PARAMS);
@@ -437,12 +439,13 @@ bool skill_manifest_args(const skill_manifest_t *m, const char *json, size_t len
         cJSON_ArrayForEach(item, root) {
             unsigned i = find_param(m, item->string);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-            if (i < m->count && m->params[i].type == SKILL_PARAM_CITY) {
-                if (!m->allow_weather || !city || !cJSON_IsString(item) || strlen(item->valuestring) > 48) {
+            if (i < m->count && m->params[i].type == SKILL_PARAM_TEXT) {
+                if ((!m->allow_weather && !m->allow_timer) || !text ||
+                    !cJSON_IsString(item) || strlen(item->valuestring) > 48) {
                     ok = false;
                     break;
                 }
-                strcpy(city, item->valuestring);
+                strcpy(text, item->valuestring);
                 bits |= 1u << i;
                 continue;
             }
@@ -507,7 +510,7 @@ static void emit_param(writer_t *w, const skill_manifest_t *m, unsigned i)
     } else if (p->type == SKILL_PARAM_BOOL) {
         emit(w, "\"boolean\"");
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-    } else if (p->type == SKILL_PARAM_CITY) {
+    } else if (p->type == SKILL_PARAM_TEXT) {
         emit(w, "\"string\",\"maxLength\":48");
 #endif
     } else {

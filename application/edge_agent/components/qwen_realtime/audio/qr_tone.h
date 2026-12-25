@@ -9,6 +9,7 @@ typedef enum {
     QR_TONE_SLEEP,
     QR_TONE_FAULT,
     QR_TONE_ALARM,
+    QR_TONE_ACK,
 } qr_tone_kind_t;
 
 // Native mono PCM16. Offset and count are in samples, with silence past the end.

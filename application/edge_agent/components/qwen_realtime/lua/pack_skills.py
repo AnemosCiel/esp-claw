@@ -17,7 +17,7 @@ DEFAULT_SCRIPTS = {
 }
 SCRIPTS_ROOT = Path(__file__).resolve().parents[3] / "fatfs_image" / "storage" / "scripts"
 SKILLS_ROOT = Path(__file__).resolve().with_name("skills")
-WAVE4_ONLY = frozenset(("local_weather", "wake_guard"))
+WAVE4_ONLY = frozenset(("local_weather", "wake_guard", "timer_alarm"))
 BUILTINS = frozenset((*DEFAULT_SCRIPTS, "device_status", "light_scene", "local_time", *WAVE4_ONLY))
 
 
@@ -166,7 +166,10 @@ def _package(path, files):
                 "invalid weather schema")
     else:
         for key, spec in props.items():
-            check_parameter(key, spec)
+            if path.name == "timer_alarm" and key == "label":
+                require(spec == {"type": "string", "maxLength": 48}, "invalid timer label")
+            else:
+                check_parameter(key, spec)
     require(not module or not rt.get("allow_light"), "calculator cannot control lights")
     return source, header[4:] + "\n"
 

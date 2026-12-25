@@ -4,6 +4,7 @@
 #endif
 #include "qr_lua.h"
 #include "qr_weather.h"
+#include "qr_timer.h"
 #include "qr_wake_guard.h"
 #define QR_TRUSTED_SKILLS 1
 
@@ -45,7 +46,7 @@ typedef struct {
     size_t length, count, offset;
     const skill_view_t *view;
 #if QR_TRUSTED_SKILLS
-    const qr_skill_access_t *weather;
+    const qr_skill_access_t *access;
     bool queried;
 #endif
     enum { LIB_UNLOADED, LIB_LOADING, LIB_LOADED } modules[SKILL_MAX_LIBS];
@@ -119,7 +120,7 @@ static bool cancelled(const run_t *r)
 {
     if (r->view && !skill_view_live(r->view)) return true;
 #if QR_TRUSTED_SKILLS
-    if (r->weather && !r->weather->current(r->weather->ctx)) return true;
+    if (r->access && !r->access->current(r->access->ctx)) return true;
 #endif
 #if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
     return !engine_epoch_valid(r->epoch);
@@ -316,7 +317,7 @@ static int weather(lua_State *L)
     run_t *r = context(L);
     const char *stop = interrupted(r);
     if (stop) return fail(L, stop);
-    if (!r->weather || r->queried) return deny_weather(L);
+    if (!r->access || r->queried) return deny_weather(L);
     if (lua_gettop(L) != 1 || lua_type(L, 1) != LUA_TSTRING) return fail(L, "invalid_city");
     size_t length;
     const char *city = lua_tolstring(L, 1, &length);
@@ -326,7 +327,7 @@ static int weather(lua_State *L)
     // Suspend only the script's wall clock while the bounded network call
     // owns the wait. The instruction budget and original epoch never reset.
     int64_t start = now_us();
-    const char *error = qr_weather_query(city, r->weather->default_city, weather_current, r, &w);
+    const char *error = qr_weather_query(city, r->access->default_city, weather_current, r, &w);
     r->deadline += now_us() - start;
     if (cancelled(r)) return fail(L, "cancelled");
     if (error) {
@@ -405,6 +406,48 @@ static int require_library(lua_State *L)
     return fail(L, "lib_denied");
 }
 
+static bool valid_text(const char *s, size_t n, size_t limit);
+
+static int timer_set(lua_State *L)
+{
+    size_t len;
+    const char *label = luaL_optlstring(L, 2, "", &len);
+    if (len && !valid_text(label, len, QR_TIMER_LABEL_BYTES)) return fail(L, "invalid_label");
+    const char *stop = interrupted(context(L));
+    if (stop) return fail(L, stop);
+    int id = qr_timer_set(luaL_checkinteger(L, 1), label);
+    if (id < 0) return fail(L, "timer_failed");
+    if (id) lua_pushinteger(L, id);
+    else lua_pushnil(L);
+    return 1;
+}
+
+static int timer_list(lua_State *L)
+{
+    qr_timer_info_t items[QR_TIMER_COUNT];
+    int count = qr_timer_list(items);
+    lua_createtable(L, count, 0);
+    for (int i = 0; i < count; ++i) {
+        lua_createtable(L, 0, 3);
+        lua_pushinteger(L, items[i].id);
+        lua_setfield(L, -2, "id");
+        lua_pushinteger(L, items[i].seconds);
+        lua_setfield(L, -2, "seconds");
+        lua_pushstring(L, items[i].label);
+        lua_setfield(L, -2, "label");
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+static int timer_cancel(lua_State *L)
+{
+    const char *stop = interrupted(context(L));
+    if (stop) return fail(L, stop);
+    lua_pushinteger(L, qr_timer_cancel(luaL_checkinteger(L, 1)));
+    return 1;
+}
+
 static int execute(lua_State *L)
 {
     run_t *r = context(L);
@@ -422,10 +465,18 @@ static int execute(lua_State *L)
     };
     unsigned grants = ENGINE_DIAGNOSTICS | (r->allow_light ? ENGINE_LIGHT : 0);
 #if QR_TRUSTED_SKILLS
-    if (r->weather) grants |= ENGINE_WEATHER;
+    if (r->access && r->view->manifest->allow_weather) grants |= ENGINE_WEATHER;
     if (r->view && r->view->manifest->allow_wake_guard) grants |= ENGINE_WAKE_GUARD;
 #endif
     engine_bind_caps(L, ENGINE_VOICE, grants, caps, sizeof(caps) / sizeof(caps[0]));
+    if (r->access && r->view->manifest->allow_timer) {
+        static const engine_capability_t timers[] = {
+            {ENGINE_VOICE, ENGINE_PURE, "timer", "set", timer_set, NULL},
+            {ENGINE_VOICE, ENGINE_PURE, "timer", "list", timer_list, NULL},
+            {ENGINE_VOICE, ENGINE_PURE, "timer", "cancel", timer_cancel, NULL},
+        };
+        engine_bind_caps(L, ENGINE_VOICE, grants, timers, sizeof(timers) / sizeof(timers[0]));
+    }
     if (r->view) {
         static const engine_capability_t loader = {
             ENGINE_VOICE, ENGINE_PURE, NULL, "require", require_library, NULL
@@ -496,7 +547,7 @@ static void run_vm(run_t *r)
         const char *s = lua_tolstring(L, -1, &n);
         size_t limit = MAX_TEXT;
 #if QR_TRUSTED_SKILLS
-        if (r->weather) limit = sizeof(r->result.text) - 1;
+        if (r->access) limit = sizeof(r->result.text) - 1;
 #endif
         if (valid_text(s, n, limit)) memcpy(r->result.text, s, n);
         else r->error = "invalid_result";
@@ -597,13 +648,15 @@ const char *qr_lua_run_bundle(const skill_view_t *view, const qr_lua_arg_t *args
     return run_skill(&r, args, count, out);
 }
 #if QR_TRUSTED_SKILLS
-const char *qr_lua_run_weather(const skill_view_t *view, const qr_lua_arg_t *args,
+const char *qr_lua_run_trusted(const skill_view_t *view, const qr_lua_arg_t *args,
                                size_t count, const qr_skill_access_t *access, qr_lua_result_t *out)
 {
     if (!access || !access->current || !view || !view->manifest ||
-        !view->manifest->allow_weather || view->manifest->lib_count ||
-        strcmp(view->manifest->name, "local_weather")) return "weather_denied";
-    run_t r = { .view = view, .weather = access };
+        view->manifest->lib_count) return "skill_denied";
+    const skill_manifest_t *m = view->manifest;
+    if (!(m->allow_weather && !strcmp(m->name, "local_weather")) &&
+        !(m->allow_timer && !strcmp(m->name, "timer_alarm"))) return "skill_denied";
+    run_t r = { .view = view, .access = access };
     return run_skill(&r, args, count, out);
 }
 #endif

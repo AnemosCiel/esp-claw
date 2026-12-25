@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_net.h"
 #include "qr_cache.h"
+#include "qr_timer.h"
 #include "qr_greeting.h"
 #include "qr_wake_input.h"
 
@@ -114,6 +115,9 @@ typedef struct {
     qr_persona_t persona;
     qr_session_t session;
     qr_action_history_t history;
+    qr_exchange_t recent[QR_HISTORY_TURNS];
+    int64_t history_until;
+    uint8_t history_slot;
     char auth[sizeof(((qr_config_t *)0)->api_key) + 32];
     esp_websocket_client_config_t ws_cfg;
 } buffers_t;
@@ -926,6 +930,10 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         return;
     }
     qr_persona_settle(&n->buf->persona, s, listening || tool_ready);
+    if (listening && !arrival_us && !n->wake_pending && !s->speaking && !s->active &&
+        !s->voice_pending && !s->awaiting_reply && n->pending_tool == QR_IGNORE) {
+        qr_timer_poll(n->audio);
+    }
     if (tool_ready && n->pending_tool != QR_IGNORE && !atomic_load(&n->pending_packets)) {
         qr_action_t action = n->pending_tool;
         n->pending_tool = QR_IGNORE;
@@ -1038,8 +1046,9 @@ static void close_transports(net_t *n, bool first_attempt, net_fault_t fault)
     qr_transport_close(n->transport, save ? n->cfg->ws_url : NULL);
 }
 
-static void run_session(net_t *n)
+static bool run_session(net_t *n)
 {
+    bool idle_timeout = false;
     bool first_attempt = n->wake_pending;
     bool tool_cued = false;
     reset_session(n);
@@ -1084,6 +1093,7 @@ static void run_session(net_t *n)
             fail_reply(n, "wake_response_deadline");
         }
         if (expired != NET_OK) {
+            idle_timeout = expired == NET_SLEEP && n->ready_us && !n->wake_pending;
             fail(n, expired);
         }
         if (atomic_load(&n->fault) == NET_OK) {
@@ -1144,6 +1154,7 @@ static void run_session(net_t *n)
              stats.tx_timeout, stats.rx_timeout, no_sleep, stats.nodelay);
     report_turn(n, "close");
     close_transports(n, first_attempt, fault);
+    return idle_timeout && fault == NET_SLEEP && !n->ended_by_tool;
 }
 
 static void *allocate_rx(size_t bytes)
@@ -1247,10 +1258,19 @@ done:
              elapsed_ms(start, esp_timer_get_time()));
 }
 
+static void clear_history(buffers_t *b)
+{
+    memset(&b->history, 0, sizeof(b->history));
+    memset(b->recent, 0, sizeof(b->recent));
+    b->history_until = 0;
+}
+
 static void rx_worker(void *arg)
 {
     net_t *n = arg;
     qr_wifi_ps_init();
+    qr_timer_init();
+    buffers_t *b = n->buf;
     qr_cache_bind(n->cfg->voice, qr_effective_voice(n->cfg));
     bool boot = true;
     for (;;) {
@@ -1259,7 +1279,9 @@ static void rx_worker(void *arg)
         if (!n->keep_error) {
             qr_status_set("sleeping", "Say Sophia to start");
         }
-        while (!qr_audio_take_wake(n->audio, boot ? 250 : 1000)) {
+        while (!qr_audio_take_wake(n->audio, 125)) {
+            qr_timer_poll(n->audio);
+            if (b->history_until && esp_timer_get_time() >= b->history_until) clear_history(b);
             if (boot && sta_up() && time(NULL) >= 1704067200) {
                 boot = false;
                 qr_probe_voice_active(true);
@@ -1273,7 +1295,7 @@ static void rx_worker(void *arg)
         n->wake_us.taken = esp_timer_get_time();
         qr_probe_voice_active(true);
         qr_indicator_voice(QR_IND_CONNECTING);
-        memset(&n->buf->history, 0, sizeof(n->buf->history));
+        bool idle_timeout = false;
         n->voice.reload_profile = false;
         qr_audio_connecting(n->audio);
         n->wake_pending = true;
@@ -1289,8 +1311,16 @@ static void rx_worker(void *arg)
         qr_service_apply_wake();
         const char *effective = qr_effective_voice(n->cfg);
         // Custom IDs have no QRA2 slot, so the handoff uses its 80 ms cue.
-        if (qr_cache_bind(n->cfg->voice, effective)) qr_audio_set_voice(n->audio, effective);
-        qr_persona_open(&n->buf->persona, n->cfg);
+        bool changed = qr_cache_bind(n->cfg->voice, effective);
+        if (changed) qr_audio_set_voice(n->audio, effective);
+        qr_persona_open(&b->persona, n->cfg);
+        if (!changed && b->history_until > n->wake_us.taken && b->persona.loaded &&
+            b->history_slot == b->persona.profile.active) {
+            memcpy(b->persona.prior, b->recent, sizeof(b->recent));
+            b->history_until = 0;
+        } else {
+            clear_history(b);
+        }
         if (n->buf->persona.loaded) qr_service_profile_applied(n->buf->persona.profile.revision);
         qr_cache_prepare(n->buf->persona.loaded ? &n->buf->persona.profile : NULL);
         qr_audio_cache_ready(n->audio);
@@ -1330,7 +1360,7 @@ static void rx_worker(void *arg)
                 qr_status_set("error", "Cannot prepare session. Check the model and voice");
                 break;
             }
-            run_session(n);
+            idle_timeout = run_session(n);
             if (!qr_dialog_poll(&n->dialog, esp_timer_get_time(), false, false)) {
                 break;
             }
@@ -1347,6 +1377,17 @@ static void rx_worker(void *arg)
             retry_at = esp_timer_get_time() + delay_sec * 1000000LL;
         }
         wake_failed(n);
+        if (idle_timeout) qr_audio_idle_timeout(n->audio);
+        else if (!n->ended_by_tool) qr_audio_wake_failed(n->audio);
+        // history guards tool replays. Only confirmed persona excerpts carry
+        // conversation context, and qr_persona_close wipes that snapshot.
+        if (idle_timeout && b->persona.loaded && !n->voice.reload_profile) {
+            memcpy(b->recent, b->persona.prior, sizeof(b->recent));
+            b->history_slot = b->persona.profile.active;
+            b->history_until = esp_timer_get_time() + 300000000LL;
+        } else {
+            clear_history(b);
+        }
         qr_indicator_voice(QR_IND_IDLE);
         if (n->keep_error) qr_transport_expire(n->transport, NULL);
         if (qr_greeting_publish()) ESP_LOGI(TAG, "wake cache refreshed");

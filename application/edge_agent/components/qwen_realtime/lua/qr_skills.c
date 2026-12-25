@@ -13,9 +13,9 @@
 enum { LIST_SKILLS = 1, FIRST_SKILL = 2, SYSTEM_RESERVED = 5 };
 #include "qr_config.h"
 #include "qr_wake_guard.h"
-_Static_assert(SKILL_REGISTRY_MAX + SYSTEM_RESERVED == 18, "tool allocation");
-_Static_assert(SKILL_BUILTIN_MAX == 8 && SKILL_USER_MAX == 5, "registry allocation");
-// At 13 offered skills, projecting each JSON function down to name and
+_Static_assert(SKILL_REGISTRY_MAX + SYSTEM_RESERVED == 19, "tool allocation");
+_Static_assert(SKILL_BUILTIN_MAX == 9 && SKILL_USER_MAX == 5, "registry allocation");
+// At 14 offered skills, projecting each JSON function down to name and
 // description removes at least its envelope and the empty object schema.
 enum { ENVELOPE = sizeof("{\"type\":\"function\",\"function\":}") - 1 +
                   sizeof(",\"parameters\":{\"type\":\"object\",\"properties\":{},"
@@ -108,12 +108,12 @@ bool qr_skill_parse(const qr_skill_set_t *set, const char *name, const char *arg
         if (!(set->offered & (1u << i))) continue;
         const skill_view_t *v = live_view(set, i);
         if (!v || strcmp(name + 6, v->manifest->name)) continue;
-        if (!skill_manifest_args_city(v->manifest, args, length, &call.present, call.values, call.city))
+        if (!skill_manifest_args_text(v->manifest, args, length, &call.present, call.values, call.text))
             return false;
-        if (call.city[0]) {
+        if (v->manifest->allow_weather && call.text[0]) {
             char normalized[64];
-            if (!qr_city_normalize(call.city, normalized)) return false;
-            strcpy(call.city, normalized); // Normalization only strips surrounding whitespace.
+            if (!qr_city_normalize(call.text, normalized)) return false;
+            strcpy(call.text, normalized); // Normalization only strips surrounding whitespace.
         }
         call.id = FIRST_SKILL + i;
         *out = call;
@@ -126,7 +126,7 @@ bool qr_skill_equal(const qr_skill_call_t *a, const qr_skill_call_t *b)
 {
     return a && b && a->id == b->id && a->present == b->present &&
            a->set.snapshot == b->set.snapshot && a->set.offered == b->set.offered &&
-           !strncmp(a->city, b->city, sizeof(a->city)) &&
+           !strncmp(a->text, b->text, sizeof(a->text)) &&
            !memcmp(a->values, b->values, sizeof(a->values));
 }
 
@@ -205,11 +205,11 @@ bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t
         switch (param->type) {
         case SKILL_PARAM_INT: arg->type = QR_LUA_INT; break;
         case SKILL_PARAM_BOOL: arg->type = QR_LUA_BOOL; break;
-        case SKILL_PARAM_CITY:
-            if (!skill->allow_weather || !memchr(call->city, 0, sizeof(call->city)))
+        case SKILL_PARAM_TEXT:
+            if ((!skill->allow_weather && !skill->allow_timer) || !memchr(call->text, 0, sizeof(call->text)))
                 return failure(out, cap, "invalid_call");
             arg->type = QR_LUA_STRING;
-            arg->text = call->city;
+            arg->text = call->text;
             break;
         case SKILL_PARAM_ENUM:
             arg->type = QR_LUA_STRING;
@@ -222,7 +222,7 @@ bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t
     qr_lua_result_t result = {0};
     if (!skill_view_live(view)) return failure(out, cap, "skill_revoked");
     const char *error =
-        skill->allow_weather ? qr_lua_run_weather(view, args, count, call->access, &result) :
+        (skill->allow_weather || skill->allow_timer) ? qr_lua_run_trusted(view, args, count, call->access, &result) :
         qr_lua_run_bundle(view, args, count, &result);
     if (error) goto finish;
 

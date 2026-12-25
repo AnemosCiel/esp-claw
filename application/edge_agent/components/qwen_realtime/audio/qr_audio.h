@@ -52,6 +52,9 @@ bool qr_audio_wake_quiet(qr_audio_handle_t audio, bool final_check);
 
 /** Once per wake, after set_ready(false). Queue a non-speech connection fault cue. */
 void qr_audio_wake_failed(qr_audio_handle_t audio);
+void qr_audio_idle_timeout(qr_audio_handle_t audio);
+/** Queue a ring only in standby or between turns. Retry if audio is busy. */
+bool qr_audio_alarm(qr_audio_handle_t audio);
 
 /** Active DAC output, queued ready cue, PA drain or residual echo hold. */
 bool qr_audio_playing(qr_audio_handle_t audio);
