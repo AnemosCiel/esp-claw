@@ -129,6 +129,8 @@ export const RhodesVoiceView: Component<{
   });
   const [clearKey, setClearKey] = createSignal(false);
   const [credOpen, setCredOpen] = createSignal(false);
+  const [voiceMode, setVoiceMode] = createSignal<'builtin' | 'custom'>('builtin');
+  const [lastCustomId, setLastCustomId] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
   const [saveNotice, setSaveNotice] = createSignal('');
@@ -195,6 +197,24 @@ export const RhodesVoiceView: Component<{
       setSaved(settings);
       setSnapshot(settings);
       setForm(draftFor(settings));
+      const cv = settings.custom_voice ?? '';
+      if (cv) {
+        setLastCustomId(cv);
+        try {
+          window.localStorage.setItem('rh_last_custom_voice', cv);
+        } catch {
+          // Ignore storage quota / privacy mode errors.
+        }
+        setVoiceMode('custom');
+      } else {
+        try {
+          const cached = window.localStorage.getItem('rh_last_custom_voice') || '';
+          if (cached && !lastCustomId()) setLastCustomId(cached);
+        } catch {
+          // Ignore storage errors.
+        }
+        setVoiceMode('builtin');
+      }
       setClearKey(false);
       setError('');
       setRefreshFailed(false);
@@ -205,6 +225,33 @@ export const RhodesVoiceView: Component<{
         setCredOpen(false);
       }
     });
+
+  const switchVoiceMode = (mode: 'builtin' | 'custom') => {
+    setVoiceMode(mode);
+    setSaveNotice('');
+    if (mode === 'builtin') {
+      if (form.custom_voice) {
+        setLastCustomId(form.custom_voice);
+        try {
+          window.localStorage.setItem('rh_last_custom_voice', form.custom_voice);
+        } catch {
+          // Ignore storage errors.
+        }
+      }
+      setForm('custom_voice', '');
+    } else if (!form.custom_voice && lastCustomId()) {
+      setForm('custom_voice', lastCustomId());
+    }
+  };
+
+  const shortVoiceTag = (id?: string) => {
+    if (!id) return '';
+    const lower = id.toLowerCase();
+    const tail = id.length > 10 ? '…' + id.slice(-6) : id;
+    if (lower.includes('hajimi')) return `哈基米 (${tail})`;
+    const m = /^qwen-omni-vc-([a-z0-9_-]{2,20})-voice-/i.exec(id);
+    return m ? `${m[1]} (${tail})` : tail;
+  };
 
   const load = async () => {
     if (!available()) return;
@@ -313,6 +360,7 @@ export const RhodesVoiceView: Component<{
 
   const validInputs = () =>
     selectable(form.voice) &&
+    (voiceMode() === 'builtin' || (!!form.custom_voice && validCustomVoice(form.custom_voice))) &&
     validCustomVoice(form.custom_voice ?? '') &&
     validDefaultCity(form.default_city ?? '') &&
     !invalidAddress() &&
@@ -687,9 +735,13 @@ export const RhodesVoiceView: Component<{
                     <VoiceRadarCanvas state={voiceState()} />
 
                     <div class="rh-voice-cap-strip">
-                      {zh()
-                        ? '问候预取就绪 · 自然道别 · Lua 语义防误唤（观影/通话/没叫你→两声 Sophia）'
-                        : 'Greeting prefetch · Natural farewell · Lua double-wake guard'}
+                      {snapshot()?.running_custom_voice || saved()?.running_custom_voice
+                        ? zh()
+                          ? `当前发声：自定义复刻音色 · ${shortVoiceTag(snapshot()?.running_custom_voice || saved()?.running_custom_voice)}`
+                          : `Speaking: Cloned · ${shortVoiceTag(snapshot()?.running_custom_voice || saved()?.running_custom_voice)}`
+                        : zh()
+                          ? `当前发声：内置音色 ${snapshot()?.running_voice || saved()?.voice || 'Momo'} · 问候预取就绪`
+                          : `Speaking: Built-in ${snapshot()?.running_voice || saved()?.voice || 'Momo'}`}
                     </div>
                     <Show when={voiceState() !== 'sleeping' && appStatus()?.qwen_reason}>
                       <p class="qc-note" classList={{ 'qc-warning': voiceState() === 'error' }}>
@@ -736,65 +788,148 @@ export const RhodesVoiceView: Component<{
                   </section>
                 </div>
 
-                {/* Right Column: 04 3 Operator Voice Cards + 05 Custom Voice ID + Live vs Pending + Single Primary Save CTA */}
+                {/* Right Column: 04 Voice Mode Switch + Custom Cloned Voice Card + 3 Operator Cards + Live vs Pending + Single Primary Save CTA */}
                 <fieldset class="qc-panel rh-card-gold rh-voice-right" disabled={busy() || profileSaving()}>
                   <div class="rh-panel-head">
                     <div>
-                      <span class="rh-mono-eyebrow">04 // {zh() ? '音色人格基底 · 纯文字干员档案卡' : 'OPERATOR VOICE ARCHETYPE'}</span>
-                      <h2>{zh() ? '选择声音与默认语气风格' : 'Select Voice & Base Tone'}</h2>
+                      <span class="rh-mono-eyebrow">04 // {zh() ? '发声模式与音色切换' : 'VOICE MODE & TIMBRE'}</span>
+                      <h2>{zh() ? '切换内置音色 / 自定义复刻音色' : 'Built-in vs Custom Cloned Voice'}</h2>
                     </div>
-                    <span class="rh-sec-note">{zh() ? '下次唤醒免重启生效' : 'Hot-reloads on next wake'}</span>
+                    <span class="rh-sec-note">{zh() ? '保存后下次唤醒免重启生效' : 'Hot-reloads on next wake'}</span>
+                  </div>
+
+                  {/* Explicit 2-Mode Switch */}
+                  <div class="rh-voice-mode-bar" role="tablist" aria-label={zh() ? '发声模式切换' : 'Voice mode'}>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="rh-voice-mode-btn"
+                      classList={{ 'rh-voice-mode-active': voiceMode() === 'builtin' }}
+                      aria-selected={voiceMode() === 'builtin'}
+                      onClick={() => switchVoiceMode('builtin')}
+                    >
+                      <span class="rh-vm-code">MODE 01</span>
+                      <strong>{zh() ? '内置干员音色' : 'Built-in Operator'}</strong>
+                      <small>{zh() ? '使用 Momo / Cici / Tina 原声发声' : 'Momo / Cici / Tina native voice'}</small>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      class="rh-voice-mode-btn rh-voice-mode-custom"
+                      classList={{ 'rh-voice-mode-active': voiceMode() === 'custom' }}
+                      aria-selected={voiceMode() === 'custom'}
+                      onClick={() => switchVoiceMode('custom')}
+                    >
+                      <span class="rh-vm-code">MODE 02</span>
+                      <strong>{zh() ? '自定义复刻音色' : 'Custom Cloned Voice'}</strong>
+                      <small>
+                        {form.custom_voice || lastCustomId()
+                          ? zh()
+                            ? `已就绪：${shortVoiceTag(form.custom_voice || lastCustomId())}`
+                            : `Ready: ${shortVoiceTag(form.custom_voice || lastCustomId())}`
+                          : zh()
+                            ? '使用百炼 voice_id 接管实际发声'
+                            : 'Use Model Studio voice_id'}
+                      </small>
+                    </button>
+                  </div>
+
+                  {/* Dedicated 04 Custom Cloned Voice Panel (Shown prominently when Custom Mode is active) */}
+                  <Show when={voiceMode() === 'custom'}>
+                    <div class="rh-custom-hero-card">
+                      <div class="rh-custom-hero-top">
+                        <div>
+                          <span class="rh-mono-eyebrow">04 // {zh() ? '百炼自定义复刻发声（覆盖内置原声）' : 'CLONED VOICE OUTPUT'}</span>
+                          <strong class="rh-custom-hero-name">
+                            {form.custom_voice
+                              ? shortVoiceTag(form.custom_voice)
+                              : zh()
+                                ? '请粘贴百炼复刻 voice_id'
+                                : 'Paste Model Studio voice_id'}
+                          </strong>
+                        </div>
+                        <span
+                          class="rh-op-badge rh-custom-badge"
+                          classList={{ 'rh-custom-badge-live': !!saved()?.custom_voice && form.custom_voice === saved()?.custom_voice }}
+                        >
+                          {saved()?.custom_voice && form.custom_voice === saved()?.custom_voice
+                            ? zh()
+                              ? '✓ 当前发声 · 复刻'
+                              : '✓ Active · Cloned'
+                            : zh()
+                              ? '待保存 · 复刻'
+                              : 'Draft · Cloned'}
+                        </span>
+                      </div>
+
+                      <div class="rh-custom-voice-row">
+                        <TextArea
+                          label={zh() ? '百炼复刻音色 ID（北京 qwen3.8-omni-flash-realtime）' : 'Model Studio voice ID'}
+                          rows={2}
+                          style={{ 'min-height': 'auto' }}
+                          autocomplete="off"
+                          autocapitalize="none"
+                          placeholder={zh() ? '例如：qwen-omni-vc-hajimi-voice-...' : 'e.g. qwen-omni-vc-hajimi-voice-...'}
+                          value={form.custom_voice ?? ''}
+                          onInput={(event) => {
+                            const val = event.currentTarget.value.trim();
+                            setForm('custom_voice', val);
+                            if (val) setLastCustomId(val);
+                            setSaveNotice('');
+                          }}
+                          hint={
+                            zh()
+                              ? '复刻音色接管实际发声（打断提示自动切为 80 ms 短提示音）；切回内置音色只需点上方「MODE 01 内置干员音色」再保存，本 ID 会自动记住。'
+                              : 'Cloned voice handles speech output (80 ms stop cue). Click MODE 01 above to switch back without losing this ID.'
+                          }
+                          error={
+                            !form.custom_voice
+                              ? zh()
+                                ? '自定义复刻模式下请填写 8–256 位 voice_id，或点上方切回「内置干员音色」。'
+                                : 'Enter a voice_id or switch back to Built-in mode above.'
+                              : !validCustomVoice(form.custom_voice ?? '') &&
+                                (zh()
+                                  ? '请输入 8–256 个英文字母、数字、短横线或下划线，以字母开头，以字母或数字结尾。'
+                                  : 'Use 8–256 ASCII letters, digits, hyphens or underscores.')
+                          }
+                        />
+                        <Button
+                          class="qc-tool rh-clear-voice-btn"
+                          size="xs"
+                          disabled={!form.custom_voice}
+                          onClick={() => {
+                            setForm('custom_voice', '');
+                            setSaveNotice('');
+                          }}
+                        >
+                          {zh() ? '清空 ID' : 'Clear ID'}
+                        </Button>
+                      </div>
+                    </div>
+                  </Show>
+
+                  <div class="rh-archetype-head">
+                    <span class="rh-mono-eyebrow">
+                      {voiceMode() === 'custom'
+                        ? zh()
+                          ? '05 // 性格与语气基底（仅决定说话风格，实际声音由上方复刻音色发声）'
+                          : '05 // STYLE ARCHETYPE (TONE ONLY · CLONED VOICE SPEAKS)'
+                        : zh()
+                          ? '05 // 选择内置干员发声音色与语气风格'
+                          : '05 // SELECT BUILT-IN OPERATOR VOICE'}
+                    </span>
                   </div>
 
                   <RhodesVoiceCards
                     voice={form.voice}
                     savedVoice={saved()!.voice}
+                    customActive={voiceMode() === 'custom'}
                     disabled={busy() || profileSaving()}
                     onSelect={(voice) => {
                       setForm('voice', voice);
                       setSaveNotice('');
                     }}
                   />
-
-                  <div class="rh-custom-voice-section">
-                    <span class="rh-mono-eyebrow">
-                      05 // {zh() ? '百炼复刻音色 ID（可选，优先覆盖发声）' : 'CLONED VOICE ID (OPTIONAL)'}
-                    </span>
-                    <div class="rh-custom-voice-row">
-                      <TextArea
-                        label={zh() ? '百炼复刻音色 ID（可选）' : 'Model Studio voice ID (optional)'}
-                        rows={2}
-                        style={{ 'min-height': 'auto' }}
-                        autocomplete="off"
-                        autocapitalize="none"
-                        placeholder={zh() ? '留空即使用上方选中的内置干员音色' : 'Leave blank to use built-in voice'}
-                        value={form.custom_voice ?? ''}
-                        onInput={(event) => {
-                          setForm('custom_voice', event.currentTarget.value);
-                          setSaveNotice('');
-                        }}
-                        hint={
-                          zh()
-                            ? '支持北京业务空间 qwen3.8-omni-flash-realtime 复刻的 8–256 位 voice_id；上方所选干员卡继续决定语气风格，留空恢复内置音色与“你说”打断提示（复刻音色使用 80 ms 短提示音）。'
-                            : 'Use an 8–256 char voice_id cloned for qwen3.8-omni-flash-realtime in Beijing. Built-in voice sets style; cloned voice uses an 80 ms stop tone.'
-                        }
-                        error={
-                          !validCustomVoice(form.custom_voice ?? '') &&
-                          (zh()
-                            ? '请输入 8–256 个英文字母、数字、短横线或下划线，以字母开头，以字母或数字结尾。'
-                            : 'Use 8–256 ASCII letters, digits, hyphens or underscores.')
-                        }
-                      />
-                      <Button
-                        class="qc-tool rh-clear-voice-btn"
-                        size="xs"
-                        disabled={!form.custom_voice}
-                        onClick={() => setForm('custom_voice', '')}
-                      >
-                        {zh() ? '清空复刻音色 ID' : 'Clear voice ID'}
-                      </Button>
-                    </div>
-                  </div>
 
                   {/* Running vs Next-Wake Snapshot */}
                   <div class="qc-note qc-runtime rh-runtime-box" aria-live="polite">

@@ -1532,12 +1532,104 @@
   color: var(--ink);
 }
 
-.rh-custom-voice-section {
-  padding-top: 12px;
-  border-top: 1px solid var(--rh-border);
+.rh-voice-mode-bar {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.rh-voice-mode-btn {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 12px 14px;
+  text-align: left;
+  background: var(--rh-inset);
+  border: 1px solid #2e3543;
+  border-left: 3px solid #454f62;
+  color: var(--rh-text-sec);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.rh-voice-mode-btn:hover {
+  border-color: var(--rh-gold);
+}
+.rh-vm-code {
+  font: 700 10px/1.2 var(--rh-font-mono);
+  color: var(--rh-text-muted);
+  letter-spacing: 0.6px;
+}
+.rh-voice-mode-btn strong {
+  font-size: 14.5px;
+  font-weight: 900;
+  color: var(--rh-text);
+}
+.rh-voice-mode-btn small {
+  font-size: 11px;
+  color: var(--rh-text-sec);
+}
+.rh-voice-mode-active {
+  background: rgba(225, 184, 75, 0.12);
+  border-color: var(--rh-gold);
+  border-left-color: var(--rh-gold);
+  box-shadow: inset 0 0 0 1px rgba(225, 184, 75, 0.45);
+}
+.rh-voice-mode-active .rh-vm-code,
+.rh-voice-mode-active strong {
+  color: var(--rh-gold);
+}
+.rh-voice-mode-custom.rh-voice-mode-active {
+  background: rgba(0, 230, 118, 0.09);
+  border-color: var(--rh-emerald);
+  border-left-color: var(--rh-emerald);
+  box-shadow: inset 0 0 0 1px rgba(0, 230, 118, 0.4);
+}
+.rh-voice-mode-custom.rh-voice-mode-active .rh-vm-code,
+.rh-voice-mode-custom.rh-voice-mode-active strong {
+  color: var(--rh-emerald);
+}
+
+.rh-custom-hero-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  background: linear-gradient(135deg, rgba(0, 230, 118, 0.08), #11161d 55%, #0e1117);
+  border: 1px solid rgba(0, 230, 118, 0.5);
+  border-top: 3px solid var(--rh-emerald);
+  clip-path: polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+}
+.rh-custom-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.rh-custom-hero-name {
+  display: block;
+  margin-top: 4px;
+  font: 800 17px/1.25 var(--rh-font-mono);
+  color: var(--rh-emerald);
+}
+.rh-custom-badge {
+  background: var(--rh-gold);
+  color: #0d0f12;
+}
+.rh-custom-badge-live {
+  background: var(--rh-emerald);
+  color: #09120d;
+}
+.rh-archetype-head {
+  padding-top: 4px;
+}
+.rh-voice-cards-style-only .rh-op-card[aria-pressed='true'] {
+  border-color: var(--rh-cyan);
+  box-shadow: inset 0 0 0 1px rgba(101, 230, 253, 0.6);
+}
+.rh-voice-cards-style-only .rh-op-card[aria-pressed='true'] .rh-op-badge {
+  background: rgba(101, 230, 253, 0.2);
+  border: 1px solid var(--rh-cyan);
+  color: var(--rh-cyan);
 }
 .rh-custom-voice-row {
   display: grid;
