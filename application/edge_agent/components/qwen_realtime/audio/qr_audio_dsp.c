@@ -343,9 +343,9 @@ static void wait_for_audio(qr_jitter_t *jitter)
 static bool hold_slow_start(qr_jitter_t *jitter, int64_t now_us)
 {
     enum {
-        TARGET = QR_CLOUD_RATE * 1600 / 1000,
+        TARGET = QR_CLOUD_RATE * 512 / 1000,
         MIN_RATE = QR_CLOUD_RATE * 82 / 100,
-        LIMIT_US = 480000,
+        LIMIT_US = 240000,
     };
     if (jitter->block != QR_CLOUD_BLOCK || jitter->ring.capacity < TARGET ||
         jitter->ring.count >= TARGET || jitter->first_samples >= jitter->prebuffer ||
@@ -365,15 +365,14 @@ static bool hold_slow_start(qr_jitter_t *jitter, int64_t now_us)
     return now_us - jitter->hold_us < LIMIT_US;
 }
 
-// Normal speech covers the historical 1072 ms gap. A wake-only greeting
-// may start on the first spaced continuation. Both require >1.25x real-time
+// A greeting may start on the first spaced continuation. Both require >1.25x real-time
 // PCM after the first packet. Never accelerate recovery or an invalid clock.
 static bool steady_start(const qr_jitter_t *jitter, int64_t now_us)
 {
-    const size_t target_ms = jitter->greeting ? 320 : 1120;
-    const int64_t span_us = jitter->greeting ? 32000 : 288000;
+    const size_t target_ms = jitter->greeting ? 160 : 200;
+    const int64_t span_us = jitter->greeting ? 32000 : 96000;
     if ((jitter->block != QR_NATIVE_BLOCK && jitter->block != QR_CLOUD_BLOCK) ||
-        jitter->ring.count < jitter->block * (target_ms / QR_BLOCK_MS) ||
+        jitter->ring.count < jitter->block * target_ms / QR_BLOCK_MS ||
         jitter->stalls || jitter->hold_us || !jitter->cadence_us || jitter->startup_us <= 0 ||
         now_us < jitter->cadence_us || now_us - jitter->cadence_us > 32000 ||
         jitter->cadence_us - jitter->startup_us < span_us) {
@@ -387,7 +386,7 @@ size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end, in
 {
     enum {
         BURST_WINDOW = 512 / QR_BLOCK_MS,
-        BURST_TARGET = 1600 / QR_BLOCK_MS,
+        BURST_TARGET = 480 / QR_BLOCK_MS,
         RECOVERY_LIMIT = 2240 / QR_BLOCK_MS,
     };
     *end = false;
@@ -399,9 +398,9 @@ size_t qr_jitter_pull(qr_jitter_t *jitter, int16_t *pcm, size_t n, bool *end, in
         return got;
     }
     size_t target = jitter->prebuffer;
-    if (jitter->stalls >= 2 && jitter->rebuffer > target && jitter->rebuffer <= jitter->ring.capacity) {
+    if (jitter->stalls >= 1 && jitter->rebuffer > target && jitter->rebuffer <= jitter->ring.capacity) {
         target = jitter->rebuffer;
-        // Only on repeated starvation: a fast burst can restart within 512 ms.
+        // After any stall, a fast burst can restart within 512 ms.
         // After 2240 ms return to the normal gate, never start on an empty queue.
         if (jitter->block && jitter->wait_blocks <= BURST_WINDOW) {
             target = jitter->block * BURST_TARGET;
@@ -535,9 +534,8 @@ bool qr_above_threshold(const int16_t *pcm, size_t n, unsigned threshold)
 
 static bool possible_speech(const int16_t *pcm, size_t n)
 {
-    // S31 quiet standby measured 21-44 mean absolute PCM. Hysteresis keeps
-    // tiny sign flips near zero from turning low-frequency hum into speech.
-    enum { MIN_LEVEL = 96, DEAD_BAND = 48 };
+    // Hysteresis keeps tiny sign flips from turning low-frequency hum into speech.
+    enum { MIN_LEVEL = 140, DEAD_BAND = 64 };
     if (!qr_above_threshold(pcm, n, MIN_LEVEL)) return false;
     int side = 0;
     unsigned crossings = 0;
@@ -571,9 +569,9 @@ bool qr_mic_interrupting(const qr_mic_gate_t *gate)
 
 void qr_mic_take_turn(qr_mic_gate_t *gate, int64_t now, int64_t echo_until)
 {
-    // Keep MultiNet alive briefly so a late keyword can supersede the
+    // Keep both keyword detectors alive briefly so a late keyword can supersede the
     // general speech detector before any of the candidate reaches TX.
-    int64_t grace = now + 300000;
+    int64_t grace = now + 120000;
     *gate = (qr_mic_gate_t){.mode = QR_MIC_STOPPED, .epoch = gate->epoch + 1,
                             .stop_us = now, .continuing = true, .natural = true,
                             .release_us = echo_until > grace ? echo_until : grace};

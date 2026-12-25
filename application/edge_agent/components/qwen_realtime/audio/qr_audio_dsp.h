@@ -158,8 +158,8 @@ enum {
     QR_UPLINK_FRAMES = 40, // 1280 ms, drop the oldest frame on longer stalls.
     QR_PLAYBACK_SECONDS = 16,
     // Base startup and first restart. Finished replies bypass both gates.
-    QR_PREBUFFER_SAMPLES = QR_CLOUD_RATE * 1280 / 1000,
-    QR_REBUFFER_SAMPLES = QR_CLOUD_RATE * 2160 / 1000,
+    QR_PREBUFFER_SAMPLES = QR_CLOUD_RATE * 320 / 1000,
+    QR_REBUFFER_SAMPLES = QR_CLOUD_RATE * 640 / 1000,
 };
 
 typedef struct {

@@ -94,6 +94,9 @@ void qr_audio_finish(qr_audio_handle_t audio, bool tool_pending);
 /** Finish dispatch of a deferred tool batch. Sleep never reopens capture. */
 void qr_audio_tool_done(qr_audio_handle_t audio);
 
+/** Brief local tone for a slow tool. Capture resumes after the echo tail. */
+void qr_audio_tool_cue(qr_audio_handle_t audio);
+
 /** Mute the amplifier and discard unplayed samples without stopping microphone capture. */
 void qr_audio_interrupt(qr_audio_handle_t audio);
 

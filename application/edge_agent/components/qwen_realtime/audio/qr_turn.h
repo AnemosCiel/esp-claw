@@ -10,7 +10,7 @@ typedef enum {
     QR_TURN_TAKE,  // Include this frame and hand off once, subject to the gate epoch.
 } qr_turn_result_t;
 
-enum { QR_TURN_MAX_FRAMES = 22 };
+enum { QR_TURN_MAX_FRAMES = 16 };
 
 typedef struct {
     struct qr_turn_vad *vad;
@@ -63,7 +63,8 @@ static inline bool qr_turn_echo(const qr_turn_t *t, unsigned lag)
     int64_t vx = n * xx - x * x, vy = n * yy - y * y, cov = n * xy - x * y;
     // Only veto strong positive correlation (r >= ~0.95) with enough far-end
     // energy and variation. Constant or missing references are inconclusive.
-    return valid >= 12 && vx >= 4 * n * n && vy >= n * n && cov > 0 &&
+    // Keep two thirds of the 11-frame overlap window valid, including at lag 1.
+    return valid >= 8 && vx >= 4 * n * n && vy >= n * n && cov > 0 &&
            10 * cov * cov >= 9 * vx * vy;
 }
 
@@ -76,7 +77,7 @@ static inline qr_turn_result_t qr_turn_decide(qr_turn_t *t, bool speech, unsigne
         *t = (qr_turn_t){.vad = t->vad};
     }
     t->last_us = now_us;
-    if (!t->noise) t->noise = 40; // S31 quiet mic typically measures 21-44.
+    if (!t->noise) t->noise = 64;
     // A pause in the DAC stream can precede a much later acoustic tail.
     t->echo = t->echo * 3 / 4;
     if (ref > t->echo) t->echo = ref;
@@ -101,7 +102,7 @@ static inline qr_turn_result_t qr_turn_decide(qr_turn_t *t, bool speech, unsigne
 
     // A missing/delayed DAC reference during playback still requires strong
     // near speech. Once playback overlaps, keep the longer confirmation time.
-    unsigned threshold = far ? 480 + t->echo / 3 : 180;
+    unsigned threshold = far ? 480 + t->echo / 2 : 200;
     if (threshold < 4 * t->noise) threshold = 4 * t->noise;
     if (t->voiced) threshold = threshold * 3 / 4;
     if (speech && level >= threshold) {
@@ -118,12 +119,12 @@ static inline qr_turn_result_t qr_turn_decide(qr_turn_t *t, bool speech, unsigne
     }
     ++t->frames;
     t->overlap |= far;
-    unsigned needed = t->overlap ? 18 : 11;
+    unsigned needed = t->overlap ? 11 : 8;
     // Count samples as well as elapsed time. A backlog arriving in bursts
     // must not trigger a handoff or keep stale PCM indefinitely.
     int64_t elapsed = now_us - t->start_us;
     bool take = !t->gaps && t->voiced >= needed && elapsed >= (needed - 2) * 32000;
-    bool expired = elapsed > 700000 || t->frames > QR_TURN_MAX_FRAMES;
+    bool expired = elapsed > 520000 || t->frames > QR_TURN_MAX_FRAMES;
     if (!expired && !take) return QR_TURN_STAGE;
     if (!expired && take && t->overlap && (qr_turn_echo(t, 0) || qr_turn_echo(t, 1))) {
         take = false; // The normal reset below requires a fresh quiet onset.

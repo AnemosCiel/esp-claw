@@ -80,13 +80,14 @@ static void sync_guard(qr_wake_handle_t w, int64_t now, bool reset)
     portENTER_CRITICAL(&guard_lock);
     int64_t deadline = guard_deadline;
     portEXIT_CRITICAL(&guard_lock);
-    qr_guard_sync(&w->guard, deadline, now, reset);
+    // Playback uses the model's base threshold. Preserve the global standby deadline.
+    qr_guard_sync(&w->guard, w->interrupt ? 0 : deadline, now, reset);
     bool strict = w->guard.until_us != 0;
     if (strict == w->raised) {
         w->retry_at = 0;
         return;
     }
-    if (now < w->retry_at) return;
+    if (!reset && now < w->retry_at) return;
     int ok = strict ? w->wn->set_det_threshold(w->wn_data, qr_guard_threshold(w->base), 1)
                     : w->wn->reset_det_threshold(w->wn_data);
     if (ok) w->raised = strict;
@@ -97,10 +98,10 @@ static void sync_guard(qr_wake_handle_t w, int64_t now, bool reset)
              (double)w->wn->get_det_threshold(w->wn_data, 1), ok);
 }
 
-static qr_mn_result_t standby(qr_wake_handle_t w, const int16_t *mono, int64_t now)
+static qr_mn_result_t detect_sophia(qr_wake_handle_t w, const int16_t *mono, int64_t now)
 {
-    qr_wake_filter_feed(&w->filter, mono, w->chunk);
-    if (now >= w->log_at) {
+    if (!w->interrupt) qr_wake_filter_feed(&w->filter, mono, w->chunk);
+    if (!w->interrupt && now >= w->log_at) {
         qr_wake_levels_t levels = qr_wake_levels(&w->filter);
         ESP_LOGI(TAG, "standby_timeout bg=%u recent=%u guard=%s threshold=%.4f",
                  levels.background, levels.recent, w->guard.until_us ? "strict" : "normal",
@@ -194,34 +195,48 @@ esp_err_t qr_wake_open(qr_wake_handle_t *out, size_t *chunk)
     return ESP_OK;
 }
 
+static void clean_detectors(qr_wake_handle_t w)
+{
+    w->filled = 0;
+    w->wn->clean(w->wn_data);
+    w->iface->clean(w->data);
+}
+
+static qr_mn_result_t stop_result(qr_wake_handle_t w, esp_mn_state_t state)
+{
+    esp_mn_results_t *result = state == ESP_MN_STATE_DETECTED ? w->iface->get_results(w->data) : NULL;
+    qr_mn_result_t outcome = state == ESP_MN_STATE_TIMEOUT ? QR_MN_TIMEOUT : QR_MN_EMPTY;
+    if (result && result->num > 0) {
+        outcome = qr_wake_matches(result->command_id[0]) ? QR_MN_MATCH : QR_MN_OTHER;
+        if (outcome == QR_MN_OTHER) {
+            ESP_LOGI(TAG, "mn_other command_id=%d score=%.4f interrupt=1",
+                     result->command_id[0], (double)result->prob[0]);
+        }
+    }
+    return outcome;
+}
+
 qr_mn_result_t qr_wake_detect(qr_wake_handle_t w, int16_t *mono, bool reset, bool interrupt)
 {
     int64_t now = esp_timer_get_time();
     reset = reset || interrupt != w->interrupt;
     if (reset) {
         w->interrupt = interrupt;
-        w->filled = 0;
+        clean_detectors(w);
         w->log_at = now + 6000000;
         w->filter = (qr_wake_filter_t){0};
-        if (interrupt) w->iface->clean(w->data);
-        else w->wn->clean(w->wn_data);
     }
     sync_guard(w, now, reset);
-    if (!interrupt) return standby(w, mono, now);
-    esp_mn_state_t state = w->iface->detect(w->data, mono);
-    if (state == ESP_MN_STATE_DETECTING) {
-        return QR_MN_LISTENING;
-    }
-    esp_mn_results_t *result = state == ESP_MN_STATE_DETECTED ? w->iface->get_results(w->data) : NULL;
-    qr_mn_result_t outcome = state == ESP_MN_STATE_TIMEOUT ? QR_MN_TIMEOUT : QR_MN_EMPTY;
-    if (result && result->num > 0) {
-        outcome = qr_wake_matches(result->command_id[0]) ? QR_MN_MATCH : QR_MN_OTHER;
-        if (outcome == QR_MN_OTHER) {
-            ESP_LOGI(TAG, "mn_other command_id=%d score=%.4f interrupt=%u",
-                     result->command_id[0], (double)result->prob[0], (unsigned)interrupt);
+    qr_mn_result_t outcome = detect_sophia(w, mono, now);
+    if (interrupt) {
+        esp_mn_state_t state = w->iface->detect(w->data, mono);
+        if (outcome != QR_MN_MATCH && state != ESP_MN_STATE_DETECTING) {
+            outcome = stop_result(w, state);
+            // MN7 timeouts must not drop a partial WakeNet frame.
+            if (outcome != QR_MN_MATCH) w->iface->clean(w->data);
         }
     }
-    w->iface->clean(w->data);
+    if (outcome == QR_MN_MATCH) clean_detectors(w);
     return outcome;
 }
 

@@ -142,7 +142,7 @@ static esp_err_t start_board(qr_audio_board_t *board, int16_t *scratch)
                         dev->get_reg(dev, 0x0a, &reg) == ESP_CODEC_DEV_OK && (reg & 0x1f) == 0x0c &&
                         dev->enable(dev, true) == ESP_CODEC_DEV_OK, ESP_ERR_INVALID_RESPONSE, TAG, "ADC format");
     board->codec_enabled = true;
-    ESP_RETURN_ON_FALSE(dev->set_mic_gain(dev, 24.0f) == ESP_CODEC_DEV_OK &&
+    ESP_RETURN_ON_FALSE(dev->set_mic_gain(dev, 30.0f) == ESP_CODEC_DEV_OK &&
                         dev->get_reg(dev, 0x09, &reg) == ESP_CODEC_DEV_OK && (reg & 0x1f) == 0x0c &&
                         dev->set_vol(dev, -2.0f) == ESP_CODEC_DEV_OK, ESP_ERR_INVALID_RESPONSE, TAG, "DAC format/gain");
 

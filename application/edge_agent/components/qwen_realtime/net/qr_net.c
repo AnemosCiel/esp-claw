@@ -1077,6 +1077,9 @@ static void close_transports(net_t *n, bool first_attempt, net_fault_t fault)
 static void run_session(net_t *n)
 {
     bool first_attempt = n->wake_pending;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    bool tool_cued = false;
+#endif
     reset_session(n);
     qr_status_set("connecting", "Opening a verified WSS session");
     qr_wifi_lease_t lease = {0};
@@ -1105,8 +1108,16 @@ static void run_session(net_t *n)
         int64_t start = esp_timer_get_time();
         bool playing = qr_audio_playing(n->audio);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-        qr_indicator_voice(qr_voice_indicator(&n->voice, &n->buf->session, n->ready_us != 0,
-                                              false, playing, start));
+        qr_session_t *s = &n->buf->session;
+        qr_indicator_voice_t indicator = qr_voice_indicator(&n->voice, s, n->ready_us != 0,
+                                                            false, playing, start);
+        // The cue itself briefly reports SPEAKING. Latch until this tool batch ends.
+        if (!s->voice_pending) tool_cued = false;
+        if (indicator == QR_IND_PROCESSING && !s->speaking && !tool_cued) {
+            tool_cued = true;
+            qr_audio_tool_cue(n->audio);
+        }
+        qr_indicator_voice(indicator);
 #endif
         net_fault_t expired =
 #if defined(S31_WAVE4) && S31_WAVE4 == 1

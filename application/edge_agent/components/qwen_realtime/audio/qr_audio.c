@@ -596,16 +596,21 @@ bool qr_audio_wake_greeting(qr_audio_handle_t a)
     }
 }
 
+static void ready_cue_locked(qr_audio_handle_t a)
+{
+    a->cue_hit_us = 0;
+    clear_clip_locked(a);
+    a->cue_kind = QR_ACK_WAKE;
+    a->cue_remaining = QR_CUE_SAMPLES;
+}
+
 void qr_audio_wake_failed(qr_audio_handle_t a)
 {
     if (!a) return;
     xSemaphoreTake(a->lock, portMAX_DELAY);
     if (!a->ready && a->failure_armed && !atomic_load(&a->stopping)) {
         a->failure_armed = false;
-        a->cue_hit_us = 0;
-        clear_clip_locked(a);
-        a->cue_kind = QR_ACK_WAKE;
-        a->cue_remaining = QR_CUE_SAMPLES; // Always the 80 ms fault tone.
+        ready_cue_locked(a);
     }
     xSemaphoreGive(a->lock);
 }
@@ -751,6 +756,19 @@ void qr_audio_tool_done(qr_audio_handle_t a)
     xSemaphoreTake(a->lock, portMAX_DELAY);
     if (a->gate.mode == QR_MIC_LISTEN && a->gate.tool_pending) {
         switch_mic_locked(a, QR_MIC_HOLD);
+    }
+    xSemaphoreGive(a->lock);
+}
+
+void qr_audio_tool_cue(qr_audio_handle_t a)
+{
+    if (!a) return;
+    xSemaphoreTake(a->lock, portMAX_DELAY);
+    if (a->ready && (a->gate.mode == QR_MIC_LISTEN || a->gate.mode == QR_MIC_HOLD) &&
+        !a->cue_remaining && !a->output_in_flight && !qr_audio_faulted(a)) {
+        // Dispatch usually released capture already. Let qr_mic_release drain the tone.
+        if (a->gate.mode == QR_MIC_LISTEN) switch_mic_locked(a, QR_MIC_HOLD);
+        ready_cue_locked(a);
     }
     xSemaphoreGive(a->lock);
 }
