@@ -31,7 +31,7 @@ typedef struct {
     qr_skill_set_t set; // Borrowed from the wake or the retaining voice job.
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     char city[49];
-    const struct qr_weather_access *weather; // Bound only by the retaining job.
+    struct qr_skill_access *access; // Bound only by the retaining job.
 #endif
 #endif
 } qr_skill_call_t;

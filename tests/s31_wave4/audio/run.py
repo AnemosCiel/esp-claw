@@ -9,6 +9,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 QR = HERE.parents[2] / "application/edge_agent/components/qwen_realtime"
 AUDIO = QR / "audio"
+SR = QR.parents[1] / "managed_components/espressif__esp-sr"
 
 
 def main():
@@ -20,7 +21,7 @@ def main():
         for name in ("esp_err.h", "esp_afe_aec.h", "esp_check.h", "esp_heap_caps.h", "esp_timer.h",
                      "driver/i2c_master.h", "driver/i2s_std.h", "esp_codec_dev_defaults.h",
                      "freertos/FreeRTOS.h", "freertos/task.h", "freertos/semphr.h", "sdkconfig.h",
-                     "freertos/idf_additions.h"):
+                     "freertos/idf_additions.h", "model_path.h", "zlib.h"):
             path = out / name
             path.parent.mkdir(exist_ok=True)
             path.touch()
@@ -29,8 +30,11 @@ def main():
         # Discard unreferenced capture, allocation and network entry points.
         subprocess.run([*flags, "-fwhole-program", "-c", HERE / "test.c", "-o", out / "test.o"],
                        check=True, env=env, cwd=out)
+        subprocess.run([*flags, "-I", SR / "include/esp32s31", "-I", SR / "src/include",
+                        "-fwhole-program", "-c", HERE / "test_wake.c", "-o", out / "wake.o"],
+                       check=True, env=env, cwd=out)
         exe = out / "audio4.exe"
-        subprocess.run([*flags, out / "test.o", AUDIO / "qr_audio_dsp.c", AUDIO / "qr_ack.c",
+        subprocess.run([*flags, out / "test.o", out / "wake.o", AUDIO / "qr_audio_dsp.c", AUDIO / "qr_ack.c",
                         AUDIO / "qr_adpcm.c", AUDIO / "qr_cache.c", QR / "config/qr_profile.c",
                         "-o", exe], check=True, env=env, cwd=out)
         subprocess.run([exe], check=True, env=env, cwd=out)

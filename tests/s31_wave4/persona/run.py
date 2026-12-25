@@ -41,11 +41,16 @@ def verify(lines, legacy_checks):
                      "不追问", "不辩解", "不断电", "不关灯", "等一下", "暂停", "我要睡了给我讲个故事",
                      "否定", "转述", "讨论他人", "询问词义", "不调用"):
             check(term in session["instructions"] and term in end[0]["description"])
-        check("“大小姐”是你的固定唤醒词" in session["instructions"] and "自称“我”" in session["instructions"])
-        check("千问大小姐" not in session["instructions"])
+        check("“Sophia”是你的固定唤醒词和昵称" in session["instructions"] and "自称“我”" in session["instructions"])
+        check("大小姐" not in session["instructions"])
+        for term in ("看电影", "看电视", "刷视频", "打电话", "开会", "false_wake", "media", "call",
+                     "先单独调用skill_wake_guard", "mode=strict", "minutes", "连喊两声Sophia",
+                     "随即调用end_conversation", "看完了", "打完电话了", "恢复正常唤醒", "mode=normal"):
+            check(term in session["instructions"])
+        check("先用skill_wake_guard，等结果再退场，禁止同批调用" in end[0]["description"])
     turns = json.loads(resumed["instructions"].split("当前对话背景：", 1)[1])["本次唤醒内已结束的对话节选"]
     check(turns == [{"用户": f"{i}:" + "中" * 39, "助手": f"{i}:" + "中" * 63} for i in (1, 2, 3)])
-    check(len(tools(worst)) == 17)
+    check(len(tools(worst)) == 18)
     check(len(json.dumps(worst["tools"], ensure_ascii=False, separators=(",", ":")).encode()) == 8192)
     for session in (active, worst):
         prompt = session["instructions"]

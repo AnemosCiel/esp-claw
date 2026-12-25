@@ -17,7 +17,8 @@ DEFAULT_SCRIPTS = {
 }
 SCRIPTS_ROOT = Path(__file__).resolve().parents[3] / "fatfs_image" / "storage" / "scripts"
 SKILLS_ROOT = Path(__file__).resolve().with_name("skills")
-BUILTINS = frozenset((*DEFAULT_SCRIPTS, "device_status", "light_scene", "local_time", "local_weather"))
+WAVE4_ONLY = frozenset(("local_weather", "wake_guard"))
+BUILTINS = frozenset((*DEFAULT_SCRIPTS, "device_status", "light_scene", "local_time", *WAVE4_ONLY))
 
 
 def require(condition, message):
@@ -153,8 +154,12 @@ def _package(path, files):
             and meta["name"] == path.name, "invalid skill metadata")
     description(meta["description"])
     rt = meta["realtime"]
-    require(isinstance(rt, dict) and set(rt) <= {"allow_light", "parameters"}
+    require(isinstance(rt, dict) and set(rt) <= {"allow_light", "allow_wake_guard", "parameters"}
             and type(rt.get("allow_light", False)) is bool, "invalid realtime options")
+    if path.name == "wake_guard":
+        require(rt.get("allow_wake_guard") is True and not rt.get("allow_light"), "invalid guard grant")
+    else:
+        require("allow_wake_guard" not in rt, "unexpected guard grant")
     schema = rt.get("parameters")
     require(isinstance(schema, dict) and set(schema) == {
         "type", "properties", "required", "additionalProperties"
@@ -202,7 +207,7 @@ def _bundle(root, files, *, wave4=False):
     }]
     catalog, rows = [], ['    {.name = "list_skills"},']
     for path in paths:
-        if path.name == "local_weather" and not wave4:
+        if path.name in WAVE4_ONLY and not wave4:
             continue
         try:
             item, schema, row, source, metadata = _package(path, files)
@@ -212,7 +217,7 @@ def _bundle(root, files, *, wave4=False):
         require(script not in seeds, "duplicate script path")
         seeds[script] = source.encode()
         seeds[f"skills/{path.name}.json"] = metadata.encode()
-        if path.name == "local_weather":
+        if path.name in WAVE4_ONLY:
             continue
         functions.append(dict(item, parameters=schema))
         catalog.append(item)
@@ -276,7 +281,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_dir", type=Path)
     parser.add_argument("output_header", type=Path)
-    parser.add_argument("--wave4", action="store_true", help="include the trusted S31 weather pair")
+    parser.add_argument("--wave4", action="store_true", help="include the trusted S31 weather and guard pairs")
     cli = parser.parse_args()
     try:
         files = default_files()

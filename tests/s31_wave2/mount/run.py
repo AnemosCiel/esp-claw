@@ -109,8 +109,11 @@ def main():
     target = OUT / "storage_factory.bin"
     subprocess.run([sys.executable, "-B", factory.__file__, "--output", target], check=True)
     image = target.read_bytes()
-    # Match the dedicated factory CLI, including the Wave 4 weather pair.
+    # Match the dedicated factory CLI, including both trusted Wave 4 pairs.
     files = factory.payload(wave4=True)
+    if (not files.get("scripts/wake_guard.lua") or
+            json.loads(files["skills/wake_guard.json"])["realtime"]["allow_wake_guard"] is not True):
+        raise ValueError("missing trusted wake guard")
     if len(image) != 3 * 1024 * 1024 or factory.build(files) != image:
         raise ValueError("factory image size or reproducibility")
     if (files["state/seed.ok"] != b"SEED1\n" or "state/qrp1.ok" in files or

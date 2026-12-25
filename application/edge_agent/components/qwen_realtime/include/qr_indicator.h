@@ -25,6 +25,8 @@ void qr_indicator_network(qr_indicator_net_t state);
 void qr_indicator_voice(qr_indicator_voice_t state);
 // Only an accepted local wake releases a manual color (including black).
 void qr_indicator_wake(void);
+// Strict-mode first hit. Does not release a manual color or wait for RMT.
+void qr_indicator_guard_pulse(void);
 
 #ifdef __cplusplus
 }

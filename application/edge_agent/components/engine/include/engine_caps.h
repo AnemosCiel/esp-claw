@@ -17,6 +17,7 @@ enum {
     ENGINE_LIGHT = 1u << 4,
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     ENGINE_WEATHER = 1u << 5,
+    ENGINE_WAKE_GUARD = 1u << 6,
 #endif
 };
 

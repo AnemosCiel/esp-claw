@@ -20,7 +20,7 @@ typedef struct {
     qr_tool_batch_t batch;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_profile_t profile;
-    qr_weather_access_t weather;
+    qr_skill_access_t access;
     bool updated;
 #endif
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
@@ -172,7 +172,7 @@ void qr_voice_reload(qr_voice_lane_t *lane, const qr_config_t *cfg)
 
 // Also runs on the DATA owner immediately before durable intent. Do not
 // consult worker TLS from that task, or borrow RX's session/profile.
-static bool weather_current(void *ctx)
+static bool skill_current(void *ctx)
 {
     return current(ctx);
 }
@@ -304,11 +304,11 @@ qr_voice_state_t qr_voice_submit(qr_voice_lane_t *lane, qr_session_t *s,
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     atomic_init(&job->revoked, false);
     voice_payload_t *p = job->payload;
-    if (lane->default_city) strcpy(p->weather.default_city, lane->default_city);
-    p->weather.current = weather_current;
-    p->weather.ctx = job;
+    if (lane->default_city) strcpy(p->access.default_city, lane->default_city);
+    p->access.current = skill_current;
+    p->access.ctx = job;
     for (unsigned i = 0; i < p->batch.count; ++i) {
-        if (p->batch.calls[i].kind == QR_SKILL) p->batch.calls[i].skill.weather = &p->weather;
+        if (p->batch.calls[i].kind == QR_SKILL) p->batch.calls[i].skill.access = &p->access;
         if (p->batch.grant.authorized && p->batch.calls[i].kind == QR_ACTION &&
             p->batch.calls[i].action.type == QR_ACTION_MEMORY && lane->persona && lane->persona->loaded) {
             p->profile = lane->persona->profile;
@@ -380,6 +380,8 @@ qr_voice_state_t qr_voice_poll(qr_voice_lane_t *lane, qr_session_t *s, int64_t a
             lane->reload_profile = false;
         }
         s->grant.authorized = false;
+        const skill_view_t *guard = job->payload->access.strict_view;
+        s->followup.guard_end = guard && skill_view_live(guard);
 #endif
         s->followup.light_ok = job->light_ok;
         release(atomic_exchange(&lane->active, NULL));

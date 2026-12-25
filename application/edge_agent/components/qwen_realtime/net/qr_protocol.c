@@ -676,6 +676,9 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         s->followup = (qr_followup_t){
             .tool_reply = s->awaiting_reply,
             .light_ok = s->awaiting_reply && s->followup.light_ok,
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            .guard_end = s->awaiting_reply && s->followup.guard_end,
+#endif
         };
         s->call_count = 0;
         s->speech_only &= s->user_turn;
@@ -699,12 +702,19 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         }
         return QR_IGNORE;
     }
+    bool accept_calls = s->tools_allowed;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    accept_calls |= s->followup.guard_end;
+#endif
     if (equals(type, "response.function_call_arguments.done")) {
-        return !s->tools_allowed || stage_call(s, root, false) ? QR_IGNORE : QR_INVALID;
+        return !accept_calls || stage_call(s, root, false) ? QR_IGNORE : QR_INVALID;
     }
     if (equals(type, "response.done")) {
         s->active = false;
         bool allowed = s->tools_allowed;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+        s->followup.guard_end = false;
+#endif
         s->tools_allowed = false;
         if (!unique_fields(response)) {
             return QR_INVALID;
@@ -733,8 +743,19 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
             s->has_audio = false;
             return QR_MUTE;
         }
-        if (allowed && equals(status, "completed")) {
+        if (accept_calls && equals(status, "completed")) {
             qr_action_t action = completed_tools(s, response);
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+            if (!allowed) {
+                // A strict acknowledgement may request A2's natural farewell.
+                // Never dispatch the remaining commands or start a second tool job.
+                if (action == QR_SLEEP) s->turn_completed = true;
+                if (action == QR_TOOLS) {
+                    s->call_count = s->sealed_count = 0;
+                    action = QR_IGNORE;
+                }
+            }
+#endif
             if (action != QR_IGNORE) {
                 s->tools_allowed = action == QR_TOOLS;
                 return action;

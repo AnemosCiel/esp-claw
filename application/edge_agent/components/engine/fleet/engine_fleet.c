@@ -208,11 +208,13 @@ static void service_lane(e_lane_t *lane)
     }
     e_unlock();
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-    // Preserve only this public identifier. Do not publish raw Lua errors.
-    if (rc == LUA_ERRRUN && lua_type(lane->vm, -1) == LUA_TSTRING &&
-        !strcmp(lua_tostring(lane->vm, -1), "weather_denied")) {
-        retire(lane, "weather_denied");
-        return;
+    // Preserve only public denial identifiers. Do not publish raw Lua errors.
+    if (rc == LUA_ERRRUN && lua_type(lane->vm, -1) == LUA_TSTRING) {
+        const char *reason = lua_tostring(lane->vm, -1);
+        if (!strcmp(reason, "weather_denied") || !strcmp(reason, "wake_guard_denied")) {
+            retire(lane, !strcmp(reason, "weather_denied") ? "weather_denied" : "wake_guard_denied");
+            return;
+        }
     }
 #endif
     if (done) retire(lane, rc == LUA_OK || rc == LUA_YIELD ? NULL :

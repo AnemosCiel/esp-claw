@@ -38,7 +38,7 @@ S31_JSON = COMPONENTS / "s31_json"
 WAVE2 = ROOT / "tests/s31_wave2"
 WAVE3 = ROOT / "tests/s31_wave3"
 WAVE4 = ROOT / "tests/s31_wave4"
-WAVE4_SUITES = ("memory", "voice", "volume", "audio", "light", "fir", "http", "persona", "time", "weather", "integration")
+WAVE4_SUITES = ("memory", "voice", "volume", "audio", "light", "fir", "http", "persona", "time", "weather", "wifi", "integration")
 # Directory -> exact tally label. Keep Wave 2 store coverage alongside Wave 3 recovery.
 WAVE3_SUITES = {
     "manifest": "manifest", "commands": "commands", "usb": "usb", "runtime": "wave3_runtime",
@@ -889,11 +889,17 @@ def verify_embedded_ack(app_path):
     app = app_path.read_bytes()
     offset = app.find(bundle)
     require(offset >= 0, "Missing embedded acknowledgment pack")
-    wake = (audio / "qr_wake_input.pcm").read_bytes()
+    legacy = (audio / "qr_wake_input.pcm").read_bytes()
+    sophia = (audio / "qr_wake_s31.pcm").read_bytes()
+    wake, other = (legacy, sophia) if COMPAT else (sophia, legacy)
     wake_hash = hashlib.sha256(wake).hexdigest()
-    require(wake_hash == "bc80afbd20e4509f84e044a14839678dfa1ff4ade87192d8a2273e24f105561c"
-            and (audio / "qr_wake_s31.pcm").read_bytes() not in app,
+    require(hashlib.sha256(legacy).hexdigest() == "bc80afbd20e4509f84e044a14839678dfa1ff4ade87192d8a2273e24f105561c"
+            and hashlib.sha256(sophia).hexdigest() == "744175b7acfc2e6c92dcf8034f9d22ac1cb7a4923e09ec482f291a37712194c9"
+            and other not in app and app.count(wake) == 1,
             "Unexpected or mixed synthetic wake input")
+    if not COMPAT:
+        pcm = struct.unpack("<10240h", wake)
+        require(-32768 < min(pcm) < 0 < max(pcm) < 32767, "Invalid or saturated Sophia PCM")
     wake_offset = app.find(wake)
     require(wake_offset >= 0 and wake_offset % 4 == 0, "Missing or unaligned synthetic wake input")
     REPORT["embedded_ack"] = dict(offset_bytes=offset, size_bytes=len(bundle),
@@ -901,6 +907,30 @@ def verify_embedded_ack(app_path):
                                   wake_input=dict(offset_bytes=wake_offset, size_bytes=len(wake),
                                                   sha256=wake_hash, samples=len(wake) // 2),
                                   clips=clips, fallback_tone_ms=80)
+
+
+def verify_sr_kernels(app):
+    # Entry sizes and SHA-256 from the original, unsplit ESP-SR S31 link.
+    from elftools.elf.elffile import ELFFile
+    expected = {
+        "cfg_round": (22, "c89b0daec4ccc351239da13cb8b5941ecfdc8f2d952b833540f64db349061c33"),
+        "s8_unaligned_conv2d_11cn": (2992, "4dedd894868458d83b3ef2d2f26fa96fa318c164edf9194ff3bf9f7bb4c41eac"),
+        "s8_unaligned_conv2d_33cn": (24880, "bc4dbb19032bbebc1b69207d53888a2258e65435967a3dcecc27c32335f10d62"),
+        "s8_unaligned_conv2d_hwcn": (5964, "bee39f5bb17949fe39fc4ceb03c08ea8b926aa46a274bbc4e549bbb114f10382"),
+    }
+    with (BUILD / "edge_agent.elf").open("rb") as stream:
+        elf = ELFFile(stream)
+        symbols = elf.get_section_by_name(".symtab")
+        for key, (length, digest) in expected.items():
+            matches = symbols.get_symbol_by_name("dl_esp32p4_sr_" + key)
+            require(matches and len(matches) == 1, f"Missing or duplicate ESP-SR kernel: {key}")
+            symbol = matches[0]
+            section = elf.get_section(symbol["st_shndx"])
+            pos = symbol["st_value"] - section["sh_addr"]
+            block = section.data()[pos:pos + length]
+            require(symbol["st_size"] == length and hashlib.sha256(block).hexdigest() == digest
+                    and block in app, f"ESP-SR kernel mismatch: {key}")
+    REPORT["sr_kernels"] = {key: dict(size_bytes=n, sha256=h) for key, (n, h) in expected.items()}
 
 
 def verify_embedded_wake(app_path):
@@ -911,30 +941,44 @@ def verify_embedded_wake(app_path):
     digest = hashlib.sha256(bundle).hexdigest()
     require(hashlib.sha256(app[offset:offset + len(bundle)]).hexdigest() == digest, "Wake image hash mismatch")
     size, packed = struct.unpack_from("<II", bundle)
-    require(0 < size <= 3 * 1024 * 1024 and 0 < packed < len(bundle) - 8, "Invalid wake image size")
+    require(0 < size <= (3 if COMPAT else 4) * 1024 * 1024 and 0 < packed < len(bundle) - 8,
+            "Invalid wake image size")
     require(bundle[8 + packed:] == (ESP_SR / "LICENSE").read_bytes(), "Missing ESP-SR license")
     stream = zlib.decompressobj()
     raw = stream.decompress(bundle[8:8 + packed], size + 1)
     require(stream.eof and not stream.unused_data and len(raw) == size, "Wake model length mismatch")
     source = ESP_SR / "model/multinet_model"
     expected = {f"mn7_cn/{p.name}": p.read_bytes() for p in (source / "mn7_cn").iterdir() if p.is_file()}
-    # Independently require one wake phrase, three interrupts, a NUL and word alignment.
-    commands = [dict(id=1, phrase="da xiao jie"), dict(id=2, phrase="deng yi xia"),
-                dict(id=3, phrase="zan ting"), dict(id=4, phrase="ting yi xia")]
+    directories = {"mn7_cn", "fst"}
+    phrases = ["deng yi xia", "zan ting", "ting yi xia"]
+    if COMPAT:
+        phrases.insert(0, "da xiao jie")
+    else:
+        verify_sr_kernels(app)
+        directories.add("wn10_sophia")
+        wn = ESP_SR / "model/wakenet_model/wn10_sophia"
+        for filename in ("wn10_data_p1", "wn10_data_p2", "_MODEL_INFO_p1", "_MODEL_INFO_p2"):
+            expected["wn10_sophia/" + filename] = (wn / filename).read_bytes()
+    commands = [dict(id=i, phrase=phrase) for i, phrase in enumerate(phrases, 1)]
     text = "".join(f"{c['id']},{c['phrase']}\n" for c in commands).encode("ascii") + b"\0"
     expected["fst/commands_cn.txt"] = text.ljust((len(text) + 3) & ~3, b"\0")
-    require(struct.unpack_from("<I", raw)[0] == 2, "Unexpected wake model count")
+    count_dirs = struct.unpack_from("<I", raw)[0]
+    require(count_dirs == len(directories), "Unexpected wake model count")
     pos, ranges, hashes = 4, [], {}
-    for _ in range(2):
+    for _ in range(count_dirs):
         model, count = struct.unpack_from("<32sI", raw, pos)
         pos += 36
         name = model.rstrip(b"\0").decode("ascii")
-        require(name in ("mn7_cn", "fst") and 0 < count <= len(expected), "Invalid model directory")
+        require(name in directories and 0 < count <= len(expected), "Invalid model directory")
+        directories.remove(name)
         for _ in range(count):
             filename, start, length = struct.unpack_from("<32sII", raw, pos)
             pos += 40
             key = name + "/" + filename.rstrip(b"\0").decode("ascii")
             require(key in expected and start + length <= size, f"Unknown or truncated wake asset: {key}")
+            if not COMPAT and key in {"wn10_sophia/wn10_data_p1", "wn10_sophia/wn10_data_p2",
+                                      "mn7_cn/mn7_data", "mn7_cn/mn7_index"}:
+                require(start % 16 == 0, f"Unaligned model data: {key}")
             data = raw[start:start + length]
             require(data == expected.pop(key), f"Wake asset mismatch: {key}")
             hashes[key] = hashlib.sha256(data).hexdigest()
@@ -959,7 +1003,8 @@ def verify_wave4_build(objects, symbols, commands):
                     "qr_indicator_start", "qr_indicator_network", "qr_indicator_voice", "qr_indicator_wake",
                     "qr_light_transmit", "qr_time_mark_synced", "qr_probe_connection", "qr_probe_voice_active",
                     "qr_service_apply_wake", "qr_service_settings", "qr_audio_set_voice",
-                    "qr_weather_query", "qr_lua_run_weather", "qr_farewell_transmit", "qr_city_normalize"}
+                    "qr_weather_query", "qr_lua_run_weather", "qr_farewell_transmit", "qr_city_normalize",
+                    "qr_wake_guard_set", "qr_indicator_guard_pulse"}
     required = wave_symbols | {"esp_netif_sntp_init", "esp_netif_sntp_start"}
     checks = REPORT["runtime"]["wave4"] = dict(enabled=not COMPAT, symbols=sorted(symbols & required),
                                                objects=sorted(obj for _, obj in objects & wave_objects))
@@ -1204,7 +1249,8 @@ def realtime_allocation_sizes():
     delay_ms = REPORT["verified_sdkconfig"]["QR_AEC_DELAY_MS"]
     internal = {"net_t": sizes["net_t"], "struct qr_audio": sizes["qr_audio"], "rx_stack": 8192}
     resident = {
-        "buffers_t": sizes["buffers_t"], "mn7": REPORT["embedded_wake"]["uncompressed_bytes"],
+        "buffers_t": sizes["buffers_t"], "wake_models": REPORT["embedded_wake"]["uncompressed_bytes"],
+        "wakenet_frame_max": 2 * 1024,
         "qr_cache_bank_t": sizes["qr_cache_bank_t"],
         "playback_pcm": 2 * 24000 * 16, "uplink_pcm": 2 * 512 * wake_frames, "standby_pcm": 2 * 8000,
         "reference_pcm": 2 * (16000 * delay_ms // 1000 + n + 256), "scratch_pcm": scratch,
@@ -1218,7 +1264,7 @@ def realtime_allocation_sizes():
     # per script/library. Retained snapshots may share bundles or authorities.
     max_bundle = sizes["bundle_t"] + 12 * 1024 + 1 + 4
     REPORT["realtime_allocations"] = dict(
-        source="Selected dynamic requests only. Target types from ELF DWARF, MN7 from bundle, "
+        source="Selected dynamic requests only. Target types from ELF DWARF, WakeNet and MN7 from bundle, "
                "rings and task stack requests from qr_audio.c and qr_net.c. Not runtime heap usage.",
         assumptions=dict(aec_feed_N_samples=n, wake_W_samples=w, uplink_allocated_frames=wake_frames, playback_seconds=16,
                          playback_fallback_seconds=12, delay_ms=delay_ms),
@@ -1237,11 +1283,11 @@ def realtime_allocation_sizes():
                      "for JSON parsing, FAT mounting, wear levelling and file operations"),
         registry_psram_requests=dict(
             source="Target ELF DWARF. Per-allocation sizes, separate from voice and USB. "
-                   "Snapshot estimate assumes 12 distinct maximum bundles and authorities. "
+                   "Snapshot estimate assumes 13 distinct maximum bundles and authorities. "
                    "Excludes retained snapshots, compiler heap and allocator overhead.",
             snapshot_bytes=sizes["skill_snapshot"], authority_bytes=sizes["authority_t"],
             bundle_header_bytes=sizes["bundle_t"], max_bundle_bytes=max_bundle,
-            max_single_snapshot_bytes=sizes["skill_snapshot"] + 12 * (max_bundle + sizes["authority_t"]),
+            max_single_snapshot_bytes=sizes["skill_snapshot"] + 13 * (max_bundle + sizes["authority_t"]),
             registration_workspace_bytes=sizes["work_t"], list_workspace_bytes=sizes["catalog_t"],
             max_script_manifest_request_bytes=sizes["request_t"] + 12 * 1024 + 1024),
         lua_skill_requests=dict(
@@ -1289,8 +1335,9 @@ def resource_budget(flash_bytes):
         limit = WAVE1_BASE["diram_bytes"] + 24 * 1024
         REPORT["resource_budget"].update(
             partition=app["partition"], warning_app_slot_percent=80, app_slot_warning=warning,
-            max_diram_bytes=limit, room_to_81_bytes=app["partition_bytes"] * 81 // 100 - metrics["app_bytes"],
-            max_app_slot_percent=81, wave1_reference=WAVE1_BASE,
+            max_diram_bytes=limit, room_to_95_bytes=app["partition_bytes"] * 95 // 100 - metrics["app_bytes"],
+            min_free_bytes=262 * 1024, free_bytes=app["partition_bytes"] - metrics["app_bytes"],
+            max_app_slot_percent=95, wave1_reference=WAVE1_BASE,
             delta_from_wave1={k: metrics[k] - WAVE1_BASE[k] for k in ("app_bytes", "diram_bytes")},
             wave2_reference=WAVE2_BASE,
             delta_from_wave2={k: metrics[k] - WAVE2_BASE[k] for k in ("app_bytes", "diram_bytes")},
@@ -1299,7 +1346,8 @@ def resource_budget(flash_bytes):
             room_to_85_bytes=app["partition_bytes"] * 85 // 100 - metrics["app_bytes"])
         if warning:
             print(f"WARNING: ota_0 at {REPORT['resource_budget']['app_slot_percent']}% (threshold 80%)")
-        require(metrics["app_bytes"] * 100 <= 81 * app["partition_bytes"], "Realtime OTA slot exceeds 81%")
+        require(metrics["app_bytes"] * 100 <= 95 * app["partition_bytes"], "Realtime OTA slot exceeds 95%")
+        require(app["partition_bytes"] - metrics["app_bytes"] >= 262 * 1024, "Realtime OTA headroom below 262 KiB")
         require(metrics["diram_bytes"] <= limit, f"Realtime DIRAM {metrics['diram_bytes']} exceeds {limit} B")
         require(total < BASELINE["flash_images_bytes"], "No total image saving over full firmware")
         require(metrics["diram_bytes"] <= BASELINE["diram_bytes"], "Static DIRAM exceeds full firmware")
@@ -1438,7 +1486,7 @@ def package(names):
         "RELEASE.json reports linked static memory and selected allocation estimates, not measured runtime heap usage.\n"
         "Extract all files. From this directory in the IDF shell, replace COMx with your port:\n"
         'python -m esptool --chip esp32s31 --port COMx --no-stub write-flash "@flash_args"\n'
-        "Connect to the device hotspot (default esp-claw-XXXXXX) and open https://192.168.4.1/#qwen\n"
+        "Connect to the device hotspot (default esp-claw-XXXXXX) and open https://192.168.4.1/#wifi\n"
         "Compare the browser certificate SHA-256 fingerprint with UART0 (115200 baud). "
         "USB Serial/JTAG is reserved for control commands.\n"
         "After checking the certificate, enter Wi-Fi settings, the model address and its matching Bailian API key.\n"
@@ -1448,11 +1496,12 @@ def package(names):
         "“自定义”下手动选档，保存后下次唤醒生效。档案保存在设备上，当前档案会随会话背景发给百炼。\n"
         "访客不发送私人档案。管理页无需登录，仅在可信隔离网络使用，勿在档案中填写敏感信息。\n"
         "首次启用、切换服务开关、更换主机或 Key 及更改 Wi-Fi 需重启。可在联网空闲时测试连接。待机时只做本地唤醒识别，不上传麦克风音频。\n"
-        "所有音色统一说“大小姐”唤醒，可以直接接着说。若停顿，千问会用所选音色自然回应。仅聆听时上传麦克风音频。\n"
+        "所有音色统一说“Sophia”唤醒，可以直接接着说。若停顿，千问会用所选音色自然回应。仅聆听时上传麦克风音频。\n"
+        "说“我在看电影”可开启防误唤，期间需间隔 0.5 至 6 秒连喊两声 Sophia。唤醒后说“恢复正常唤醒”即可关闭。\n"
         "回答时可直接插话，也可说“等一下”“暂停”或“停一下”后接着说。\n"
         "打断词后停顿时她会用当前音色回“你说”，提示响起后请听完再说。背景声音仍可能误打断。\n"
         f"固件预制反馈语音 {REPORT['embedded_ack']['clip_count']} 条。没有匹配音色时使用 80 毫秒短提示音。\n"
-        "试说“大小姐，把灯改成蓝色”。网络不稳定时可能听到短提示音。\n"
+        "试说“Sophia，把灯改成蓝色”。网络不稳定时可能听到短提示音。\n"
         "普通回答后默认约 15 秒无交谈回待机，可选 10、15 或 30 秒。灯控整批成功且续答后约 8 秒。\n"
         "部分失败按普通回答计时，初始唤醒、打断和问句回答后约 30 秒，问句优先。\n"
         "说“晚安”或“我先去忙了”，她会根据语境回应并决定是否待机。设备不断电。普通超时安静待机。\n"
@@ -1472,7 +1521,8 @@ def package(names):
         "Choose a profile under Customize. Saved profiles take effect on the next wake. The device stores them\n"
         "locally and sends the active profile to Bailian during chat. Guest omits personal details. There is no\n"
         "admin login. Use only on a trusted, isolated network and keep sensitive information out of profiles.\n"
-        "Say 大小姐 (da xiao jie) and keep speaking. If you pause, Qwen responds naturally in the selected voice.\n"
+        "Say Sophia and keep speaking. If you pause, Qwen responds naturally in the selected voice.\n"
+        "When strict wake guard is on, say Sophia twice, 0.5 to 6 seconds apart.\n"
         "Speak during a reply, or say deng yi xia, zan ting or ting yi xia and continue speaking.\n"
         "If you pause after a stop phrase, she replies 你说. Wait until it finishes. Background sounds may interrupt.\n"
         "You may hear a short tone if the connection is unstable.\n"

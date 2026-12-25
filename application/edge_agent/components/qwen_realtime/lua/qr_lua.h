@@ -15,6 +15,8 @@ typedef struct {
 typedef struct {
 #if defined(S31_WAVE4) && S31_WAVE4 == 1 && defined(S31_WAVE3) && S31_WAVE3 == 1
     char text[321]; // Two forecasts plus a 63-byte city. Other skills remain limited to 192.
+    bool set_guard;
+    int guard_minutes; // Staged until the retaining job validates the output. Zero restores normal.
 #else
     char text[193];
 #endif
@@ -37,13 +39,14 @@ const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *ar
 const char *qr_lua_run_bundle(const skill_view_t *view, const qr_lua_arg_t *args,
                               size_t count, qr_lua_result_t *out);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-typedef struct qr_weather_access {
+typedef struct qr_skill_access {
     char default_city[64];
     bool (*current)(void *);
     void *ctx;
-} qr_weather_access_t;
+    const skill_view_t *strict_view; // Borrowed from the retained job snapshot until resume.
+} qr_skill_access_t;
 
 const char *qr_lua_run_weather(const skill_view_t *view, const qr_lua_arg_t *args,
-                               size_t count, const qr_weather_access_t *access, qr_lua_result_t *out);
+                               size_t count, const qr_skill_access_t *access, qr_lua_result_t *out);
 #endif
 #endif

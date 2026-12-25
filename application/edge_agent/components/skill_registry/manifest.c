@@ -318,13 +318,19 @@ static bool decode(skill_manifest_t *m, const cJSON *root, const char *stem, boo
         !description(desc) || !libraries(m, libs)) return false;
     strcpy(m->name, stem);
     strcpy(m->description, desc->valuestring);
+    const cJSON *light = field(rt, "allow_light");
+    unsigned fields = 1 + (light != NULL);
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     // trusted is set by the registry only after byte comparison of BOTH files.
     m->allow_weather = trusted && !m->lib_count && !strcmp(stem, "local_weather");
+    const cJSON *guard = field(rt, "allow_wake_guard");
+    if (guard || !strcmp(stem, "wake_guard")) {
+        if (!trusted || m->lib_count || strcmp(stem, "wake_guard") || !cJSON_IsTrue(guard)) return false;
+        m->allow_wake_guard = true;
+        ++fields;
+    }
 #endif
-
-    const cJSON *light = field(rt, "allow_light");
-    if (!object_size(rt, 1 + (light != NULL)) || (light && !cJSON_IsBool(light))) return false;
+    if (!object_size(rt, fields) || (light && !cJSON_IsBool(light))) return false;
     if (cJSON_IsTrue(light)) {
         if (!trusted || strcmp(stem, "light_scene") || m->lib_count) return false;
         m->allow_light = true;

@@ -42,6 +42,12 @@ def main():
             path = out / "volume" / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
+        # The embedded VM uses 32-bit Lua. Exercise the same native clamp with
+        # Lua's default wide integer ABI in a separate translation unit.
+        wide = out / "guard_wide.exe"
+        run(cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-DS31_WAVE4=1",
+            f"-I{LUA}", "-I", QR / "audio", HERE / "guard_wide.c", "-o", wide)
+        run(wide)
         flags = [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-DLUA_32BITS=1",
                  "-DLUAI_MAXSTACK=1000000", "-DLUAI_MAXCCALLS=32", f"-I{LUA}"]
         run(*flags, "-Wno-unused-function", "-c", *(LUA / f"{u}.c" for u in UNITS))

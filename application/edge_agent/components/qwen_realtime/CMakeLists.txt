@@ -52,12 +52,40 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     file(GLOB wake_files CONFIGURE_DEPENDS
         "${sr_dir}/model/multinet_model/mn7_cn/*"
         "${sr_dir}/model/multinet_model/fst/*")
+    set(wake_args)
+    set(wake_pcm qr_wake_input.pcm)
+    if(CONFIG_QWEN_REALTIME_ONLY)
+        set(wake_args --s31)
+        set(wake_pcm qr_wake_s31.pcm)
+        # The SDK builds ESP-DL's C++ graph runtime at -O3. Prefer size for
+        # this one dependency of WakeNet 10, leaving target kernels intact.
+        idf_component_get_property(wake_dl espressif__esp-dl COMPONENT_LIB)
+        target_compile_options(${wake_dl} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Oz>")
+        # ESP-SR packages 15 kernels together. Retain the SDK instructions,
+        # but let --gc-sections discard the unused variants in this build.
+        set(sr_split "${CMAKE_CURRENT_SOURCE_DIR}/audio/split_sr_kernels.py")
+        set(sr_archive "${sr_dir}/lib/esp32s31/libdl_lib.a")
+        set(sr_asm "${CMAKE_CURRENT_BINARY_DIR}/qr_sr_kernels.S")
+        add_custom_command(OUTPUT "${sr_asm}"
+            COMMAND "${python}" -B "${sr_split}" "${CMAKE_AR}" "${CMAKE_LINKER}" "${sr_archive}" "${sr_asm}"
+            BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/qr_sr_kernels.elf"
+                       "${CMAKE_CURRENT_BINARY_DIR}/dl_esp32p4_sr_s8_unaligned_conv2d.S.obj"
+            DEPENDS "${sr_split}" "${sr_archive}" VERBATIM)
+        target_sources(${COMPONENT_LIB} PRIVATE "${sr_asm}")
+        # Pin all four entry points referenced by the SDK's neural operators,
+        # including variants whose callers may be dead in this model pair.
+        foreach(entry cfg_round s8_unaligned_conv2d_11cn s8_unaligned_conv2d_33cn s8_unaligned_conv2d_hwcn)
+            target_link_options(${COMPONENT_LIB} INTERFACE "LINKER:-u,dl_esp32p4_sr_${entry}")
+        endforeach()
+        file(GLOB sophia_files CONFIGURE_DEPENDS "${sr_dir}/model/wakenet_model/wn10_sophia/*")
+        list(APPEND wake_files ${sophia_files})
+    endif()
     add_custom_command(OUTPUT "${wake_bin}"
-        COMMAND "${python}" -B "${pack_script}" "${sr_dir}" "${wake_bin}"
+        COMMAND "${python}" -B "${pack_script}" "${sr_dir}" "${wake_bin}" ${wake_args}
         DEPENDS "${pack_script}" "${sr_dir}/model/pack_model.py" "${sr_dir}/LICENSE" ${wake_files}
         VERBATIM)
     target_add_binary_data(${COMPONENT_LIB} "${wake_bin}" BINARY)
-    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/audio/qr_wake_input.pcm" BINARY ALIGN 4)
+    target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/audio/${wake_pcm}" BINARY ALIGN 4)
 
     # Including the file list in the command invalidates a stale package when
     # an input is removed, even if the entire optional set disappears.

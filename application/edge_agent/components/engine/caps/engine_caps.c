@@ -168,6 +168,12 @@ static int deny_weather(lua_State *L)
     lua_pushliteral(L, "weather_denied");
     return lua_error(L);
 }
+
+static int deny_wake_guard(lua_State *L)
+{
+    lua_pushliteral(L, "wake_guard_denied");
+    return lua_error(L);
+}
 #endif
 
 void e_caps_open(lua_State *L)
@@ -176,10 +182,11 @@ void e_caps_open(lua_State *L)
     if (e_service.cfg.kv_submit) grants |= ENGINE_KV_READ | ENGINE_KV_WRITE;
     engine_bind_caps(L, ENGINE_FLEET, grants, caps, engine_fleet_cap_count());
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-    // No capability advertised to fleet. Only a denial stub, never the network function.
-    static const engine_capability_t denied = {
-        ENGINE_FLEET, ENGINE_WEATHER, "device", "weather", NULL, deny_weather
+    // No capability advertised to fleet. Only denial stubs, never the privileged functions.
+    static const engine_capability_t denied[] = {
+        {ENGINE_FLEET, ENGINE_WEATHER, "device", "weather", NULL, deny_weather},
+        {ENGINE_FLEET, ENGINE_WAKE_GUARD, "device", "wake_guard", NULL, deny_wake_guard}
     };
-    engine_bind_caps(L, ENGINE_FLEET, grants, &denied, 1);
+    engine_bind_caps(L, ENGINE_FLEET, grants, denied, sizeof(denied) / sizeof(denied[0]));
 #endif
 }

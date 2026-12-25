@@ -41,6 +41,7 @@ typedef struct {
     bool allow_light;
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     bool allow_weather;
+    bool allow_wake_guard;
 #endif
     skill_param_t params[SKILL_MAX_PARAMS];
     char strings[SKILL_MANIFEST_MAX_BYTES + 1];

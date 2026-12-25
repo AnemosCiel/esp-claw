@@ -10,10 +10,16 @@ static const struct {
     const char *syllables;
     bool interrupt;
 } qr_wake_words[] = {
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    {1, "deng yi xia", true},
+    {2, "zan ting", true},
+    {3, "ting yi xia", true},
+#else
     {1, "da xiao jie", false},
     {2, "deng yi xia", true},
     {3, "zan ting", true},
     {4, "ting yi xia", true},
+#endif
 };
 
 enum { QR_WAKE_WORD_COUNT = sizeof(qr_wake_words) / sizeof(qr_wake_words[0]) };

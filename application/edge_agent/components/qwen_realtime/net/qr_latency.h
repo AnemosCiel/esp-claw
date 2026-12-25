@@ -9,6 +9,9 @@
 #include "esp_wifi.h"
 #endif
 
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+#include "qr_wifi_ps.h"
+#else
 // RX owns this lease for one connection attempt. Do not overwrite a newer
 // policy installed by another component while audio was active.
 typedef struct {
@@ -41,6 +44,7 @@ static inline bool qr_wifi_end(qr_wifi_lease_t *lease)
     lease->changed = false;
     return true;
 }
+#endif
 
 // Control frames and microphone sends have different task owners.
 static inline void qr_record_peak(atomic_uint *peak_ms, int64_t elapsed_us)

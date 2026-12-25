@@ -425,8 +425,11 @@ static void ramps(void)
     }
 }
 
+unsigned test_wake(void);
+
 int main(void)
 {
+    checks += test_wake();
     sources();
     transitions();
     mute_races();

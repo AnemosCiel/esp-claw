@@ -74,6 +74,9 @@ typedef struct {
     bool tool_reply;
     bool terminal;
     bool hold_uplink;
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    bool guard_end; // Only the next strict acknowledgement can end the conversation.
+#endif
 } qr_followup_t;
 
 typedef struct {

@@ -695,15 +695,15 @@ static void conflicts(void)
 
 static void wake_and_idle(void)
 {
-    static const char *const phrases[] = {"da xiao jie", "deng yi xia", "zan ting", "ting yi xia"};
-    CHECK(QR_WAKE_WORD_COUNT == 4);
-    for (int i = 0; i < 4; ++i) {
+    static const char *const phrases[] = {"deng yi xia", "zan ting", "ting yi xia"};
+    CHECK(QR_WAKE_WORD_COUNT == 3);
+    for (int i = 0; i < QR_WAKE_WORD_COUNT; ++i) {
         int ranked[] = {i + 1, i ? 1 : 2};
         CHECK(qr_wake_words[i].id == i + 1 && !strcmp(qr_wake_words[i].syllables, phrases[i]));
-        CHECK(strcmp(qr_wake_words[i].syllables, "qian wen da xiao jie"));
-        CHECK(qr_wake_matches(2, ranked, i != 0) && !qr_wake_matches(2, ranked, i == 0));
+        CHECK(qr_wake_words[i].interrupt);
+        CHECK(qr_wake_matches(2, ranked, true) && !qr_wake_matches(2, ranked, false));
     }
-    CHECK(!qr_wake_matches(1, (int[]){5}, false) && !qr_wake_matches(0, NULL, true));
+    CHECK(!qr_wake_matches(2, (int[]){4, 1}, true) && !qr_wake_matches(0, NULL, true));
     qr_dialog_t d;
     const unsigned seconds[] = {0, 10, 15, 30};
     for (unsigned i = 0; i < 4; ++i) {
@@ -846,6 +846,7 @@ static void farewell(void)
     CHECK(!s.farewell_deadline_us && !s.followup.hold_uplink);
 }
 
+#include "guard_cases.h"
 #include "weather_cases.h"
 
 int main(void)
@@ -871,6 +872,7 @@ int main(void)
     CHECK(persona.loaded && skills.snapshot);
     CHECK(qr_persona_prepare(&persona, &skills, &cfg, update, sizeof(update), false));
     CHECK(strstr(update, MEMORY) && strstr(update, VOLUME));
+    guard_cases();
     weather_cases();
     indicator();
     durable();

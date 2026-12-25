@@ -14,9 +14,10 @@
 enum { LIST_SKILLS = 1, FIRST_SKILL = 2, SYSTEM_RESERVED = 5 };
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qr_config.h"
-_Static_assert(SKILL_REGISTRY_MAX + SYSTEM_RESERVED == 17, "tool allocation");
-_Static_assert(SKILL_BUILTIN_MAX == 7 && SKILL_USER_MAX == 5, "registry allocation");
-// At 12 offered skills, projecting each JSON function down to name and
+#include "qr_wake_guard.h"
+_Static_assert(SKILL_REGISTRY_MAX + SYSTEM_RESERVED == 18, "tool allocation");
+_Static_assert(SKILL_BUILTIN_MAX == 8 && SKILL_USER_MAX == 5, "registry allocation");
+// At 13 offered skills, projecting each JSON function down to name and
 // description removes at least its envelope and the empty object schema.
 enum { ENVELOPE = sizeof("{\"type\":\"function\",\"function\":}") - 1 +
                   sizeof(",\"parameters\":{\"type\":\"object\",\"properties\":{},"
@@ -384,7 +385,7 @@ bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t
     if (!skill_view_live(view)) return failure(out, cap, "skill_revoked");
     const char *error =
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
-        skill->allow_weather ? qr_lua_run_weather(view, args, count, call->weather, &result) :
+        skill->allow_weather ? qr_lua_run_weather(view, args, count, call->access, &result) :
 #endif
         qr_lua_run_bundle(view, args, count, &result);
 #else
@@ -443,6 +444,14 @@ bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t
 finish:
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     if (!skill_view_live(view)) error = "skill_revoked";
+#if defined(S31_WAVE4) && S31_WAVE4 == 1
+    if (!error && result.set_guard) {
+        qr_skill_access_t *job = call->access;
+        if (!skill->allow_wake_guard || !job || !job->current) error = "wake_guard_denied";
+        else if (!job->current(job->ctx)) error = "cancelled";
+        else job->strict_view = qr_wake_guard_set(result.guard_minutes > 0, result.guard_minutes) > 0 ? view : NULL;
+    }
+#endif
 #endif
 #ifdef ESP_PLATFORM
     ESP_LOGI("qwen_skill", "name=%s ok=%d peak_bytes=%zu", skill->name, !error, result.peak_bytes);

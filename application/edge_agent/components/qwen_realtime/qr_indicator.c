@@ -32,7 +32,7 @@ static struct {
     request_state_t state;
     uint64_t serial;
     uint32_t epoch, rgb;
-    int64_t deadline, permit_until;
+    int64_t deadline, permit_until, pulse_until;
 } led;
 
 static portMUX_TYPE metadata = portMUX_INITIALIZER_UNLOCKED;
@@ -67,6 +67,7 @@ static uint32_t desired(void)
     if (led.net == QR_NET_PROVISIONING) return 0x401000;
     if (led.net == QR_NET_OFFLINE) return 0x403000;
     if (led.manual) return led.manual_rgb;
+    if (led.voice == QR_IND_IDLE && led.pulse_until > esp_timer_get_time()) return 0x002010;
     if (led.voice == QR_IND_PROCESSING) {
         // A 1.28 s triangle on blue only. Stay within the usual 64 peak.
         unsigned step = (esp_timer_get_time() / 40000) % 32;
@@ -99,6 +100,7 @@ void qr_indicator_fault(bool active)
 {
     lock_led();
     led.fault = active;
+    if (active) led.pulse_until = 0;
     publish(active && reject());
 }
 
@@ -107,6 +109,7 @@ void qr_indicator_network(qr_indicator_net_t state)
     if ((unsigned)state > QR_NET_OFFLINE) return;
     lock_led();
     led.net = state;
+    if (state != QR_NET_ONLINE) led.pulse_until = 0;
     publish(state != QR_NET_ONLINE && reject());
 }
 
@@ -119,12 +122,26 @@ void qr_indicator_voice(qr_indicator_voice_t state)
         return;
     }
     led.voice = state;
+    led.pulse_until = 0;
+    publish(false);
+}
+
+void qr_indicator_guard_pulse(void)
+{
+    lock_led();
+    if (led.voice != QR_IND_IDLE || led.manual || overridden() || pending() ||
+        led.blackout || !engine_epoch_valid(engine_epoch())) {
+        unlock_led();
+        return;
+    }
+    led.pulse_until = esp_timer_get_time() + 160000;
     publish(false);
 }
 
 void qr_indicator_wake(void)
 {
     lock_led();
+    led.pulse_until = 0;
     led.manual = false;
     publish(reject());
 }
@@ -139,6 +156,7 @@ bool qr_light_safe_off(void)
         return false;
     }
     led.manual = false;
+    led.pulse_until = 0;
     bool rejected = reject();
     bool safe = !led.unsafe;
     led.blackout = !safe;
@@ -164,6 +182,7 @@ bool qr_light_set_guarded(uint8_t red, uint8_t green, uint8_t blue, qr_light_gua
         return false;
     }
     led.serial++;
+    led.pulse_until = 0;
     led.rgb = ((uint32_t)red << 16) | ((uint32_t)green << 8) | blue;
     led.epoch = epoch;
     led.deadline = deadline;
@@ -296,6 +315,7 @@ static TickType_t service(void)
     bool stopped = !engine_epoch_valid(phase);
     if (stopped) {
         led.manual = false;
+        led.pulse_until = 0;
         led.blackout = led.unsafe;
     }
     if (pending() && (stopped || led.epoch != phase || esp_timer_get_time() >= led.deadline)) {
@@ -323,9 +343,10 @@ static TickType_t service(void)
     }
     uint32_t rgb = desired();
     bool changed = !led.known || led.displayed != rgb;
-    bool breathe = !overridden() && !led.manual && led.voice == QR_IND_PROCESSING;
+    bool animate = !overridden() && !led.manual &&
+                   (led.voice == QR_IND_PROCESSING || (led.voice == QR_IND_IDLE && rgb == 0x002010));
     unlock_led();
-    if (!changed) return breathe ? pdMS_TO_TICKS(40) + 1 : portMAX_DELAY;
+    if (!changed) return animate ? pdMS_TO_TICKS(40) + 1 : portMAX_DELAY;
     return refresh(phase, rgb, false) ? retry : 0;
 }
 

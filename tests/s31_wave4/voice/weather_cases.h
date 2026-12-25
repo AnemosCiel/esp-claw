@@ -39,7 +39,10 @@ static void weather_upgrade(void)
     data_catalog_entry_t before, after;
     CHECK(data_mark(DATA_SEED_DONE) == DATA_OK);
     CHECK(data_catalog_read(WEATHER_FILE, 0, NULL, 0, &before) == DATA_NOT_FOUND);
+    CHECK(data_catalog_read("scripts/wake_guard.lua", 0, NULL, 0, &before) == DATA_NOT_FOUND);
     CHECK(!qr_script_seed(scripts_root));
+    CHECK(data_catalog_read("scripts/wake_guard.lua", 0, NULL, 0, &before) == DATA_OK);
+    CHECK(data_catalog_read("skills/wake_guard.json", 0, NULL, 0, &after) == DATA_OK);
     CHECK(data_catalog_read(WEATHER_FILE, 0, NULL, 0, &before) == DATA_OK);
     CHECK(!qr_script_seed(scripts_root));
     CHECK(data_catalog_read(WEATHER_FILE, 0, NULL, 0, &after) == DATA_OK && before.rev == after.rev);
@@ -91,7 +94,7 @@ static const char *create_user(unsigned index)
     snprintf(json, sizeof(json), "{\"name\":\"%s\",\"description\":\"天气权限边界测试\","
              "\"realtime\":{\"parameters\":{\"type\":\"object\",\"properties\":{},"
              "\"additionalProperties\":false,\"required\":[]}}}", name);
-    const char *source = "return device.weather('London')";
+    const char *source = index == 3 ? GUARD_SCRIPT : "return device.weather('London')";
     skill_edit_t pair[] = {
         {.kind = SKILL_SCRIPT, .name = name, .data = source, .size = strlen(source)},
         {.kind = SKILL_MANIFEST, .name = name, .data = json, .size = strlen(json)}
@@ -107,7 +110,7 @@ static void weather_budget(void)
     CHECK(error && !strcmp(error, "skill_limit"));
     qr_skill_set_t original = skills;
     skills = (qr_skill_set_t){.snapshot = skill_registry_acquire()};
-    CHECK(skill_snapshot_count(skills.snapshot) == 12);
+    CHECK(skill_snapshot_count(skills.snapshot) == 13);
     qr_persona_t full = persona;
     qr_config_t options = cfg;
     memset(options.custom_voice, 'A', sizeof(options.custom_voice) - 1);
@@ -125,16 +128,20 @@ static void weather_budget(void)
           strstr(update, options.custom_voice) && strlen(update) < 24 * 1024);
     cJSON *root = cJSON_Parse(update);
     cJSON *tools = FIELD(FIELD(root, "session"), "tools");
-    CHECK(cJSON_GetArraySize(tools) == 17 && skills.offered == 0xfff);
+    CHECK(cJSON_GetArraySize(tools) == 18 && skills.offered == 0x1fff);
     char *wire = cJSON_PrintUnformatted(tools);
-    CHECK(wire && strlen(wire) <= QR_TOOLS_MAX_BYTES && strstr(wire, WEATHER));
+    CHECK(wire && strlen(wire) <= QR_TOOLS_MAX_BYTES && strstr(wire, WEATHER) && strstr(wire, GUARD));
     printf("weather budget tools_bytes=%zu update_bytes=%zu\n", strlen(wire), strlen(update));
     cJSON_free(wire);
     cJSON *t;
-    unsigned matches = 0;
+    unsigned matches = 0, guards = 0;
     cJSON_ArrayForEach(t, tools) {
         cJSON *fn = FIELD(t, "function");
         CHECK(TEXT(fn, "name"));
+        if (!strcmp(TEXT(fn, "name"), GUARD)) {
+            ++guards;
+            guard_schema(fn);
+        }
         if (strcmp(TEXT(fn, "name"), WEATHER)) continue;
         ++matches;
         cJSON *p = FIELD(fn, "parameters"), *props = FIELD(p, "properties");
@@ -143,16 +150,22 @@ static void weather_budget(void)
         CHECK(cJSON_GetNumberValue(FIELD(FIELD(props, "city"), "maxLength")) == 48);
         CHECK(cJSON_GetArraySize(FIELD(FIELD(props, "day"), "enum")) == 3);
     }
-    CHECK(matches == 1);
+    CHECK(matches == 1 && guards == 1);
     cJSON_Delete(root);
     qr_skill_call_t list;
     char catalog[QR_SKILL_OUTPUT_CAP];
     CHECK(qr_skill_parse(&skills, "list_skills", "{}", &list));
-    CHECK(qr_skill_invoke(&list, NULL, catalog, sizeof(catalog)) && strstr(catalog, WEATHER));
+    CHECK(qr_skill_invoke(&list, NULL, catalog, sizeof(catalog)) && strstr(catalog, WEATHER) && strstr(catalog, GUARD));
     root = cJSON_Parse(catalog);
-    CHECK(cJSON_GetArraySize(FIELD(root, "skills")) == 12);
+    CHECK(cJSON_GetArraySize(FIELD(root, "skills")) == 13);
     cJSON_Delete(root);
     unsigned before = queries;
+    unsigned writes = guard_writes;
+    begin();
+    stage(turn, "skill_user3", "{}");
+    execute(1, false);
+    CHECK(TEXT(results[0], "error") && !strcmp(TEXT(results[0], "error"), "wake_guard_denied"));
+    CHECK(guard_writes == writes);
     begin();
     stage(turn, "skill_user4", "{}");
     execute(1, false);
@@ -180,7 +193,7 @@ static void weather_budget(void)
 
 static void weather_cases(void)
 {
-    CHECK(skill_snapshot_count(skills.snapshot) == 7);
+    CHECK(skill_snapshot_count(skills.snapshot) == 8);
     const char *invalid[] = {
         "{\"url\":\"https://example.org\"}", "{\"city\":\"https://example.org\"}",
         "{\"city\":\"a\\nb\"}", "{\"city\":\"x\\u0000y\"}", "{\"city\":3}",

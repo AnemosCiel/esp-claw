@@ -5,9 +5,10 @@
 #include "qr_lua.h"
 #if defined(S31_WAVE4) && S31_WAVE4 == 1 && defined(S31_WAVE3) && S31_WAVE3 == 1
 #include "qr_weather.h"
-#define QR_TRUSTED_WEATHER 1
+#include "qr_wake_guard.h"
+#define QR_TRUSTED_SKILLS 1
 #else
-#define QR_TRUSTED_WEATHER 0
+#define QR_TRUSTED_SKILLS 0
 #endif
 
 #include <stdlib.h>
@@ -50,8 +51,8 @@ typedef struct {
     size_t length, count, offset;
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     const skill_view_t *view;
-#if QR_TRUSTED_WEATHER
-    const qr_weather_access_t *weather;
+#if QR_TRUSTED_SKILLS
+    const qr_skill_access_t *weather;
     bool queried;
 #endif
     enum { LIB_UNLOADED, LIB_LOADING, LIB_LOADED } modules[SKILL_MAX_LIBS];
@@ -126,7 +127,7 @@ static bool cancelled(const run_t *r)
 {
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
     if (r->view && !skill_view_live(r->view)) return true;
-#if QR_TRUSTED_WEATHER
+#if QR_TRUSTED_SKILLS
     if (r->weather && !r->weather->current(r->weather->ctx)) return true;
 #endif
 #endif
@@ -283,7 +284,7 @@ static int deny_light(lua_State *L)
     return fail(L, "light_denied");
 }
 
-#if QR_TRUSTED_WEATHER
+#if QR_TRUSTED_SKILLS
 static int deny_weather(lua_State *L)
 {
     return fail(L, "weather_denied");
@@ -298,6 +299,39 @@ static void put_integer(lua_State *L, const char *key, int n)
 {
     lua_pushinteger(L, n);
     lua_setfield(L, -2, key);
+}
+
+static int deny_wake_guard(lua_State *L)
+{
+    return fail(L, "wake_guard_denied");
+}
+
+static int wake_guard(lua_State *L)
+{
+    run_t *r = context(L);
+    const char *stop = interrupted(r);
+    if (stop) return fail(L, stop);
+    if (lua_gettop(L) > 2 || lua_type(L, 1) != LUA_TSTRING) return fail(L, "invalid_args");
+    size_t n;
+    const char *mode = lua_tolstring(L, 1, &n);
+    bool strict = n == 6 && !memcmp(mode, "strict", 6);
+    if (!strict && (n != 6 || memcmp(mode, "normal", 6))) return fail(L, "invalid_args");
+    lua_Integer minutes = 60;
+    if (strict && !lua_isnoneornil(L, 2)) {
+        if (!lua_isinteger(L, 2)) return fail(L, "invalid_args");
+        minutes = lua_tointeger(L, 2);
+    }
+    r->result.set_guard = true;
+    r->result.guard_minutes = qr_guard_minutes(strict, minutes);
+    lua_createtable(L, 0, 4);
+    lua_pushvalue(L, 1);
+    lua_setfield(L, -2, "mode");
+    lua_pushboolean(L, strict);
+    lua_setfield(L, -2, "active");
+    put_integer(L, "minutes_remaining", r->result.guard_minutes);
+    lua_pushboolean(L, strict);
+    lua_setfield(L, -2, "requires_double_wake");
+    return 1;
 }
 
 static int weather(lua_State *L)
@@ -406,13 +440,15 @@ static int execute(lua_State *L)
         {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "internal_free_kib", internal_free, NULL},
         {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "psram_free_kib", psram_free, NULL},
         {ENGINE_VOICE, ENGINE_DIAGNOSTICS, "device", "local_time", local_time, NULL},
-#if QR_TRUSTED_WEATHER
+#if QR_TRUSTED_SKILLS
         {ENGINE_VOICE, ENGINE_WEATHER, "device", "weather", weather, deny_weather},
+        {ENGINE_VOICE, ENGINE_WAKE_GUARD, "device", "wake_guard", wake_guard, deny_wake_guard},
 #endif
     };
     unsigned grants = ENGINE_DIAGNOSTICS | (r->allow_light ? ENGINE_LIGHT : 0);
-#if QR_TRUSTED_WEATHER
+#if QR_TRUSTED_SKILLS
     if (r->weather) grants |= ENGINE_WEATHER;
+    if (r->view && r->view->manifest->allow_wake_guard) grants |= ENGINE_WAKE_GUARD;
 #endif
     engine_bind_caps(L, ENGINE_VOICE, grants, caps, sizeof(caps) / sizeof(caps[0]));
 #if defined(S31_WAVE3) && S31_WAVE3 == 1
@@ -486,7 +522,7 @@ static void run_vm(run_t *r)
         size_t n;
         const char *s = lua_tolstring(L, -1, &n);
         size_t limit = MAX_TEXT;
-#if QR_TRUSTED_WEATHER
+#if QR_TRUSTED_SKILLS
         if (r->weather) limit = sizeof(r->result.text) - 1;
 #endif
         if (valid_text(s, n, limit)) memcpy(r->result.text, s, n);
@@ -503,6 +539,10 @@ static const char *prepare_bundle(run_t *r)
     const skill_view_t *v = r->view;
     const skill_manifest_t *m = v->manifest;
     if (!m || m->lib_count > SKILL_MAX_LIBS) return "invalid_source";
+#if QR_TRUSTED_SKILLS
+    if (m->allow_wake_guard && (m->lib_count || memcmp(m->name, "wake_guard", sizeof("wake_guard"))))
+        return "wake_guard_denied";
+#endif
     if (m->allow_light && (m->lib_count || memcmp(m->name, "light_scene", sizeof("light_scene")))) {
         return "light_denied";
     }
@@ -588,9 +628,9 @@ const char *qr_lua_run_bundle(const skill_view_t *view, const qr_lua_arg_t *args
     run_t r = { .view = view };
     return run_skill(&r, args, count, out);
 }
-#if QR_TRUSTED_WEATHER
+#if QR_TRUSTED_SKILLS
 const char *qr_lua_run_weather(const skill_view_t *view, const qr_lua_arg_t *args,
-                               size_t count, const qr_weather_access_t *access, qr_lua_result_t *out)
+                               size_t count, const qr_skill_access_t *access, qr_lua_result_t *out)
 {
     if (!access || !access->current || !view || !view->manifest ||
         !view->manifest->allow_weather || view->manifest->lib_count ||

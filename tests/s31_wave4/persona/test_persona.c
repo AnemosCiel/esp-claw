@@ -44,8 +44,13 @@ const char *qr_lua_run_bundle(const skill_view_t *v, const qr_lua_arg_t *a, size
     abort();
 }
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
+int qr_wake_guard_set(bool strict, int minutes)
+{
+    (void)strict; (void)minutes;
+    abort();
+}
 const char *qr_lua_run_weather(const skill_view_t *v, const qr_lua_arg_t *a, size_t n,
-                               const qr_weather_access_t *access, qr_lua_result_t *r)
+                               const qr_skill_access_t *access, qr_lua_result_t *r)
 {
     (void)access;
     return qr_lua_run_bundle(v, a, n, r);
@@ -140,7 +145,7 @@ static void reconnect(void)
     puts(wire);
     CHECK(qr_prefetch_update(wire, sizeof(wire), &cfg, &p.profile));
     CHECK(!strstr(wire, "tools") && !strstr(wire, "new-record") && !strstr(wire, "memory_manage"));
-    CHECK(strstr(wire, "大小姐是你的唤醒词") && !strstr(wire, "千问大小姐") && strstr(wire, "自称"));
+    CHECK(strstr(wire, "Sophia是你的唤醒词") && !strstr(wire, "大小姐") && strstr(wire, "自称"));
     qr_persona_close(&p);
 }
 
@@ -253,6 +258,7 @@ static void check_route(const char *expected, bool prefetch, bool full)
     CHECK(!strcmp(string_field(output, "voice"), expected));
     const char *prompt = string_field(session, "instructions");
     CHECK(id < QR_STYLE_COUNT && strstr(prompt, tones[id]));
+    CHECK(strstr(prompt, "只喊Sophia") && !strstr(prompt, "大小姐"));
     if (prefetch) {
         CHECK(!cJSON_GetObjectItemCaseSensitive(session, "tools"));
         CHECK(!cJSON_GetObjectItemCaseSensitive(session, "input_audio_transcription"));
@@ -353,24 +359,24 @@ static void budget(void)
     size_t fixed = prepare(QR_UPDATE_CAP, 5);
     size_t minimum = strlen(wire) + 1;
     size_t room = QR_TOOLS_MAX_BYTES - fixed;
-    size_t width = room / 12;
-    for (unsigned i = 0; i < 11; ++i) sized(i, width - 1);
-    size_t tail = room - 11 * width - 1;
-    sized(11, tail);
-    snapshot.count = 12;
+    size_t width = room / 13;
+    for (unsigned i = 0; i < 12; ++i) sized(i, width - 1);
+    size_t tail = room - 12 * width - 1;
+    sized(12, tail);
+    snapshot.count = 13;
     skills.snapshot = &snapshot;
-    CHECK(prepare(QR_UPDATE_CAP, 17) == 8192 && skills.offered == 0xfff);
+    CHECK(prepare(QR_UPDATE_CAP, 18) == 8192 && skills.offered == 0x1fff);
     size_t no_history = strlen(wire) + 1;
     for (unsigned i = 0; i < QR_HISTORY_TURNS; ++i) {
         fill(p.prior[i].user, sizeof(p.prior[i].user) - 1);
         fill(p.prior[i].reply, sizeof(p.prior[i].reply) - 1);
     }
-    CHECK(prepare(sizeof(wire), 17) == 8192 && skills.offered == 0xfff);
+    CHECK(prepare(sizeof(wire), 18) == 8192 && skills.offered == 0x1fff);
     CHECK(strstr(wire, "已结束的对话节选"));
     puts(wire);
     memset(cfg.custom_voice, 'A', 256);
     cfg.custom_voice[256] = 0;
-    CHECK(prepare(sizeof(wire), 17) == 8192 && wire[QR_UPDATE_CAP] == '!');
+    CHECK(prepare(sizeof(wire), 18) == 8192 && wire[QR_UPDATE_CAP] == '!');
     check_route(cfg.custom_voice, false, false);
     CHECK(qr_prefetch_update(wire, sizeof(wire), &cfg, &p.profile));
     check_route(cfg.custom_voice, true, false);
@@ -381,27 +387,27 @@ static void budget(void)
         memset(p.prior[i].user, 'u', sizeof(p.prior[i].user) - 1);
         memset(p.prior[i].reply, 'r', sizeof(p.prior[i].reply) - 1);
     }
-    CHECK(prepare(sizeof(wire), 17) == 8192 && wire[QR_UPDATE_CAP] == '!');
+    CHECK(prepare(sizeof(wire), 18) == 8192 && wire[QR_UPDATE_CAP] == '!');
     check_route(cfg.custom_voice, false, true);
     size_t custom_min = no_history + 2 * (strlen(cfg.custom_voice) - strlen(cfg.voice));
-    CHECK(prepare(custom_min, 17) == 8192 && !strstr(wire, "已结束的对话节选"));
-    CHECK(prepare(custom_min - 1, 16) == 8192 - tail - 1 && skills.offered == 0x7ff);
+    CHECK(prepare(custom_min, 18) == 8192 && !strstr(wire, "已结束的对话节选"));
+    CHECK(prepare(custom_min - 1, 17) == 8192 - tail - 1 && skills.offered == 0xfff);
     memcpy(p.prior, original, sizeof(original));
     cfg.custom_voice[0] = 0;
-    CHECK(prepare(no_history, 17) == 8192 && !strstr(wire, "已结束的对话节选"));
+    CHECK(prepare(no_history, 18) == 8192 && !strstr(wire, "已结束的对话节选"));
     CHECK(p.loaded && strlen(wire) + 1 == no_history);
-    CHECK(prepare(no_history - 1, 16) == 8192 - tail - 1 && skills.offered == 0x7ff);
-    sized(11, tail + 1);
-    CHECK(prepare(QR_UPDATE_CAP, 16) == 8192 - tail - 1 && !strstr(wire, "skill_t11"));
+    CHECK(prepare(no_history - 1, 17) == 8192 - tail - 1 && skills.offered == 0xfff);
+    sized(12, tail + 1);
+    CHECK(prepare(QR_UPDATE_CAP, 17) == 8192 - tail - 1 && !strstr(wire, "skill_t12"));
     CHECK(prepare(minimum, 5) == fixed && !skills.offered && p.loaded);
     CHECK(strstr(wire, "replace_ids") && strstr(wire, "saved=false"));
     CHECK(!qr_persona_prepare(&p, &skills, &cfg, wire, minimum - 1, false));
     CHECK(!wire[0] && p.loaded && !skills.offered);
-    skills.offered = 0xfff;
+    skills.offered = 0x1fff;
     CHECK(!qr_persona_prepare(&p, &skills, &cfg, wire, 12, false));
     CHECK(!wire[0] && !skills.offered && p.loaded);
     qr_config_defaults(&cfg);
-    prepare(QR_UPDATE_CAP, 16);
+    prepare(QR_UPDATE_CAP, 17);
     CHECK(!p.loaded && !strstr(wire, "\"memory_manage\""));
     qr_persona_close(&p);
 }
