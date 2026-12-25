@@ -1,5 +1,11 @@
 # 项目状态
 
+## 方案 C 离线候选
+
+2026-12-25（UTC+8）｜`feat/s31-voice-ux-sprint-a`｜受测提交 `95f86d702f56aeff2b6bb00b11bf2683b4edd27b`，基线 `b9740585cb2104effad004ae5cd230bfd28fa884`。WakeNet 10 Sophia、Lua 语义守护与会话期 Wi-Fi 省电策略已完成离线独立复核及净树三联 QA。专用版 OTA 94.061%，兼容版剩余 4,400 B。具体资源、哈希、风险和试烧前核验见[方案 C 离线验收](../03_qa/bench/S31_wakenet_sophia_lua_guard.md)及[任务记录](../../openspec/changes/20261225-s31-wakenet-sophia-lua-guard/tasks.md)。本候选尚未经授权试烧或实板验证。
+
+## 三控制台 Web 历史离线验收
+
 2026-12-25（UTC+8）｜`feat/s31-voice-ux-sprint-a`｜三控制台 Web 离线候选 `f21fdd051583a65eb0ebb88fab9cd77f256487d8` 已通过独立审查与净树三联 QA。full 126/126、compat 19/19、frontend 12/12，均零失败和零跳过。专用版 OTA 77.0837%，兼容版余量 4,400 B，高于红线 48 B。详细证据和交付清单见 [三控制台离线验收](../03_qa/bench/S31_web_console_f21fdd05.md)。本轮未操作实板，试烧等待老板另行授权。
 
 ## Sprint A2 现场状态
