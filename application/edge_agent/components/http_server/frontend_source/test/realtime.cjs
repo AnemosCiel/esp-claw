@@ -273,6 +273,12 @@ async function runTests() {
   // 1. Static bundle security & 3-syllable wake invariants
   check(html.includes('“大小姐”') && html.includes('· 大小姐') && !html.includes('千问大小姐'),
     'Dedicated bundle uses only the three-syllable wake word');
+  for (const retired of ['Serena', 'xuxiaoqiao_v3.1']) {
+    check(!html.includes(retired), 'No retired legacy voice label in dedicated bundle: ' + retired);
+  }
+  const models = [...new Set(html.match(/qwen[a-z0-9._-]*-(?:omni|audio)(?:-[a-z0-9._]+)*-realtime(?:-[a-z0-9._]+)*/gi) || [])];
+  assert.deepEqual(models, [omni38], 'Dedicated bundle references only qwen3.8-omni-flash-realtime');
+  checks++;
   check(html.includes('#persona') && html.includes(profilePath) && html.toLowerCase().includes('qwen'),
     'Dedicated bundle preserves persona route and profile API');
   for (const forbidden of ['/api/capabilities', '/api/lua-modules', '/api/webim', '/api/config']) {
