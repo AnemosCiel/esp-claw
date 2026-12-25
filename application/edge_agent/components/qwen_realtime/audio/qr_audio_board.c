@@ -146,8 +146,8 @@ static esp_err_t start_board(qr_audio_board_t *board, int16_t *scratch)
                         dev->get_reg(dev, 0x09, &reg) == ESP_CODEC_DEV_OK && (reg & 0x1f) == 0x0c &&
                         dev->set_vol(dev, -2.0f) == ESP_CODEC_DEV_OK, ESP_ERR_INVALID_RESPONSE, TAG, "DAC format/gain");
 
-    // Discard the initial DMA backlog and allow one second of analog settling.
-    const size_t discard = QR_CODEC_RATE + (QR_DMA_DESCRIPTORS + 1) * QR_DMA_FRAMES;
+    // Discard the initial DMA backlog and allow 250 ms of analog settling.
+    const size_t discard = QR_CODEC_RATE / 4 + (QR_DMA_DESCRIPTORS + 1) * QR_DMA_FRAMES;
     for (size_t i = 0; i < discard; i += QR_DMA_FRAMES) {
         ESP_RETURN_ON_ERROR(qr_audio_board_read(board, scratch, QR_DMA_FRAMES), TAG, "ADC settle");
     }

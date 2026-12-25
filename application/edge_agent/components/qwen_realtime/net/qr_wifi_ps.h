@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include <stdbool.h>
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
@@ -62,4 +61,3 @@ static inline bool qr_wifi_end(qr_wifi_lease_t *lease)
     xSemaphoreGive(qr_ps_mutex);
     return ok;
 }
-#endif

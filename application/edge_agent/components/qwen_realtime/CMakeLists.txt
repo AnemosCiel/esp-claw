@@ -17,7 +17,6 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     # The component manifest supplies espressif/lua and its public ABI flags.
     set(skill_dir "${CMAKE_CURRENT_SOURCE_DIR}/lua/skills")
     set(skill_packer "${CMAKE_CURRENT_SOURCE_DIR}/lua/pack_skills.py")
-    set(skill_header "${CMAKE_CURRENT_BINARY_DIR}/qr_skill_bundle.h")
     set(default_header "${CMAKE_CURRENT_BINARY_DIR}/qr_lua_defaults.h")
     set(default_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../fatfs_image/storage/scripts")
     file(GLOB_RECURSE skill_files CONFIGURE_DEPENDS "${skill_dir}/*")
@@ -26,13 +25,12 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     # Removing a file must invalidate the bundle even with no newer inputs.
     set(skill_list "${CMAKE_CURRENT_BINARY_DIR}/qr_skill_inputs.txt")
     file(GENERATE OUTPUT "${skill_list}" CONTENT "${skill_files};${default_files}")
-    add_custom_command(OUTPUT "${skill_header}" "${default_header}"
-        COMMAND "${python}" -B "${skill_packer}" --wave4 "${skill_dir}" "${skill_header}"
+    add_custom_command(OUTPUT "${default_header}"
+        COMMAND "${python}" -B "${skill_packer}" --wave4 "${skill_dir}" "${default_header}"
         DEPENDS "${skill_packer}" "${skill_list}" ${skill_files} ${default_files}
         VERBATIM)
     target_sources(${COMPONENT_LIB} PRIVATE "lua/qr_lua.c" "lua/qr_skills.c" "lua/qr_script_store.c"
-                   "lua/qr_weather.c" "${skill_header}" "${default_header}")
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE QR_SCRIPT_SKILLS=1 S31_WAVE3=1 S31_WAVE4=1)
+                   "lua/qr_weather.c" "${default_header}")
     target_link_libraries(${COMPONENT_LIB} PRIVATE idf::skill_registry idf::esp_http_client)
     target_include_directories(${COMPONENT_LIB} PRIVATE "lua" "${CMAKE_CURRENT_BINARY_DIR}")
     # Keep the existing OTA layout. ESP-SR's default model partition is not used.

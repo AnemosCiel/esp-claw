@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include <stdbool.h>
 
 typedef struct {
@@ -17,4 +16,3 @@ typedef struct {
 // Returns NULL on success or a stable error code. Only the caller invokes current.
 const char *qr_weather_query(const char *city, const char *default_city,
                              bool (*current)(void *), void *ctx, qr_weather_result_t *out);
-#endif

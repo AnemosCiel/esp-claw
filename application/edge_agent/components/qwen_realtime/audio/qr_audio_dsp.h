@@ -143,9 +143,6 @@ void qr_wake_push(qr_wake_queue_t *q, const int16_t *stereo, size_t frames);
 void qr_wake_push_mono(qr_wake_queue_t *q, const int16_t *mono, size_t frames);
 bool qr_wake_latch(qr_wake_queue_t *q, uint32_t epoch);
 
-enum { QR_CUE_SAMPLES = 16000 * 80 / 1000 };
-void qr_ready_cue(int16_t *mono, size_t count, size_t offset);
-
 // Capacity and every push/pop must be in whole frames. Returns false on invalid alignment.
 bool qr_frame_push(qr_pcm_ring_t *ring, const int16_t *frame, size_t n, uint32_t *dropped);
 
@@ -202,7 +199,9 @@ qr_jitter_stats_t qr_jitter_take_stats(qr_jitter_t *jitter);
 
 enum { QR_FIR_TAPS = 31 };
 typedef struct {
-    int16_t history[QR_FIR_TAPS];
+    // Mirrored halves keep the 31 newest samples contiguous across wrap.
+    int16_t history[2 * QR_FIR_TAPS];
+    unsigned head;
     unsigned phase;
 } qr_resampler_t;
 

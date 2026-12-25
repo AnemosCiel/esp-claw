@@ -17,9 +17,7 @@ bool qr_light_set(uint8_t red, uint8_t green, uint8_t blue);
 typedef bool (*qr_light_guard_t)(bool before_submit);
 bool qr_light_set_guarded(uint8_t red, uint8_t green, uint8_t blue, qr_light_guard_t guard);
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 // Private LED owner interface. Stage only after the previous descriptor was
 // reclaimed. No other task may touch the encoder, frame or channel.
 bool qr_light_stage(uint32_t rgb);
 bool qr_light_transmit(void);
-#endif

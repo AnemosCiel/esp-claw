@@ -4,12 +4,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qr_tool_action.h"
-#endif
-#ifdef QR_SCRIPT_SKILLS
 #include "qr_skills.h"
-#endif
 
 // Session reset and the outbound format must agree on the default sample rate.
 #define QR_OUTPUT_HZ 24000u
@@ -25,9 +21,7 @@ typedef struct {
     int64_t followup_deadline_us; // Absolute across WSS retries. Zero uses the normal 30 s guard.
     bool awake;
     bool initial_window;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     uint8_t idle_seconds; // Ordinary answers only. Set from the per-wake snapshot.
-#endif
 } qr_dialog_t;
 
 void qr_dialog_wake(qr_dialog_t *dialog, int64_t now_us);
@@ -53,18 +47,12 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
 typedef struct {
     char id[QR_ID_CAP];
     enum { QR_REJECT, QR_LIGHT, QR_END, QR_SKILL,
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
            QR_ACTION,
-#endif
     } kind;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_tool_action_t action;
     bool in_output;
-#endif
     uint8_t red, green, blue;
-#ifdef QR_SCRIPT_SKILLS
     qr_skill_call_t skill;
-#endif
 } qr_call_t;
 
 // RX-only. The listening policy never retains transcript text.
@@ -74,9 +62,7 @@ typedef struct {
     bool tool_reply;
     bool terminal;
     bool hold_uplink;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     bool guard_end; // Only the next strict acknowledgement can end the conversation.
-#endif
 } qr_followup_t;
 
 typedef struct {
@@ -100,14 +86,12 @@ typedef struct {
     unsigned next_speech;
     uint32_t speech_history[256];
     bool speech_only;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_action_history_t *history; // Borrowed from the wake. NULL for prefetch.
     qr_action_grant_t grant;
     unsigned sealed_count; // RX retains calls[] to check retries after response.done.
     bool ambiguous_batch;
     int64_t action_deadline_us;
     int64_t farewell_deadline_us; // Nonzero until teardown, never extended by packets.
-#endif
     bool active;
     bool audio_finished;
     bool has_audio;
@@ -115,14 +99,10 @@ typedef struct {
     bool speaking;
     bool user_turn;
     bool tools_allowed;
-#ifdef QR_SCRIPT_SKILLS
     bool skill_authorized; // Fresh, identified VAD pair, independent of ASR timing.
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
     qr_skill_set_t skills; // Borrows the real wake's immutable snapshot.
-#endif
 #ifndef ESP_PLATFORM
     char *tool_scratch; // Legacy source compatibility for the synchronous harness.
-#endif
 #endif
     char response_id[QR_ID_CAP];
     char recent_responses[8][QR_ID_CAP];
@@ -170,36 +150,24 @@ typedef struct {
     qr_call_t calls[QR_CALL_LIMIT];
     unsigned count;
     bool authorized;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_action_grant_t grant;
-#endif
 } qr_tool_batch_t;
 
-#ifdef QR_SCRIPT_SKILLS
 enum { QR_RESULT_CAP = QR_SKILL_OUTPUT_CAP };
-#else
-enum { QR_RESULT_CAP = 96 };
-#endif
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
 // Inner results are compact JSON with no raw control bytes. Outer encoding
 // can at most double their length by escaping quotes and backslashes.
 enum { QR_REPLY_CAP = 2 * QR_RESULT_CAP + QR_ID_CAP + 128 };
-#else
-enum { QR_REPLY_CAP = 6 * QR_RESULT_CAP + QR_ID_CAP + 128 };
-#endif
 bool qr_tools_take(qr_session_t *s, qr_tool_batch_t *batch);
 // The return value means a successful built-in light, for follow-up timing only.
 bool qr_tool_run(const qr_call_t *call, bool authorized, bool (*light)(uint8_t, uint8_t, uint8_t),
                  char result[QR_RESULT_CAP]);
 size_t qr_tool_encode(const qr_call_t *call, const char *result, char *reply, size_t cap);
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 // RX arms once on QR_SLEEP without audio. calls[0] stays frozen until TX joins.
 bool qr_farewell_start(qr_session_t *s, int64_t now_us);
 bool qr_farewell_finished(const qr_session_t *s, int64_t now_us, bool drained);
 bool qr_farewell_transmit(const qr_call_t *end, char *scratch, size_t cap,
                           bool (*send)(void *, const char *, size_t, bool), void *ctx);
-#endif
 
 #ifndef ESP_PLATFORM
 // Synchronous regression harness. Production uses the voice and TX workers.

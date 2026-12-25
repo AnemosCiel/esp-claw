@@ -39,9 +39,7 @@
 #include "qr_retry.h"
 #include "qr_transport.h"
 #include "qwen_realtime.h"
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qr_probe.h"
-#endif
 
 #ifndef CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK
 #error "Qwen duplex audio requires the WebSocket client separate TX lock"
@@ -89,15 +87,11 @@ static const char *const reasons[] = {
 // After the initial update, TX can reuse its buffer for the final tool output.
 // RX freezes the end call until TX joins. No mutable RX state crosses tasks.
 typedef enum { WIRE_NONE, WIRE_UPDATE, WIRE_COMMIT, WIRE_CREATE,
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
                WIRE_FAREWELL,
-#endif
 } wire_stage_t;
 typedef struct {
     enum { CTRL_UPDATE, CTRL_WAKE, CTRL_CREATE, CTRL_VAD, CTRL_CANCEL,
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
            CTRL_FAREWELL,
-#endif
     } kind;
     unsigned generation;
     uint32_t cancel_id;
@@ -116,14 +110,10 @@ typedef struct {
     int16_t mic[2 * QR_AUDIO_FRAME_SAMPLES];
     char append[IO_BYTES + 1];
     char update[QR_UPDATE_CAP];
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
     qr_skill_set_t skills; // One owner across all WSS attempts of a real wake.
-#endif
     qr_persona_t persona;
     qr_session_t session;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_action_history_t history;
-#endif
     char auth[sizeof(((qr_config_t *)0)->api_key) + 32];
     esp_websocket_client_config_t ws_cfg;
 } buffers_t;
@@ -430,7 +420,6 @@ static void upload_wake(net_t *n, const control_t *cmd)
     send_text(n, commit, sizeof(commit) - 1);
 }
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 static bool send_farewell(void *ctx, const char *text, size_t len, bool create)
 {
     net_t *n = ctx;
@@ -442,18 +431,15 @@ static bool send_farewell(void *ctx, const char *text, size_t len, bool create)
     if (create) atomic_store(&n->wire, WIRE_FAREWELL);
     return send_text(n, text, len);
 }
-#endif
 
 static void transmit_control(net_t *n, const control_t *cmd)
 {
     char *scratch = n->buf->append;
     switch (cmd->kind) {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     case CTRL_FAREWELL:
         if (!qr_farewell_transmit(&n->buf->session.calls[0], n->buf->update, sizeof(n->buf->update),
                                   send_farewell, n)) fail(n, NET_TX);
         break;
-#endif
     case CTRL_UPDATE:
         atomic_store(&n->wire, WIRE_UPDATE);
         send_text(n, n->buf->update, strlen(n->buf->update));
@@ -530,10 +516,8 @@ static void uplink(void *arg)
                 uxQueueMessagesWaiting(n->controls) || !qr_audio_can_send(n->audio, first)) {
                 continue;
             }
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
             // RX can seal the session while this iteration waits on the audio lock.
             if (!atomic_load(&n->mic_enabled)) continue;
-#endif
             if (!send_text(n, b->append, length)) {
                 break;
             }
@@ -606,9 +590,7 @@ static void audio_delta(net_t *n, const char *delta, int64_t arrival_us, bool si
 static void sync_followup(net_t *n, bool listening)
 {
     qr_session_t *s = &n->buf->session;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     n->dialog.idle_seconds = n->cfg->idle_seconds;
-#endif
     qr_dialog_settle(&n->dialog, s, listening, esp_timer_get_time());
     atomic_store(&n->hold_uplink, s->followup.hold_uplink || qr_voice_holds(&n->voice));
 }
@@ -701,15 +683,11 @@ static void handle_packet(net_t *n, const packet_t *packet)
         return;
     }
     bool had_audio = session->has_audio; // QR_MUTE clears this in the parser.
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     if (session->farewell_deadline_us && session->awaiting_reply) {
         session->wait_for_speech = packet->wire != WIRE_FAREWELL;
     }
-#endif
     qr_action_t action = qr_session_receive(session, packet->data, packet->length, &event);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_voice_observe(&n->voice, session);
-#endif
     // Snapshot the outgoing handshake stage at the first fragment, not
     // after dequeue. A queued command cannot authorize an earlier packet.
     if ((action == QR_ENABLE && packet->wire < WIRE_UPDATE) ||
@@ -821,21 +799,17 @@ static void handle_packet(net_t *n, const packet_t *packet)
         }
         break;
     case QR_SPEECH_END:
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         // Playback can extend the dialogue, never a mutation's authority.
         session->action_deadline_us = packet->arrival_us + 30000000LL;
-#endif
         n->speech_end_us = packet->arrival_us;
         qr_dialog_speech_end(&n->dialog, esp_timer_get_time());
         break;
     case QR_SLEEP:
     case QR_TOOLS:
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         if (action == QR_SLEEP && qr_farewell_start(session, esp_timer_get_time())) {
             atomic_store(&n->mic_enabled, false);
             atomic_store(&n->hold_uplink, true);
         }
-#endif
         qr_persona_discard_turn(&n->buf->persona);
         // A response.done may precede seconds of queued sound. A local stop
         // during that tail must still be able to revoke the command.
@@ -907,12 +881,10 @@ static void handle_packet(net_t *n, const packet_t *packet)
     qr_greeting_event(session, action, &event);
     qr_persona_settle(&n->buf->persona, session, false);
     sync_followup(n, false);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     // Empty, aborted or cancelled responses do not need another RX poll.
     if (session->farewell_deadline_us && qr_farewell_finished(session, esp_timer_get_time(), false)) {
         fail(n, NET_SLEEP);
     }
-#endif
     qr_event_free(&event);
 }
 
@@ -921,12 +893,10 @@ static void poll_playback(net_t *n, int64_t arrival_us)
     qr_session_t *s = &n->buf->session;
     bool tool_ready;
     if (qr_audio_poll(n->audio, arrival_us ? arrival_us : esp_timer_get_time(), &s->input_blocked, &tool_ready)) {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         if (s->farewell_deadline_us) {
             fail(n, NET_SLEEP);
             return;
         }
-#endif
         cancel_turn(n);
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
         atomic_store(&n->hold_uplink, false);
@@ -945,7 +915,6 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         ESP_LOGI(TAG, "wake_retract=continuation");
     }
     bool listening = qr_audio_listening(n->audio);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     if (s->farewell_deadline_us) {
         if (qr_farewell_finished(s, esp_timer_get_time(), listening)) {
             fail(n, NET_SLEEP);
@@ -956,7 +925,6 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         }
         return;
     }
-#endif
     qr_persona_settle(&n->buf->persona, s, listening || tool_ready);
     if (tool_ready && n->pending_tool != QR_IGNORE && !atomic_load(&n->pending_packets)) {
         qr_action_t action = n->pending_tool;
@@ -1010,15 +978,11 @@ static void reset_session(net_t *n)
     atomic_store(&n->mic_enabled, false);
     atomic_store(&n->fault, NET_OK);
     qr_session_reset(&n->buf->session);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     if (!n->prefetch_deadline_us) {
         qr_voice_bind(&n->voice, &n->buf->session, &n->buf->history, &n->buf->persona);
         n->voice.default_city = n->cfg->default_city;
     }
-#endif
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
     n->buf->session.skills = n->buf->skills;
-#endif
     n->greeting_turn = false;
     n->fragment = (qr_fragment_t){0};
     n->incoming = NULL;
@@ -1077,9 +1041,7 @@ static void close_transports(net_t *n, bool first_attempt, net_fault_t fault)
 static void run_session(net_t *n)
 {
     bool first_attempt = n->wake_pending;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     bool tool_cued = false;
-#endif
     reset_session(n);
     qr_status_set("connecting", "Opening a verified WSS session");
     qr_wifi_lease_t lease = {0};
@@ -1091,7 +1053,6 @@ static void run_session(net_t *n)
     }
     while (atomic_load(&n->fault) == NET_OK) {
         packet_t packet;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         TickType_t wait = pdMS_TO_TICKS(POLL_MS);
         if (n->buf->session.farewell_deadline_us) {
             int64_t left = n->buf->session.farewell_deadline_us - esp_timer_get_time();
@@ -1102,12 +1063,8 @@ static void run_session(net_t *n)
             if (left < POLL_MS * 1000) wait = pdMS_TO_TICKS((left + 999) / 1000);
         }
         bool received = xQueueReceive(n->packets, &packet, wait ? wait : 1) == pdTRUE;
-#else
-        bool received = xQueueReceive(n->packets, &packet, pdMS_TO_TICKS(POLL_MS)) == pdTRUE;
-#endif
         int64_t start = esp_timer_get_time();
         bool playing = qr_audio_playing(n->audio);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         qr_session_t *s = &n->buf->session;
         qr_indicator_voice_t indicator = qr_voice_indicator(&n->voice, s, n->ready_us != 0,
                                                             false, playing, start);
@@ -1118,11 +1075,8 @@ static void run_session(net_t *n)
             qr_audio_tool_cue(n->audio);
         }
         qr_indicator_voice(indicator);
-#endif
         net_fault_t expired =
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
             n->buf->session.farewell_deadline_us ? NET_OK :
-#endif
             qr_receive_deadline(&n->dialog, start, n->buf->session.speaking,
                                 playing, n->ready_us ? 0 : deadline,
                                 received ? packet.arrival_us : 0);
@@ -1157,13 +1111,11 @@ static void run_session(net_t *n)
             fail(n, NET_WIFI);
         }
     }
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     // Link loss, timeout, decoder errors and server cancellation are all final.
     if (n->buf->session.farewell_deadline_us) {
         n->ended_by_tool = true;
         n->dialog.awake = false;
     }
-#endif
     qr_voice_cancel(&n->voice);
     qr_transport_stop(n->transport);
     qr_greeting_abort();
@@ -1216,10 +1168,8 @@ static void release_rx(net_t *n)
     xQueueReset(n->free_slots);
     qr_rx_pool_release(&n->rx_pool, dispose_rx);
     mbedtls_platform_zeroize(n->buf->update, sizeof(n->buf->update));
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     // The sealed calls may contain text even after the worker has retired.
     mbedtls_platform_zeroize(n->buf->session.calls, sizeof(n->buf->session.calls));
-#endif
 }
 
 // ESP-TLS resolves synchronously, outside its connect timeout. Prime the
@@ -1300,12 +1250,8 @@ done:
 static void rx_worker(void *arg)
 {
     net_t *n = arg;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_wifi_ps_init();
     qr_cache_bind(n->cfg->voice, qr_effective_voice(n->cfg));
-#else
-    qr_cache_init(n->cfg->voice);
-#endif
     bool boot = true;
     for (;;) {
         qr_audio_set_ready(n->audio, false, 0);
@@ -1316,25 +1262,19 @@ static void rx_worker(void *arg)
         while (!qr_audio_take_wake(n->audio, boot ? 250 : 1000)) {
             if (boot && sta_up() && time(NULL) >= 1704067200) {
                 boot = false;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
                 qr_probe_voice_active(true);
-#endif
                 prefetch(n);
                 if (n->wake_pending) break;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
                 qr_probe_voice_active(false);
-#endif
             }
             qr_transport_expire(n->transport, n->cfg->ws_url);
         }
         boot = false;
         n->wake_us.taken = esp_timer_get_time();
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         qr_probe_voice_active(true);
         qr_indicator_voice(QR_IND_CONNECTING);
         memset(&n->buf->history, 0, sizeof(n->buf->history));
         n->voice.reload_profile = false;
-#endif
         qr_audio_connecting(n->audio);
         n->wake_pending = true;
         n->wake_deadline_us = 0;
@@ -1342,22 +1282,16 @@ static void rx_worker(void *arg)
         n->ended_by_tool = false;
         n->keep_error = false;
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
         n->buf->skills = (qr_skill_set_t){.snapshot = skill_registry_acquire()};
-#endif
         qr_profile_session_active(true);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         // The previous TX and audio borrowers have retired. Only a real wake
         // may change this snapshot, never a WSS retry.
         qr_service_apply_wake();
         const char *effective = qr_effective_voice(n->cfg);
         // Custom IDs have no QRA2 slot, so the handoff uses its 80 ms cue.
         if (qr_cache_bind(n->cfg->voice, effective)) qr_audio_set_voice(n->audio, effective);
-#endif
         qr_persona_open(&n->buf->persona, n->cfg);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         if (n->buf->persona.loaded) qr_service_profile_applied(n->buf->persona.profile.revision);
-#endif
         qr_cache_prepare(n->buf->persona.loaded ? &n->buf->persona.profile : NULL);
         qr_audio_cache_ready(n->audio);
         qr_retry_t retry = {0};
@@ -1385,13 +1319,9 @@ static void rx_worker(void *arg)
                          heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
                 break;
             }
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
             qr_voice_reload(&n->voice, n->cfg);
-#endif
             if (!qr_persona_prepare(&n->buf->persona,
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
                                     &n->buf->skills,
-#endif
                                     n->cfg, n->buf->update,
                                     sizeof(n->buf->update), n->wake_pending)) {
                 n->keep_error = true;
@@ -1412,39 +1342,29 @@ static void rx_worker(void *arg)
                 n->dialog.awake = false;
                 break;
             }
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
             qr_indicator_voice(QR_IND_CONNECTING);
-#endif
             ESP_LOGW(TAG, "%s. Retry in %u s if awake", reasons[fault], delay_sec);
             retry_at = esp_timer_get_time() + delay_sec * 1000000LL;
         }
         wake_failed(n);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         qr_indicator_voice(QR_IND_IDLE);
-#endif
         if (n->keep_error) qr_transport_expire(n->transport, NULL);
         if (qr_greeting_publish()) ESP_LOGI(TAG, "wake cache refreshed");
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         // Audio has released the cached clip. Drop a greeting captured
         // under the old persona, including an unacknowledged durable edit.
         qr_cache_prepare(n->buf->persona.loaded && !n->voice.reload_profile ?
                          &n->buf->persona.profile : NULL);
-#endif
         release_rx(n);
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
         qr_session_reset(&n->buf->session);
         skill_registry_release(n->buf->skills.snapshot);
         n->buf->skills = (qr_skill_set_t){0};
-#endif
         // W4 commits on the voice worker. Close only clears its RX snapshot.
         if (qr_persona_close(&n->buf->persona) != QR_PROFILE_OK) {
             ESP_LOGW(TAG, "Local profile edit not saved");
         }
         qr_profile_session_active(false);
         qr_diag_end(n->ended_by_tool);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         qr_probe_voice_active(false);
-#endif
     }
 }
 

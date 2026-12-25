@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_profile_memory.h"
 
-#if QR_PROFILE_DATA && defined(S31_WAVE4) && S31_WAVE4 == 1
 
 #include <string.h>
 
@@ -76,4 +75,3 @@ bool qr_memory_edit(qr_profile_t *p, const qr_memory_request_t *req)
     memcpy(target, text, sizeof(text));
     return qr_profile_valid(p);
 }
-#endif

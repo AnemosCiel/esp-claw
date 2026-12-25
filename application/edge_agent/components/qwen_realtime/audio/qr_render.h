@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qr_audio_dsp.h"
 #include "sdkconfig.h"
 
@@ -48,4 +47,3 @@ static inline bool qr_render_final(qr_render_t *r, unsigned percent, int16_t *mo
     r->level = nonzero ? target : 0;
     return nonzero;
 }
-#endif

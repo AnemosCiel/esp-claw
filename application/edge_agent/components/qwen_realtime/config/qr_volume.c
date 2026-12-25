@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_volume.h"
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -158,4 +157,3 @@ void qr_volume_poll(void)
     }
     LEAVE();
 }
-#endif

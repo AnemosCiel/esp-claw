@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_weather.h"
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qr_config.h"
 #include "s31_json.h"
 #include <math.h>
@@ -289,4 +288,3 @@ const char *qr_weather_query(const char *city, const char *default_city,
     release(job);
     return error;
 }
-#endif

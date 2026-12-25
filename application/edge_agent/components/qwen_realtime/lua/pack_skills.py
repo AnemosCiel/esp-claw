@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Generate an immutable Qwen function catalog and its matching Lua dispatch table."""
+"""Generate the built-in skill registry seeds and CLI defaults."""
 
 import argparse
 import json
@@ -78,10 +78,6 @@ def unique_object(pairs):
     return obj
 
 
-def compact(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-
-
 def literal(text):
     # Emit ASCII C source regardless of host compiler code page. Three octal
     # digits avoid consuming subsequent characters from arbitrary Lua text.
@@ -98,31 +94,24 @@ def description(text):
             and len(text.encode()) <= 240, "invalid description")
 
 
-def parameter(name, spec, required):
+def check_parameter(name, spec):
     require(identifier(name) and isinstance(spec, dict), "invalid parameter")
     fields = set(spec) - {"description"}
     if "description" in spec:
         description(spec["description"])
     kind = spec.get("type")
-    choices = "NULL"
     if kind == "integer":
         require(fields == {"type", "minimum", "maximum"}, "need integer bounds")
         low, high = spec["minimum"], spec["maximum"]
         require(type(low) is int and type(high) is int and -(2**31) <= low <= high < 2**31,
                 "invalid integer bounds")
-        tag = "QR_LUA_INT"
     elif kind == "string":
         values = spec.get("enum")
         require(fields == {"type", "enum"} and isinstance(values, list)
                 and 1 <= len(values) <= 16 and all(map(identifier, values))
                 and len(set(values)) == len(values), "invalid string enum")
-        low, high = 0, len(values) - 1
-        choices = "(const char *const[]){" + ", ".join(map(literal, values)) + "}"
-        tag = "QR_LUA_STRING"
     else:
         require(kind == "boolean" and fields == {"type"}, "invalid parameter type")
-        tag, low, high = "QR_LUA_BOOL", 0, 1
-    return f"{{{literal(name)}, {tag}, {compact(required)}, {low}, {high}, {choices}}}"
 
 
 def _package(path, files):
@@ -170,26 +159,16 @@ def _package(path, files):
             and all(isinstance(key, str) and key in props for key in required)
             and len(required) == len(set(required)), "invalid properties or required keys")
     if path.name == "local_weather":
-        # Only the verified Wave 4 registry pair may declare a free city
-        # string. This seed never enters the legacy static dispatch table.
+        # Only the trusted weather skill may declare a free city string.
         require(set(props) == {"city", "day"} and not required and not rt.get("allow_light")
                 and props["city"] == {"type": "string", "maxLength": 48}
                 and props["day"] == {"type": "string", "enum": ["today", "tomorrow", "both"]},
                 "invalid weather schema")
-        params = []
     else:
-        params = [parameter(k, v, k in required) for k, v in props.items()]
+        for key, spec in props.items():
+            check_parameter(key, spec)
     require(not module or not rt.get("allow_light"), "calculator cannot control lights")
-    item = {"name": "skill_" + path.name, "description": meta["description"]}
-    row = (f'    {{.name = {literal(item["name"])}, .source = {literal(source)}, '
-           f'.allow_light = {compact(rt.get("allow_light", False))}, .count = {len(props)}')
-    if params:
-        row += ", .params = {" + ", ".join(params) + "}"
-    return item, schema, row + "},", source, header[4:] + "\n"
-
-
-def package(path, files):
-    return _package(path, files)[:3]
+    return source, header[4:] + "\n"
 
 
 def _bundle(root, files, *, wave4=False):
@@ -199,82 +178,46 @@ def _bundle(root, files, *, wave4=False):
         require({path.name for path in paths} == BUILTINS, "unexpected built-in skill set")
     seeds = {f"scripts/{name}": text.encode() for name, text in files.items()}
     require(1 <= len(paths) <= 16, "expected 1..16 skills")
-    functions = [{
-        "name": "list_skills",
-        "description": "用户询问有哪些本地技能时列出名称和用途。",
-        "parameters": {"type": "object", "properties": {}, "required": [],
-                       "additionalProperties": False},
-    }]
-    catalog, rows = [], ['    {.name = "list_skills"},']
     for path in paths:
         if path.name in WAVE4_ONLY and not wave4:
             continue
         try:
-            item, schema, row, source, metadata = _package(path, files)
+            source, metadata = _package(path, files)
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
         script = f"scripts/{path.name}.lua"
         require(script not in seeds, "duplicate script path")
         seeds[script] = source.encode()
         seeds[f"skills/{path.name}.json"] = metadata.encode()
-        if path.name in WAVE4_ONLY:
-            continue
-        functions.append(dict(item, parameters=schema))
-        catalog.append(item)
-        rows.append(row)
-    tools = "".join("," + compact({"type": "function", "function": f}) for f in functions)
-    listing = compact({"ok": True, "skills": catalog})
-    require(len(tools.encode()) <= 4096 and len(listing.encode()) < 1536,
-            "tools or catalog exceeds wire budget")
-    return "\n".join([
-        "// Generated by pack_skills.py. Do not edit.",
-        f"static const char skill_tools[] = {literal(tools)};",
-        f"static const char skill_listing[] = {literal(listing)};",
-        "static const skill_t skills[] = {", *rows, "};", "",
-    ]), seeds
-
-
-def generate(root, files=None):
-    return _bundle(root, default_files() if files is None else files)[0]
+    return seeds
 
 
 def seed_files(*, wave4=False) -> dict[str, bytes]:
     """Factory DATA-relative files, identical to the firmware's first-boot inputs."""
-    return _bundle(SKILLS_ROOT, default_files(), wave4=wave4)[1]
+    return _bundle(SKILLS_ROOT, default_files(), wave4=wave4)
 
 
-def defaults_header(files, seeds=None):
-    wave3 = []
-    rows = [f"    {{{literal(name)}, {literal(text)}}}," for name, text in files.items()]
-    if seeds is not None:
-        # The three calculators are self-contained in the registry. Only the
-        # separate CLI examples depend on mutable DATA libraries.
-        wave3 = ['#include "skill_registry.h"', "static const skill_builtin_t qr_builtins[] = {"]
-        for path, metadata in seeds.items():
-            if path.startswith("skills/"):
-                stem = Path(path).stem
-                source = seeds[f"scripts/{stem}.lua"]
-                wave3.append(f"    {{{literal(stem)}, {literal(source.decode())}, "
-                             f"{literal(metadata.decode())}}},")
-        wave3.extend(["};", "static const qr_default_file_t qr_cli_defaults[][2] = {"])
-        for module in DEFAULT_SCRIPTS.values():
-            paths = (f"scripts/lib/{module}/init.lua", f"scripts/{module}.lua")
-            pair = [f"{{{literal(p)}, {literal(seeds[p].decode())}}}" for p in paths]
-            wave3.append("    {" + ", ".join(pair) + "},")
-        wave3.append("};")
-        data_rows = [f"    {{{literal(name)}, {literal(data.decode())}}}," for name, data in seeds.items()]
-        rows = ["#if defined(ESP_PLATFORM) || defined(QR_SCRIPT_DATA_STORE)",
-                *data_rows, "#else", *rows, "#endif"]
-    return "\n".join([
+def defaults_header(seeds):
+    rows = [
         "// Generated by pack_skills.py. Do not edit.",
-        "#ifndef QR_LUA_DEFAULTS_H",
-        "#define QR_LUA_DEFAULTS_H",
+        "#pragma once",
+        '#include "skill_registry.h"',
         "typedef struct { const char *path; const char *source; } qr_default_file_t;",
-        "#if defined(S31_WAVE3) && S31_WAVE3 == 1", *wave3, "#else",
-        "static const qr_default_file_t qr_lua_defaults[] = {", *rows, "};",
-        "#endif",
-        "#endif", "",
-    ])
+        "static const skill_builtin_t qr_builtins[] = {",
+    ]
+    for path, metadata in seeds.items():
+        if path.startswith("skills/"):
+            stem = Path(path).stem
+            source = seeds[f"scripts/{stem}.lua"]
+            rows.append(f"    {{{literal(stem)}, {literal(source.decode())}, "
+                        f"{literal(metadata.decode())}}},")
+    # Only the CLI examples depend on mutable DATA libraries.
+    rows.extend(["};", "static const qr_default_file_t qr_cli_defaults[][2] = {"])
+    for module in DEFAULT_SCRIPTS.values():
+        paths = (f"scripts/lib/{module}/init.lua", f"scripts/{module}.lua")
+        pair = [f"{{{literal(p)}, {literal(seeds[p].decode())}}}" for p in paths]
+        rows.append("    {" + ", ".join(pair) + "},")
+    return "\n".join([*rows, "};", ""])
 
 
 if __name__ == "__main__":
@@ -284,19 +227,14 @@ if __name__ == "__main__":
     parser.add_argument("--wave4", action="store_true", help="include the trusted S31 weather and guard pairs")
     cli = parser.parse_args()
     try:
-        files = default_files()
-        bundle, seeds = _bundle(cli.input_dir, files, wave4=cli.wave4)
+        seeds = _bundle(cli.input_dir, default_files(), wave4=cli.wave4)
         output = cli.output_header
-        defaults = output.with_name("qr_lua_defaults.h")
-        require(output.resolve() != defaults.resolve(), "duplicate output paths")
-        for header in (output, defaults):
-            require(cli.input_dir.resolve() not in header.resolve().parents
-                    and SCRIPTS_ROOT.resolve() not in header.resolve().parents,
-                    "output must be outside skills and scripts")
-            if header.exists() or header.is_symlink():
-                check_path(header)
+        require(cli.input_dir.resolve() not in output.resolve().parents
+                and SCRIPTS_ROOT.resolve() not in output.resolve().parents,
+                "output must be outside skills and scripts")
+        if output.exists() or output.is_symlink():
+            check_path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
-        defaults.write_bytes(defaults_header(files, seeds).encode("ascii"))
-        output.write_bytes(bundle.encode("ascii"))
+        output.write_bytes(defaults_header(seeds).encode("ascii"))
     except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))

@@ -14,10 +14,8 @@ enum { QR_AUDIO_FRAME_SAMPLES = 512 };
  * Only the generic build borrows the immutable voice until qr_audio_stop. */
 esp_err_t qr_audio_start(qr_audio_handle_t *out, const char *voice);
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 /** RX only, at a new wake before cache preparation. Does not borrow voice. */
 void qr_audio_set_voice(qr_audio_handle_t audio, const char *voice);
-#endif
 
 /** Thread-safe while the service is alive. NULL or sustained I2S/AEC failure returns true.
  * A failed path recovers after eight consecutive successful operations on that path. */

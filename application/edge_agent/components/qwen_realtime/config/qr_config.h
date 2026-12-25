@@ -21,7 +21,6 @@ typedef struct {
     unsigned char idle_seconds;
 } qr_config_t;
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 bool qr_city_normalize(const char *src, char out[64]);
 bool qr_custom_voice_valid(const char *value);
 
@@ -30,7 +29,6 @@ static inline const char *qr_effective_voice(const qr_config_t *cfg)
 {
     return cfg->custom_voice[0] ? cfg->custom_voice : cfg->voice;
 }
-#endif
 
 void qr_config_defaults(qr_config_t *out);
 bool qr_config_valid(const qr_config_t *cfg);

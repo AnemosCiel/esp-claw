@@ -3,21 +3,15 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "qr_lua.h"
-#if defined(S31_WAVE4) && S31_WAVE4 == 1 && defined(S31_WAVE3) && S31_WAVE3 == 1
 #include "qr_weather.h"
 #include "qr_wake_guard.h"
 #define QR_TRUSTED_SKILLS 1
-#else
-#define QR_TRUSTED_SKILLS 0
-#endif
 
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include <stdatomic.h>
 #include "qr_time.h"
-#endif
 #include "lua.h"
 #include "lauxlib.h"
 #include "engine_caps.h"
@@ -49,14 +43,12 @@ typedef struct {
 #endif
     const char *source;
     size_t length, count, offset;
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
     const skill_view_t *view;
 #if QR_TRUSTED_SKILLS
     const qr_skill_access_t *weather;
     bool queried;
 #endif
     enum { LIB_UNLOADED, LIB_LOADING, LIB_LOADED } modules[SKILL_MAX_LIBS];
-#endif
     uint32_t epoch;
     const qr_lua_arg_t *args;
     bool allow_light;
@@ -125,11 +117,9 @@ static int fail(lua_State *L, const char *reason)
 
 static bool cancelled(const run_t *r)
 {
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
     if (r->view && !skill_view_live(r->view)) return true;
 #if QR_TRUSTED_SKILLS
     if (r->weather && !r->weather->current(r->weather->ctx)) return true;
-#endif
 #endif
 #if defined(ESP_PLATFORM) || defined(ENGINE_HOST_TEST)
     return !engine_epoch_valid(r->epoch);
@@ -227,38 +217,25 @@ static int psram_free(lua_State *L)
     return 1;
 }
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 static atomic_bool clock_synced;
 
 void qr_time_mark_synced(void)
 {
     atomic_store(&clock_synced, true);
 }
-#endif
 
 static int local_time(lua_State *L)
 {
     lua_pushnil(L);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     // A retained RTC value alone cannot confirm synchronization this boot.
     if (!atomic_load(&clock_synced)) return 1;
-#endif
     time_t t = time(NULL);
     if (t < 1704067200) return 1; // Same clock-validity threshold as qr_net.
     struct tm tm;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #ifdef _WIN32
     if (localtime_s(&tm, &t)) return 1;
 #else
     if (!localtime_r(&t, &tm)) return 1;
-#endif
-#else
-    t += 8 * 3600;
-#ifdef _WIN32
-    if (gmtime_s(&tm, &t)) return 1;
-#else
-    if (!gmtime_r(&t, &tm)) return 1;
-#endif
 #endif
     char text[20];
     if (strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &tm) != 19) return 1;
@@ -396,7 +373,6 @@ static void call_source(lua_State *L, const char *source, size_t size, int resul
     if (stop) fail(L, stop);
 }
 
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
 static int require_library(lua_State *L)
 {
     run_t *r = context(L);
@@ -428,7 +404,6 @@ static int require_library(lua_State *L)
     }
     return fail(L, "lib_denied");
 }
-#endif
 
 static int execute(lua_State *L)
 {
@@ -451,14 +426,12 @@ static int execute(lua_State *L)
     if (r->view && r->view->manifest->allow_wake_guard) grants |= ENGINE_WAKE_GUARD;
 #endif
     engine_bind_caps(L, ENGINE_VOICE, grants, caps, sizeof(caps) / sizeof(caps[0]));
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
     if (r->view) {
         static const engine_capability_t loader = {
             ENGINE_VOICE, ENGINE_PURE, NULL, "require", require_library, NULL
         };
         engine_bind_caps(L, ENGINE_VOICE, grants, &loader, 1);
     }
-#endif
     lua_createtable(L, 0, (int)r->count);
     for (size_t i = 0; i < r->count; ++i) {
         const qr_lua_arg_t *a = &r->args[i];
@@ -533,7 +506,6 @@ static void run_vm(run_t *r)
     lua_close(L);
 }
 
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
 static const char *prepare_bundle(run_t *r)
 {
     const skill_view_t *v = r->view;
@@ -565,7 +537,6 @@ static const char *prepare_bundle(run_t *r)
     r->allow_light = m->allow_light;
     return NULL;
 }
-#endif
 
 static const char *run_skill(run_t *r, const qr_lua_arg_t *args, size_t count, qr_lua_result_t *out)
 {
@@ -580,12 +551,10 @@ static const char *run_skill(run_t *r, const qr_lua_arg_t *args, size_t count, q
     r->epoch = engine_voice_epoch();
 #endif
     if (cancelled(r)) return "cancelled";
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
     if (r->view) {
         const char *error = prepare_bundle(r);
         if (error) return error;
     }
-#endif
     if (!r->source || !r->length || r->length > MAX_SOURCE ||
         memchr(r->source, 0, r->length)) return "invalid_source";
     if (count > MAX_ARGS || (count && !args)) return "invalid_args";
@@ -621,7 +590,6 @@ const char *qr_lua_run(const char *source, size_t length, const qr_lua_arg_t *ar
     return run_skill(&r, args, count, out);
 }
 
-#if defined(S31_WAVE3) && S31_WAVE3 == 1
 const char *qr_lua_run_bundle(const skill_view_t *view, const qr_lua_arg_t *args,
                               size_t count, qr_lua_result_t *out)
 {
@@ -638,5 +606,4 @@ const char *qr_lua_run_weather(const skill_view_t *view, const qr_lua_arg_t *arg
     run_t r = { .view = view, .weather = access };
     return run_skill(&r, args, count, out);
 }
-#endif
 #endif

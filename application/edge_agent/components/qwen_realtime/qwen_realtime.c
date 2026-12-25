@@ -10,11 +10,9 @@
 #include "qr_config.h"
 #include "qr_diag.h"
 #include "qr_net.h"
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "data_store.h"
 #include "engine.h"
 #include "qr_indicator.h"
-#endif
 
 static const char *TAG = "qwen_realtime";
 
@@ -28,11 +26,9 @@ static struct {
     qr_audio_handle_t audio;
     qr_diag_t diag;
     qr_interrupt_totals_t totals;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     bool health_fault, indicator_fault, publishing;
     uint64_t saved_revision, applied_revision;
     qr_config_t *worker_config;
-#endif
 } s_service = {
     .lock = portMUX_INITIALIZER_UNLOCKED,
     .state = "standby",
@@ -72,10 +68,8 @@ void qr_diag_wake(void)
     portENTER_CRITICAL(&s_service.lock);
     s_service.diag = (qr_diag_t){.wake_state = QR_WAKE_PENDING};
     portEXIT_CRITICAL(&s_service.lock);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     // RX calls this once per accepted local wake, outside its retry loop.
     qr_indicator_wake();
-#endif
 }
 
 static bool wake_active(const qr_diag_t *d)
@@ -222,7 +216,6 @@ const char *qr_status_get(char *state, size_t state_len, char *reason, size_t re
     return model;
 }
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 // Changes can race between RX and maintenance. One publisher drains the
 // latest aggregate without nesting the service and indicator locks.
 static void publish_fault(void)
@@ -258,7 +251,6 @@ void qr_service_poll_fault(void)
     portEXIT_CRITICAL(&s_service.lock);
     publish_fault();
 }
-#endif
 
 void qr_status_set(const char *state, const char *reason)
 {
@@ -266,9 +258,7 @@ void qr_status_set(const char *state, const char *reason)
     strlcpy(s_service.state, state ? state : "error", sizeof(s_service.state));
     strlcpy(s_service.reason, reason ? reason : "", sizeof(s_service.reason));
     portEXIT_CRITICAL(&s_service.lock);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     publish_fault();
-#endif
 }
 
 static void free_config(qr_config_t *cfg)
@@ -281,7 +271,6 @@ static void free_config(qr_config_t *cfg)
     free(cfg);
 }
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 void qr_service_profile_saved(uint64_t revision)
 {
     portENTER_CRITICAL(&s_service.lock);
@@ -341,7 +330,6 @@ void qr_service_apply_wake(void)
     }
     free_config(saved);
 }
-#endif
 
 esp_err_t qwen_realtime_start(void)
 {
@@ -366,11 +354,7 @@ esp_err_t qwen_realtime_start(void)
     } else {
         qr_status_set("standby", "Starting offline wake model, ES8311 and AEC");
         qr_audio_handle_t audio = NULL;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         err = qr_audio_start(&audio, qr_effective_voice(cfg));
-#else
-        err = qr_audio_start(&audio, cfg->voice);
-#endif
         if (err != ESP_OK) {
             const char *reason = "Offline wake model, ES8311 or AEC initialization failed. Check the device log";
             if (err == ESP_ERR_NO_MEM) {
@@ -380,11 +364,9 @@ esp_err_t qwen_realtime_start(void)
             }
             qr_status_set("error", reason);
         } else {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
             // A newly scheduled RX task may handle a wake before qr_net_start
             // returns. Publish to that task now, to HTTP only after success.
             s_service.worker_config = cfg;
-#endif
             err = qr_net_start(cfg, audio);
             if (err == ESP_OK) {
                 portENTER_CRITICAL(&s_service.lock);
@@ -396,9 +378,7 @@ esp_err_t qwen_realtime_start(void)
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
                 return ESP_OK;
             }
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
             s_service.worker_config = NULL; // No RX task exists on failure.
-#endif
             qr_audio_stop(audio);
             qr_status_set("error", "Cannot start the WebSocket service");
         }

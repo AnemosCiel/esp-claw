@@ -8,11 +8,9 @@
 #define QR_NVS_KEY "settings_v1"
 
 _Static_assert(offsetof(qr_config_t, reserved) == 1017 && sizeof(qr_config_t) == 2041, "Update Qwen NVS schema version");
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 _Static_assert(offsetof(qr_config_t, default_city) == 1719 &&
                offsetof(qr_config_t, custom_voice) == 1783 && offsetof(qr_config_t, idle_seconds) == 2040,
                "Keep V2 idle timeout and voice offsets");
-#endif
 
 esp_err_t qr_config_load(qr_config_t *out)
 {

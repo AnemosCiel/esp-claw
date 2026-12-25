@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -30,5 +29,4 @@ void qr_indicator_guard_pulse(void);
 
 #ifdef __cplusplus
 }
-#endif
 #endif

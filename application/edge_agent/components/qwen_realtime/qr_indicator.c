@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "include/qr_indicator.h"
 #include "include/qr_output.h"
 #include "qr_light.h"
@@ -382,6 +381,3 @@ bool qr_indicator_start(void)
     if (ok) signal_owner();
     return ok;
 }
-#else
-typedef int qr_indicator_disabled_t;
-#endif

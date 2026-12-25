@@ -69,7 +69,6 @@ static void encode_pixel(rmt_symbol_word_t *frame, uint8_t red, uint8_t green, u
     *frame = (rmt_symbol_word_t) { .duration0 = 1500, .duration1 = 1500 };
 }
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 // All driver calls, including first reference / ISR allocation, run on led.
 // IDF 6.1.1 disable returns an interrupted descriptor to COMPLETE. Drain
 // that queue even if TX_DONE raced disable. Keep the exact recovery step
@@ -113,98 +112,3 @@ bool qr_light_transmit(void)
     }
     return true;
 }
-#else
-static atomic_flag busy = ATOMIC_FLAG_INIT;
-static bool enabled, needs_off;
-
-static bool stop_channel(void)
-{
-    if (enabled && rmt_disable(channel) != ESP_OK) return false;
-    enabled = false;
-    return true;
-}
-
-typedef struct {
-    qr_light_guard_t guard;
-    uint32_t epoch;
-    bool attempted;
-} light_write_t;
-
-static bool admitted(const light_write_t *write)
-{
-#if CONFIG_QWEN_REALTIME_ONLY
-    if (!engine_epoch_valid(write->epoch)) return false;
-#endif
-    return !write->guard || write->guard(true);
-}
-
-static bool send_frame(uint8_t red, uint8_t green, uint8_t blue, light_write_t *write)
-{
-    /* Keep encoder and payload alive even if a timed-out transfer cannot
-     * immediately be stopped. Never rewrite until we own the channel. */
-    static rmt_symbol_word_t frame[25];
-    const rmt_transmit_config_t tx = { .flags.queue_nonblocking = true };
-    if (!stop_channel() || rmt_enable(channel) != ESP_OK) return false;
-    enabled = true;
-    bool ok = false;
-    encode_pixel(frame, red, green, blue);
-    // A NULL write is exclusively for unconditional safe-off frames.
-    if (write) {
-        if (!admitted(write)) {
-            stop_channel();
-            return false;
-        }
-        write->attempted = true;
-    }
-    needs_off = true; // Treat even a failed submission as possibly visible.
-    if (rmt_transmit(channel, pixel_encoder, frame, sizeof(frame), &tx) == ESP_OK) {
-        ok = rmt_tx_wait_all_done(channel, LIGHT_WAIT_MS) == ESP_OK;
-    }
-    if (!stop_channel() || !ok) return false;
-    needs_off = red || green || blue;
-    return true;
-}
-
-bool qr_light_safe_off(void)
-{
-    if (atomic_flag_test_and_set(&busy)) return false;
-    bool ok = needs_off ? send_frame(0, 0, 0, NULL) : stop_channel();
-    atomic_flag_clear(&busy);
-    return ok;
-}
-
-bool qr_light_set(uint8_t red, uint8_t green, uint8_t blue)
-{
-    return qr_light_set_guarded(red, green, blue, NULL);
-}
-
-bool qr_light_set_guarded(uint8_t red, uint8_t green, uint8_t blue, qr_light_guard_t guard)
-{
-    light_write_t write = { .guard = guard };
-#if CONFIG_QWEN_REALTIME_ONLY
-    write.epoch = engine_voice_epoch();
-    if (!write.epoch) write.epoch = engine_epoch();
-    if (!engine_output_begin(write.epoch)) return false;
-#endif
-    bool ok = false;
-    if (!atomic_flag_test_and_set(&busy)) {
-        static const rmt_copy_encoder_config_t copy_config;
-        bool ready = board_channel() && (pixel_encoder ||
-                     rmt_new_copy_encoder(&copy_config, &pixel_encoder) == ESP_OK);
-        if (ready && admitted(&write)) ok = send_frame(red, green, blue, &write);
-        if (write.attempted && guard && !guard(false)) {
-            // Still own both reservations. Never erase a newer writer's
-            // frame. Failed attempts leave needs_off for safety retries.
-            for (unsigned i = 0; i < 2 && needs_off; ++i) {
-                send_frame(0, 0, 0, NULL);
-            }
-            ok = false;
-        }
-        atomic_flag_clear(&busy);
-    }
-#if CONFIG_QWEN_REALTIME_ONLY
-    engine_output_end();
-#endif
-    return ok;
-}
-#endif

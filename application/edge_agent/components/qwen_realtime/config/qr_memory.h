@@ -3,7 +3,6 @@
 
 #include "qr_profile.h"
 
-#if QR_PROFILE_DATA && defined(S31_WAVE4) && S31_WAVE4 == 1
 
 #define QR_MEMORY_ID_CAP 33
 typedef enum { QR_MEMORY_ADD, QR_MEMORY_UPDATE, QR_MEMORY_DELETE } qr_memory_op_t;
@@ -24,4 +23,3 @@ qr_profile_result_t qr_memory_mutate(uint8_t slot, qr_profile_revision_t revisio
                                      const qr_memory_request_t *req,
                                      bool (*current)(void *), void *ctx,
                                      qr_profile_t *verified);
-#endif

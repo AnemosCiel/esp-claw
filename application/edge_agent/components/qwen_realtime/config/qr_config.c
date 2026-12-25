@@ -17,9 +17,7 @@ void qr_config_defaults(qr_config_t *out)
     strcpy(out->model, QR_DEFAULT_MODEL);
     strcpy(out->voice, QR_DEFAULT_VOICE);
     strcpy(out->vad_mode, "server_vad");
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     out->idle_seconds = 15;
-#endif
 }
 
 const char *qr_config_masked_key(const qr_config_t *cfg)
@@ -32,7 +30,6 @@ static bool alphanumeric(char c)
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 }
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 /* Trim Unicode spaces, but reject control characters even at the edges.
  * Validate UTF-8 here too: a persisted city does not pass through JSON. */
 bool qr_city_normalize(const char *src, char out[64])
@@ -80,7 +77,6 @@ bool qr_custom_voice_valid(const char *value)
     }
     return false;
 }
-#endif
 
 static bool valid_token(const char *s, size_t capacity)
 {
@@ -202,7 +198,6 @@ static const char *validate_current(const qr_config_t *cfg)
     if (strcmp(cfg->vad_mode, "semantic_vad") && strcmp(cfg->vad_mode, "server_vad")) {
         return "Invalid VAD mode";
     }
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     char city[64];
     if (!memchr(cfg->default_city, '\0', sizeof(cfg->default_city)) ||
         !qr_city_normalize(cfg->default_city, city) ||
@@ -211,7 +206,6 @@ static const char *validate_current(const qr_config_t *cfg)
     if (cfg->idle_seconds != 10 && cfg->idle_seconds != 15 && cfg->idle_seconds != 30) {
         return "Invalid idle seconds";
     }
-#endif
     if (!reserved_empty(cfg)) return "Invalid reserved settings";
     return NULL;
 }

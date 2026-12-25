@@ -2,10 +2,8 @@
 #pragma once
 
 #include <stddef.h>
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include <stdint.h>
 #include "qr_config.h"
-#endif
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -16,7 +14,6 @@ extern "C" {
  * immutable until restart. A missing key leaves both audio and WSS idle. */
 esp_err_t qwen_realtime_start(void);
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 /** Boot and maintenance task only. Sample platform and published audio health. */
 void qr_service_poll_fault(void);
 
@@ -36,7 +33,6 @@ void qr_service_profile_applied(uint64_t revision);
 
 /* HTTPS only. No credentials or remote strings in the returned literal. */
 const char *qr_probe_connection(const qr_config_t *cfg);
-#endif
 
 /** Copy a consistent diagnostic snapshot. Return the running model ID, or ""
  * before successful startup. The borrowed string is immutable until reset

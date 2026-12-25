@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_probe.h"
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qwen_realtime.h"
 #include "s31_json.h"
 
@@ -299,4 +298,3 @@ const char *qr_probe_connection(const qr_config_t *cfg)
     atomic_flag_clear(&probing);
     return result;
 }
-#endif

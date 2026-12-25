@@ -18,13 +18,12 @@
 #include "qr_diag.h"
 #include "qr_wake.h"
 #include "qr_pcm_layout.h"
+#include "qr_tone.h"
 #include "qr_turn.h"
 #include "qr_worker.h"
 #include "sdkconfig.h"
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qr_render.h"
 #include "qr_volume.h"
-#endif
 
 static const char *TAG = "qr_audio";
 
@@ -47,13 +46,10 @@ _Static_assert((unsigned)QR_DMA_FRAMES == QR_NATIVE_BLOCK && (unsigned)QR_CODEC_
 _Static_assert(QR_PREBUFFER_SAMPLES % QR_CLOUD_BLOCK == 0 && QR_REBUFFER_SAMPLES % QR_CLOUD_BLOCK == 0 &&
                (size_t)QR_REBUFFER_SAMPLES <= PLAYBACK_FALLBACK,
                "Playback prebuffer must fit the ring and contain whole DMA blocks");
-_Static_assert(QR_CUE_SAMPLES % QR_DMA_FRAMES == 0, "Ready cue must contain whole DMA blocks");
 _Static_assert(QR_AUDIO_FRAME_SAMPLES * 1000000 == QR_CODEC_RATE * QR_WAKE_FRAME_US, "Wake frame duration");
 
 typedef struct {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     uint32_t rendered[QR_RENDER_SOURCES];
-#endif
     uint32_t read_frames;
     uint32_t dropped;
     uint32_t deltas;
@@ -113,6 +109,7 @@ struct qr_audio {
     size_t clip_samples; // Padded length, including a selected but not yet started wake.
     size_t cue_remaining;
     qr_ack_kind_t cue_kind;
+    qr_tone_kind_t tone_kind;
     const char *voice; // Immutable name, paired with interrupt_samples under lock.
     size_t interrupt_samples;
     size_t discard_samples;
@@ -254,7 +251,10 @@ static void handoff_locked(qr_audio_handle_t a)
         clear_clip_locked(a);
         a->cue_kind = QR_ACK_INTERRUPT;
         a->cue_remaining = a->interrupt_samples;
-        if (!a->cue_remaining) a->cue_remaining = QR_CUE_SAMPLES;
+        if (!a->cue_remaining) {
+            a->tone_kind = QR_TONE_TOOL;
+            a->cue_remaining = qr_tone_samples(a->tone_kind);
+        }
     }
 }
 
@@ -356,7 +356,6 @@ static turn_stats_t take_stats_locked(qr_audio_handle_t a)
 
 static void publish_stats(const char *reason, turn_stats_t stats)
 {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     const uint32_t *frames = stats.rendered;
     if (frames[QR_RENDER_WAKE_CACHE] || frames[QR_RENDER_INTERRUPT_ADPCM] ||
         frames[QR_RENDER_FALLBACK_TONE] || frames[QR_RENDER_CLOUD]) {
@@ -365,7 +364,6 @@ static void publish_stats(const char *reason, turn_stats_t stats)
                  frames[QR_RENDER_WAKE_CACHE], frames[QR_RENDER_INTERRUPT_ADPCM],
                  frames[QR_RENDER_FALLBACK_TONE], frames[QR_RENDER_CLOUD]);
     }
-#endif
     if (stats.read_frames || stats.dropped || stats.deltas || stats.overflows || stats.playback.underflows) {
         qr_diag_audio(stats.dropped, stats.playback.underflows, stats.playback.stall_ms,
                       stats.playback.worst_stall_ms, stats.overflows);
@@ -474,7 +472,6 @@ void qr_audio_arm_wake(qr_audio_handle_t a)
     }
 }
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 static const char *ack_voice(const char *voice)
 {
     qr_voice_id_t id = qr_voice_id(voice);
@@ -490,7 +487,6 @@ void qr_audio_set_voice(qr_audio_handle_t a, const char *voice)
     a->interrupt_samples = samples % QR_DMA_FRAMES ? 0 : samples;
     xSemaphoreGive(a->lock);
 }
-#endif
 
 void qr_audio_connecting(qr_audio_handle_t a)
 {
@@ -596,12 +592,13 @@ bool qr_audio_wake_greeting(qr_audio_handle_t a)
     }
 }
 
-static void ready_cue_locked(qr_audio_handle_t a)
+static void tone_locked(qr_audio_handle_t a, qr_tone_kind_t kind)
 {
     a->cue_hit_us = 0;
     clear_clip_locked(a);
     a->cue_kind = QR_ACK_WAKE;
-    a->cue_remaining = QR_CUE_SAMPLES;
+    a->tone_kind = kind;
+    a->cue_remaining = qr_tone_samples(kind);
 }
 
 void qr_audio_wake_failed(qr_audio_handle_t a)
@@ -610,7 +607,7 @@ void qr_audio_wake_failed(qr_audio_handle_t a)
     xSemaphoreTake(a->lock, portMAX_DELAY);
     if (!a->ready && a->failure_armed && !atomic_load(&a->stopping)) {
         a->failure_armed = false;
-        ready_cue_locked(a);
+        tone_locked(a, QR_TONE_FAULT);
     }
     xSemaphoreGive(a->lock);
 }
@@ -768,7 +765,7 @@ void qr_audio_tool_cue(qr_audio_handle_t a)
         !a->cue_remaining && !a->output_in_flight && !qr_audio_faulted(a)) {
         // Dispatch usually released capture already. Let qr_mic_release drain the tone.
         if (a->gate.mode == QR_MIC_LISTEN) switch_mic_locked(a, QR_MIC_HOLD);
-        ready_cue_locked(a);
+        tone_locked(a, QR_TONE_TOOL);
     }
     xSemaphoreGive(a->lock);
 }
@@ -1096,12 +1093,10 @@ static void mic_task(void *arg)
 }
 
 typedef struct {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     qr_render_t render;
     qr_render_source_t source;
     int64_t silent_origin_us;
     bool last_source_block;
-#endif
     qr_playback_dsp_t dsp;
     uint32_t epoch;
     int64_t origin_us;
@@ -1151,7 +1146,6 @@ static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
     // Finish the resampler tail on a completed cloud block.
     bool sound = cue || count || p->dsp.flush ||
                  (p->dsp.active && end && block == QR_CLOUD_BLOCK);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     // Leading zeros do not open PA. Preserve a first-block timestamp only
     // across contiguous blocks of the same cue/response.
     if (!p->origin_us && (cue || count)) p->origin_us = p->silent_origin_us;
@@ -1161,53 +1155,29 @@ static bool prepare_playback(qr_audio_handle_t a, playback_t *p)
     // this frame without extending the mutex over the ADPCM decode.
     const char *voice = a->voice;
     size_t interrupt_samples = a->interrupt_samples;
-#endif
+    qr_tone_kind_t tone = a->tone_kind;
     a->output_in_flight = sound;
     xSemaphoreGive(a->lock);
 
     if (cue) {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         if (p->cached || (kind == QR_ACK_INTERRUPT && interrupt_samples)) {
             if (!p->cached) {
                 qr_ack_render(voice, a->mono, QR_DMA_FRAMES, interrupt_samples - cue);
             }
             p->source = p->cached ? QR_RENDER_WAKE_CACHE : QR_RENDER_INTERRUPT_ADPCM;
-#else
-        if (p->cached || (kind == QR_ACK_INTERRUPT && a->interrupt_samples)) {
-            if (!p->cached) {
-                qr_ack_render(a->voice, a->mono, QR_DMA_FRAMES, a->interrupt_samples - cue);
-            }
-            for (size_t i = 0; i < QR_DMA_FRAMES; ++i) {
-                // Kconfig bounds gain to 1..100 percent.
-                a->mono[i] = (int16_t)((int32_t)a->mono[i] * CONFIG_QR_PLAYBACK_GAIN_PERCENT / 100);
-            }
-#endif
         } else {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
             p->source = QR_RENDER_FALLBACK_TONE;
-#endif
-            qr_ready_cue(a->mono, QR_DMA_FRAMES, QR_CUE_SAMPLES - cue);
+            qr_tone_render(tone, a->mono, QR_DMA_FRAMES, qr_tone_samples(tone) - cue);
         }
     } else if (sound) {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         p->source = QR_RENDER_CLOUD;
         qr_render_block(&p->dsp, a->cloud, block, count, end, a->mono, 100);
-#else
-        qr_render_block(&p->dsp, a->cloud, block, count, end, a->mono,
-                        CONFIG_QR_PLAYBACK_GAIN_PERCENT);
-#endif
     } else {
         memset(a->mono, 0, QR_DMA_FRAMES * sizeof(int16_t));
     }
-#if !defined(S31_WAVE4) || S31_WAVE4 != 1
-    for (size_t i = 0; i < QR_DMA_FRAMES; ++i) {
-        a->stereo[2 * i] = a->stereo[2 * i + 1] = a->mono[i];
-    }
-#endif
     return sound;
 }
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 static unsigned playback_volume(void)
 {
     qr_volume_state_t v = qr_volume_get();
@@ -1241,26 +1211,21 @@ static bool volume_commit_locked(qr_audio_handle_t a, qr_render_t *r, bool mutin
     }
     return sound;
 }
-#endif
 
 static void playback_task(void *arg)
 {
     qr_audio_handle_t a = arg;
     playback_t state = {0};
     while (!atomic_load(&a->stopping)) {
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         qr_render_source_t previous = state.source;
         bool ended = state.last_source_block;
-#endif
         bool sound = prepare_playback(a, &state);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
         unsigned volume = playback_volume();
         bool muting = !volume || state.render.pending_mute;
         // level survives only a nonzero frame accepted with PA active. Never
         // borrow the next cue or reply as the previous source's fade.
         if (muting && (ended || previous != state.source)) state.render.level = 0;
         sound = qr_render_final(&state.render, sound && !muting ? volume : 0, a->mono, a->stereo);
-#endif
         // I2S, including continuous silence, is the only playback clock.
         esp_err_t err = qr_audio_board_write(&a->board, a->stereo);
         int64_t written_us = sound ? esp_timer_get_time() : 0;
@@ -1271,7 +1236,6 @@ static void playback_task(void *arg)
             if (a->mute_blocks) {
                 --a->mute_blocks;
             }
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
             sound = volume_commit_locked(a, &state.render, muting, sound);
             if (!sound && (state.cue || state.cloud_pcm)) {
                 if (!state.last_source_block) {
@@ -1286,16 +1250,13 @@ static void playback_task(void *arg)
             if (a->ready || qr_mic_connecting(&a->gate)) {
                 qr_ref_write(&a->ref, a->mono, QR_DMA_FRAMES, a->ref.capacity);
             }
-#endif
             if (sound && !a->pa_tail && qr_audio_board_amp(&a->board, true) != ESP_OK) {
                 interrupt_locked(a, 0);
             } else {
                 if (sound) {
                     a->pa_tail = DRAIN_BLOCKS;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
                     uint32_t *frames = &a->stats.rendered[state.source];
                     if (*frames != UINT32_MAX) ++*frames;
-#endif
                     if ((state.cloud_pcm || (state.cached && a->cue_kind == QR_ACK_WAKE)) &&
                         a->wake_hit_us && written_us > a->wake_hit_us) {
                         a->timing.wake_us = written_us - a->wake_hit_us;
@@ -1305,11 +1266,7 @@ static void playback_task(void *arg)
                     if (state.origin_us > 0 && written_us > state.origin_us) {
                         if (state.cue) {
                             a->timing.cue_us = written_us - state.origin_us;
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
                             a->timing.interrupt_cached = state.source == QR_RENDER_INTERRUPT_ADPCM;
-#else
-                            a->timing.interrupt_cached = state.cached;
-#endif
                         } else {
                             a->timing.pcm_us = written_us - state.origin_us;
                         }
@@ -1324,10 +1281,6 @@ static void playback_task(void *arg)
                     a->last_cue_us = 0;
                 }
                 if (a->ready || qr_mic_connecting(&a->gate)) {
-#if !defined(S31_WAVE4) || S31_WAVE4 != 1
-                    // The reference is exactly the scaled mono PCM duplicated to the DAC.
-                    qr_ref_write(&a->ref, a->mono, QR_DMA_FRAMES, a->ref.capacity);
-#endif
                     if (sound) {
                         a->last_cue_us = state.cue ? esp_timer_get_time() : 0;
                     }
@@ -1462,9 +1415,7 @@ esp_err_t qr_audio_start(qr_audio_handle_t *out, const char *voice)
     atomic_init(&a->health.faults, 0);
     atomic_init(&a->workers, 0);
     atomic_init(&a->stopping, false);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
     voice = ack_voice(voice);
-#endif
     a->voice = voice;
     a->interrupt_samples = qr_ack_samples(voice);
     if (a->interrupt_samples % QR_DMA_FRAMES) {

@@ -174,23 +174,6 @@ bool qr_wake_latch(qr_wake_queue_t *q, uint32_t epoch)
     return true;
 }
 
-void qr_ready_cue(int16_t *mono, size_t count, size_t offset)
-{
-    // 1 kHz, -30 dBFS peak, 16 ms ramps at both edges to avoid a click.
-    static const int16_t cycle[] = {0, 392, 724, 946, 1024, 946, 724, 392,
-                                    0, -392, -724, -946, -1024, -946, -724, -392};
-    for (size_t i = 0; i < count; ++i) {
-        if (offset >= QR_CUE_SAMPLES) {
-            mono[i] = 0;
-            continue;
-        }
-        unsigned edge = offset < QR_CUE_SAMPLES / 2 ? offset : QR_CUE_SAMPLES - 1 - offset;
-        int level = edge < 256 ? (int)edge : 256;
-        mono[i] = cycle[offset % 16] * level / 256;
-        ++offset;
-    }
-}
-
 static void discard(qr_pcm_ring_t *ring, size_t n)
 {
     ring->head = (ring->head + n) % ring->capacity;
@@ -460,13 +443,14 @@ size_t qr_resample_24_to_16(qr_resampler_t *state, const int16_t *src, size_t n,
     }
     size_t written = 0;
     for (size_t i = 0; i < n; ++i) {
-        memmove(state->history + 1, state->history, (QR_FIR_TAPS - 1) * sizeof(int16_t));
-        state->history[0] = (int32_t)src[i] * (int32_t)gain_percent / 100;
+        state->head = state->head ? state->head - 1 : QR_FIR_TAPS - 1;
+        int16_t *history = state->history + state->head;
+        history[0] = history[QR_FIR_TAPS] = (int32_t)src[i] * (int32_t)gain_percent / 100;
         if (state->phase != 1) {
             const int16_t *coeff = s_taps[state->phase == 2];
             int32_t sum = 0;
             for (size_t k = 0; k < QR_FIR_TAPS; ++k) {
-                sum += (int32_t)state->history[k] * coeff[k];
+                sum += (int32_t)history[k] * coeff[k];
             }
             int32_t out = (sum + (sum < 0 ? -16384 : 16384)) / 32768;
             dst[written++] = out > INT16_MAX ? INT16_MAX : (out < INT16_MIN ? INT16_MIN : out);

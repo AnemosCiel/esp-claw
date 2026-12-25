@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include "qr_memory.h"
 
 // RX-owned across the WSS attempts of one wake. A Bloom hit may remove
@@ -32,4 +31,3 @@ bool qr_action_equal(const qr_tool_action_t *a, const qr_tool_action_t *b);
 bool qr_action_run(const qr_tool_action_t *action, qr_action_grant_t grant,
                    bool (*current)(void *), void *ctx, qr_profile_t *profile,
                    char *result, size_t cap);
-#endif

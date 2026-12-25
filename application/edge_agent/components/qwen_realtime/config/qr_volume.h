@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -28,5 +27,4 @@ void qr_volume_poll(void);
 
 #ifdef __cplusplus
 }
-#endif
 #endif
