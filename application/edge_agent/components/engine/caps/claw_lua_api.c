@@ -167,13 +167,14 @@ static int submit_kv(lua_State *L, bool write, bool deleting)
     // The script stem is the namespace. A different Fleet lane or a Voice
     // invocation of the same file sees the same values.
     if (ctx->mode == CLAW_VOICE) {
-        if (write) {
-            lua_pushboolean(L, data_kv_set(0, ctx->script, key, value, length) == DATA_OK);
-        } else {
-            char buf[ENGINE_VALUE_MAX];
-            if (data_kv_get(0, ctx->script, key, buf, sizeof(buf), &length) != DATA_OK) goto reject;
-            lua_pushlstring(L, buf, length);
-        }
+        char buf[ENGINE_VALUE_MAX];
+        uint64_t start = e_now_us();
+        bool ok = write ? data_kv_set(0, ctx->script, key, value, length) == DATA_OK
+                        : data_kv_get(0, ctx->script, key, buf, sizeof(buf), &length) == DATA_OK;
+        ctx->network_us += e_now_us() - start;
+        if (!ok) goto reject;
+        if (write) lua_pushboolean(L, 1);
+        else lua_pushlstring(L, buf, length);
         return 1;
     }
     if (!e_service.cfg.kv_submit) goto reject;

@@ -13,6 +13,7 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "engine.h"
+#include "esp_timer.h"
 #include "lua.h"
 #include "lauxlib.h"
 #include "s31_json.h"
@@ -137,10 +138,23 @@ static int fs_list(lua_State *L)
     return 1;
 }
 
+static int timed_fs(lua_State *L, lua_CFunction op)
+{
+    int64_t start = esp_timer_get_time();
+    int results = op(L);
+    claw_lua_context(L)->network_us += esp_timer_get_time() - start;
+    return results;
+}
+
+static int timed_read(lua_State *L)   { return timed_fs(L, fs_read); }
+static int timed_write(lua_State *L)  { return timed_fs(L, fs_write); }
+static int timed_delete(lua_State *L) { return timed_fs(L, fs_delete); }
+static int timed_list(lua_State *L)   { return timed_fs(L, fs_list); }
+
 int qr_open_fs(lua_State *L)
 {
-    static const luaL_Reg f[] = {{"read", fs_read}, {"write", fs_write}, {"delete", fs_delete},
-                                 {"list", fs_list}, {NULL, NULL}};
+    static const luaL_Reg f[] = {{"read", timed_read}, {"write", timed_write}, {"delete", timed_delete},
+                                 {"list", timed_list}, {NULL, NULL}};
     luaL_newlib(L, f);
     return 1;
 }

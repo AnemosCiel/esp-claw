@@ -8,7 +8,8 @@
 #include "lua.h"
 #include "lauxlib.h"
 
-enum { HEAP = 128 * 1024, STEP = 100, INSTRUCTIONS = 50000, SCRIPT_US = 300000, TOTAL_US = 6500000 };
+enum { HEAP = 128 * 1024, STEP = 100, INSTRUCTIONS = 50000,
+       SCRIPT_US = 300000, STORAGE_US = 3000000, NET_US = 6500000 };
 
 typedef struct {
     engine_arena_t arena;
@@ -67,6 +68,7 @@ static bool current(void *ctx)
 static const char *interrupted(run_t *r)
 {
     int64_t now = esp_timer_get_time();
+    // network_us includes blocking KV and filesystem calls. Only the wall limit charges I/O.
     if (r->steps >= INSTRUCTIONS || now >= r->api.deadline_us ||
         now - r->start - r->api.network_us >= SCRIPT_US) return "budget";
     return claw_lua_current(&r->api) ? NULL : "cancelled";
@@ -111,7 +113,8 @@ const char *qr_lua_run(const qr_lua_input_t *in, qr_lua_result_t *out)
     r.api = (claw_lua_context_t){
         .mode = CLAW_VOICE, .script = in->name, .epoch = in->epoch, .grants = in->grants,
         .ctx = &r, .current = current, .library = library, .log = capture,
-        .deadline_us = r.start + ((in->grants & CLAW_NET) ? TOTAL_US : SCRIPT_US),
+        .deadline_us = r.start + ((in->grants & CLAW_NET) ? NET_US :
+                                  (in->grants & (CLAW_KV | CLAW_FS)) ? STORAGE_US : SCRIPT_US),
     };
     if (!engine_arena_open(&r.arena, HEAP)) return "memory";
     lua_State *L = lua_newstate(allocate, &r, (unsigned)r.start);
