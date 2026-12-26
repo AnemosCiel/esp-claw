@@ -267,6 +267,7 @@ qr_voice_state_t qr_voice_submit(qr_voice_lane_t *lane, qr_session_t *s,
     if (lane->default_city) strcpy(p->access.default_city, lane->default_city);
     if (lane->amap_key) strcpy(p->access.amap_key, lane->amap_key);
     p->access.current = skill_current;
+    p->access.light_current = light_current;
     p->access.ctx = job;
     for (unsigned i = 0; i < p->batch.count; ++i) {
         if (p->batch.calls[i].kind == QR_SKILL) p->batch.calls[i].skill.access = &p->access;

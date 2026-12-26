@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "qr_tone.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -54,6 +56,8 @@ bool qr_audio_wake_quiet(qr_audio_handle_t audio, bool final_check);
 void qr_audio_wake_failed(qr_audio_handle_t audio);
 void qr_audio_idle_timeout(qr_audio_handle_t audio);
 /** Queue a ring only in standby or between turns. Retry if audio is busy. */
+bool qr_audio_beep(qr_audio_handle_t audio, qr_tone_kind_t kind);
+bool qr_service_beep(qr_tone_kind_t kind);
 bool qr_audio_alarm(qr_audio_handle_t audio);
 
 /** Active DAC output, queued ready cue, PA drain or residual echo hold. */

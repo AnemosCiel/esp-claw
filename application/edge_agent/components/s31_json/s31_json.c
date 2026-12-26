@@ -109,6 +109,17 @@ static bool utf8_tail(cursor_t *s, unsigned char lead)
     return true;
 }
 
+bool s31_utf8(const char *text, size_t len)
+{
+    if (!text) return false;
+    cursor_t s = {(const unsigned char *)text, (const unsigned char *)text + len};
+    while (s.p < s.end) {
+        unsigned char ch = *s.p++;
+        if (!ch || (ch >= 0x80 && !utf8_tail(&s, ch))) return false;
+    }
+    return true;
+}
+
 static bool quoted(cursor_t *s)
 {
     if (!take(s, '"')) {

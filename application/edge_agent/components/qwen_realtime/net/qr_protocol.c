@@ -177,7 +177,7 @@ static void parse_arguments(const qr_session_t *s, qr_call_t *call, const char *
         if (qr_action_parse(&call->action, name, args)) call->kind = QR_ACTION;
         return;
     }
-    // Dynamic manifests validate the original tokens with the same strict
+    // Skill headers validate the original tokens with the same strict
     // JSON parser and tighter depth/node limits. Parse each payload once.
     if (!equals(name, "end_conversation") && !equals(name, "set_light")) {
         if (qr_skill_parse(&s->skills, name, args, &call->skill)) call->kind = QR_SKILL;
@@ -451,7 +451,7 @@ bool qr_tool_run(const qr_call_t *call, bool authorized, bool (*light)(uint8_t, 
             strcpy(result, "{\"ok\":false,\"error\":\"fresh voice input required\"}");
         } else {
             result[0] = 0;
-            qr_skill_invoke(&call->skill, light, result, QR_RESULT_CAP);
+            qr_skill_invoke(&call->skill, result, QR_RESULT_CAP);
             if (!result[0] || !memchr(result, 0, QR_RESULT_CAP)) {
                 strcpy(result, "{\"ok\":false,\"error\":\"skill_failed\"}");
             }

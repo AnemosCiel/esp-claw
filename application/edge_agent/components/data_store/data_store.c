@@ -60,7 +60,7 @@ const char *data_status_name(data_status_t status)
 {
     static const char *const names[] = {
         "ok", "not_found", "exists", "invalid", "busy", "io", "full", "read_only",
-        "limit", "rate", "cancelled", "conflict"
+        "limit", "cancelled", "conflict"
     };
     return (unsigned)status < sizeof(names) / sizeof(*names) ? names[status] : "unknown";
 }
@@ -96,7 +96,6 @@ static data_status_t boot(void)
         return ds_fault(reason && *reason ? reason : "mount_failed");
     }
     atomic_store(&volume_opened, true);
-    ds_kv_reset();
     atomic_store(&failure, "store_recovery");
     data_status_t rc = ds_recover();
     if (rc == DATA_OK) atomic_store(&failure, NULL);
@@ -123,7 +122,7 @@ static data_status_t execute(request_t *r)
         return ds_marker(r->marker, r->op == MARK, &r->flag);
     case GET_KV:
     case SET_KV:
-        return ds_kv(&r->domain, r->op == SET_KV, r->bytes, &r->len, r->guard);
+        return ds_kv(&r->domain, r->op == SET_KV, r->flag ? NULL : r->bytes, &r->len, r->guard);
     default:
         return DATA_INVALID;
     }
@@ -293,69 +292,42 @@ data_status_t data_catalog_read(const char *rel, uint64_t expected_rev,
     request_t *r = make_request(CATALOG, cap);
     if (!r) return DATA_BUSY;
     r->query.op = CAT_READ;
-    strcpy(r->query.files[0].rel, rel);
+    strcpy(r->query.file.rel, rel);
     r->query.rev = expected_rev;
     data_status_t rc = wait_result(r);
-    if (rc == DATA_OK && buf && r->query.files[0].size > cap) rc = DATA_LIMIT;
+    if (rc == DATA_OK && buf && r->query.file.size > cap) rc = DATA_LIMIT;
     if (rc == DATA_OK) {
-        *info = r->query.files[0];
+        *info = r->query.file;
         if (buf) memcpy(buf, r->bytes, info->size);
     }
     release(r);
     return rc;
 }
 
-static data_status_t submit_edits(const data_catalog_edit_t *edits, size_t count,
-                                  data_catalog_guard_t guard, void *ctx,
-                                  uint64_t *new_rev, bool seeding)
+data_status_t data_catalog_apply(const data_catalog_edit_t *edit,
+                                data_catalog_guard_t guard, void *ctx, uint64_t *new_rev)
 {
-    if (!edits || !count || count > 2) return DATA_INVALID;
-    size_t bytes = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const data_catalog_edit_t *e = &edits[i];
-        if (!ds_catalog_path(e->rel) || (seeding && (e->expected_rev || e->deleting)) ||
-            (e->deleting ? e->data || e->size || !e->expected_rev : !e->data || !e->size)) {
-            return DATA_INVALID;
-        }
-        size_t limit = !strncmp(e->rel, "skills/", 7) ? DATA_CATALOG_SKILL_MAX : DATA_CATALOG_SOURCE_MAX;
-        if (e->size > limit) return DATA_LIMIT;
-        bytes += e->size;
-    }
-    if (count == 2 && (edits[0].deleting != edits[1].deleting ||
-                       !ds_catalog_pair(edits[0].rel, edits[1].rel))) return DATA_INVALID;
-    request_t *r = make_request(CATALOG, bytes);
+    if (!edit || !ds_catalog_path(edit->rel) ||
+        (edit->deleting ? edit->data || edit->size || !edit->expected_rev : !edit->data || !edit->size))
+        return DATA_INVALID;
+    if (edit->size > DATA_CATALOG_SOURCE_MAX) return DATA_LIMIT;
+    request_t *r = make_request(CATALOG, edit->size);
     if (!r) return DATA_BUSY;
     ds_catalog_query_t *q = &r->query;
-    q->op = seeding ? CAT_SEED : CAT_APPLY;
+    q->op = CAT_APPLY;
     q->guard = guard;
     q->ctx = ctx;
-    q->count = count;
-    size_t offset = 0;
-    for (size_t i = 0; i < count; ++i) {
-        q->edits[i] = edits[i];
-        strcpy(q->files[i].rel, edits[i].rel);
-        q->edits[i].rel = q->files[i].rel;
-        if (edits[i].size) {
-            memcpy(r->bytes + offset, edits[i].data, edits[i].size);
-            q->edits[i].data = r->bytes + offset;
-            offset += edits[i].size;
-        }
+    q->edit = *edit;
+    strcpy(q->file.rel, edit->rel);
+    q->edit.rel = q->file.rel;
+    if (edit->size) {
+        memcpy(r->bytes, edit->data, edit->size);
+        q->edit.data = r->bytes;
     }
     data_status_t rc = wait_result(r);
     if (rc == DATA_OK && new_rev) *new_rev = q->rev;
     release(r);
     return rc;
-}
-
-data_status_t data_catalog_apply(const data_catalog_edit_t *edits, size_t count,
-                                data_catalog_guard_t guard, void *ctx, uint64_t *new_rev)
-{
-    return submit_edits(edits, count, guard, ctx, new_rev, false);
-}
-
-data_status_t data_catalog_seed(const data_catalog_edit_t *edits, size_t count, uint64_t *new_rev)
-{
-    return submit_edits(edits, count, NULL, NULL, new_rev, true);
 }
 
 static data_status_t marker_request(data_marker_t marker, bool *done)
@@ -390,6 +362,7 @@ static data_status_t kv_request(bool write, uint8_t slot, const char *script, co
     if (n > DATA_KV_VALUE_MAX) return DATA_LIMIT;
     request_t *r = make_request(write ? SET_KV : GET_KV, n);
     if (!r) return DATA_BUSY;
+    r->flag = write && !input; // NULL deletes, a non-NULL empty string is a value.
     r->domain.slot = slot;
     strcpy(r->domain.script, script);
     strcpy(r->domain.key, key);

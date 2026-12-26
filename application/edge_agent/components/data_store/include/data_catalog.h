@@ -10,8 +10,7 @@ extern "C" {
 enum {
     DATA_CATALOG_MAX = 72,
     DATA_CATALOG_PATH = 64,
-    DATA_CATALOG_SOURCE_MAX = 12288,
-    DATA_CATALOG_SKILL_MAX = 1024
+    DATA_CATALOG_SOURCE_MAX = 12288
 };
 
 typedef struct {
@@ -43,20 +42,13 @@ data_status_t data_catalog_list(data_catalog_entry_t *entries, size_t cap,
 data_status_t data_catalog_read(const char *rel, uint64_t expected_rev,
                                 void *buf, size_t cap, data_catalog_entry_t *info);
 
-// Submit one edit or a same-stem script + skill pair (either order, both
-// writes or both deletes). New catalog mutations require lowercase paths.
 // expected_rev == 0 explicitly creates an absent file, even after deletion.
 // Replacements and deletions require a live file and its exact nonzero rev.
 // A delete has NULL data and size 0. Conflict returns DATA_CONFLICT.
 // The guard is rechecked before PREPARE. A durable PREPARE is irrevocable.
-// new_rev receives the shared revision of all edits on success.
-data_status_t data_catalog_apply(const data_catalog_edit_t *edits, size_t count,
+// new_rev receives the new revision on success.
+data_status_t data_catalog_apply(const data_catalog_edit_t *edit,
                                 data_catalog_guard_t guard, void *ctx, uint64_t *new_rev);
-
-// Automatic create-only seeding. A live file or tombstone in either
-// position returns DATA_EXISTS and leaves both untouched. new_rev is optional.
-data_status_t data_catalog_seed(const data_catalog_edit_t *edits, size_t count,
-                               uint64_t *new_rev);
 
 #ifdef __cplusplus
 }

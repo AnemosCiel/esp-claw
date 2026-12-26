@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <stdbool.h>
+#include <stdint.h>
+#include "esp_bit_defs.h"
+#include "soc/soc_caps.h"
+
 // ESP32-S31-Function-CoreBoard-1 v1.0. Pure declarations, no driver setup.
 #define BOARD_PROFILE_ID "esp32_s31_coreboard1"
 #define BOARD_I2C_PORT 0
@@ -17,6 +22,27 @@
 #define BOARD_RGB_PERIPH "rmt_tx"
 #define BOARD_RGB_GPIO 60
 #define BOARD_RGB_RESOLUTION_HZ 10000000
+
+// CoreBoard-1: only the two unclaimed general-purpose pads. Keep the rest
+// reserved, including strap/JTAG, SPI flash/PSRAM, USB 33/34, UART0 58/59,
+// audio 50..57 and the status RGB. Do not infer availability from GPIO count.
+#define BOARD_GPIO_USER_MASK ((1ULL << 4) | (1ULL << 5))
+#define BOARD_GPIO_RESERVED_MASK (0xFULL | (~0ULL << 6))
+#define BOARD_GPIO_OWNED_MASK ((1ULL << BOARD_I2C_SDA) | (1ULL << BOARD_I2C_SCL) | \
+    (1ULL << BOARD_I2S_MCLK) | (1ULL << BOARD_I2S_BCLK) | (1ULL << BOARD_I2S_WS) | \
+    (1ULL << BOARD_I2S_DOUT) | (1ULL << BOARD_I2S_DIN) | (1ULL << BOARD_PA_GPIO) | (1ULL << BOARD_RGB_GPIO))
+#ifdef __cplusplus
+static_assert((BOARD_GPIO_USER_MASK & (BOARD_GPIO_RESERVED_MASK | BOARD_GPIO_OWNED_MASK |
+              ~SOC_GPIO_VALID_OUTPUT_GPIO_MASK)) == 0, "reserved GPIO in user set");
+#else
+_Static_assert((BOARD_GPIO_USER_MASK & (BOARD_GPIO_RESERVED_MASK | BOARD_GPIO_OWNED_MASK |
+               ~SOC_GPIO_VALID_OUTPUT_GPIO_MASK)) == 0, "reserved GPIO in user set");
+#endif
+
+static inline bool board_gpio_user_allowed(int pin)
+{
+    return pin >= 0 && pin < SOC_GPIO_PIN_COUNT && (BOARD_GPIO_USER_MASK & (1ULL << pin));
+}
 
 typedef enum {
     BOARD_OWNER_NONE,

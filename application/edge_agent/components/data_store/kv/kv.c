@@ -3,8 +3,6 @@
 
 #include <string.h>
 
-#include "esp_timer.h"
-
 // Little-endian v1. Only the occupied payload is persisted. All disk input
 // is checked before it can determine a string length, offset or move size.
 typedef struct {
@@ -27,19 +25,6 @@ typedef struct {
 
 _Static_assert(sizeof(entry_t) == 36 && offsetof(kv_t, values) == 632,
                "KV layout must match on host and target");
-
-typedef struct {
-    int64_t until;
-    uint8_t slot;
-    char script[DATA_SCRIPT_MAX + 1];
-} cooldown_t;
-
-static cooldown_t limits[16];
-
-void ds_kv_reset(void)
-{
-    memset(limits, 0, sizeof(limits));
-}
 
 static bool valid_key(const char *key)
 {
@@ -77,20 +62,6 @@ static void domain_path(const ds_domain_t *domain, char *rel)
     strcpy(p, ".bin");
 }
 
-// Never evict a live domain to make room for another one. Rotating script
-// names cannot reset an existing cooldown. No-op writes consume no tokens.
-static cooldown_t *permit(const ds_domain_t *domain)
-{
-    int64_t now = esp_timer_get_time();
-    cooldown_t *available = NULL;
-    for (size_t i = 0; i < sizeof(limits) / sizeof(*limits); ++i) {
-        cooldown_t *entry = &limits[i];
-        if (entry->until <= now) available = entry;
-        else if (entry->slot == domain->slot && !strcmp(entry->script, domain->script)) return NULL;
-    }
-    return available;
-}
-
 static uint32_t checksum(const kv_t *kv, size_t size)
 {
     return ds_crc32((const uint8_t *)kv + sizeof(kv->crc), size - sizeof(kv->crc));
@@ -102,7 +73,7 @@ static bool valid_blob(const kv_t *kv, size_t size, const ds_domain_t *domain)
         size != offsetof(kv_t, values) + kv->used || kv->crc != checksum(kv, size) ||
         memcmp(kv->magic, "DKV1", 4) || !kv->revision || kv->slot != domain->slot ||
         !memchr(kv->script, 0, sizeof(kv->script)) || strcmp(kv->script, domain->script) ||
-        !kv->count || kv->count > DATA_KV_KEYS) return false;
+        kv->count > DATA_KV_KEYS) return false;
     size_t used = 0;
     for (size_t i = 0; i < kv->count; ++i) {
         const entry_t *entry = &kv->entries[i];
@@ -147,29 +118,28 @@ static data_status_t access_kv(kv_t *kv, const ds_domain_t *domain, bool write,
         if (old) memcpy(data, value, old);
         return DATA_OK;
     }
-    if (found && old == *len && (!old || !memcmp(value, data, old))) return DATA_OK;
+    if (!data && !found) return DATA_OK;
+    if (data && found && old == *len && (!old || !memcmp(value, data, old))) return DATA_OK;
     size_t used = kv->used - old + *len;
     if (i >= DATA_KV_KEYS || used > DATA_KV_TOTAL_MAX || kv->revision == UINT64_MAX) return DATA_LIMIT;
-    cooldown_t *token = permit(domain);
-    if (!token) return DATA_RATE;
     if (!found) {
         ++kv->count;
         strcpy(kv->entries[i].key, domain->key);
     }
     memmove(value + *len, value + old, kv->used - offset - old);
     if (*len) memcpy(value, data, *len);
-    kv->entries[i].size = (uint16_t)*len;
+    if (!data) {
+        --kv->count;
+        memmove(kv->entries + i, kv->entries + i + 1, (kv->count - i) * sizeof(entry_t));
+        memset(&kv->entries[kv->count], 0, sizeof(entry_t));
+    } else {
+        kv->entries[i].size = (uint16_t)*len;
+    }
     kv->used = (uint16_t)used;
     ++kv->revision;
     size = offsetof(kv_t, values) + used;
     kv->crc = checksum(kv, size);
-    rc = ds_update(path, kv, size, kv->revision, false, false, guard);
-    if (rc == DATA_OK) {
-        token->slot = domain->slot;
-        strcpy(token->script, domain->script);
-        token->until = esp_timer_get_time() + DS_RATE_MS * 1000;
-    }
-    return rc;
+    return ds_update(path, kv, size, kv->revision, false, false, guard);
 }
 
 data_status_t ds_kv(const ds_domain_t *domain, bool write, void *data, size_t *len,

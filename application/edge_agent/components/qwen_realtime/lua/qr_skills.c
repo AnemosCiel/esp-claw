@@ -4,42 +4,26 @@
 
 #include <stdio.h>
 #include <string.h>
-#ifdef ESP_PLATFORM
 #include "esp_log.h"
-#endif
+#include "engine.h"
 
-#include "cJSON.h"
-
-enum { LIST_SKILLS = 1, FIRST_SKILL = 2, SYSTEM_RESERVED = 5 };
-#include "qr_config.h"
-#include "qr_wake_guard.h"
-_Static_assert(SKILL_REGISTRY_MAX + SYSTEM_RESERVED == 19, "tool allocation");
-_Static_assert(SKILL_BUILTIN_MAX == 9 && SKILL_USER_MAX == 5, "registry allocation");
-// At 14 offered skills, projecting each JSON function down to name and
-// description removes at least its envelope and the empty object schema.
-enum { ENVELOPE = sizeof("{\"type\":\"function\",\"function\":}") - 1 +
-                  sizeof(",\"parameters\":{\"type\":\"object\",\"properties\":{},"
-                         "\"required\":[],\"additionalProperties\":false}") - 1 };
-_Static_assert(sizeof("{\"ok\":true,\"skills\":[]}") + 5 + QR_TOOLS_MAX_BYTES -
-               QR_SYSTEM_TOOLS_MIN_BYTES - SKILL_REGISTRY_MAX * ENVELOPE <= QR_SKILL_OUTPUT_CAP,
-               "full catalog output too small");
-// Each printable description byte can expand to at most two JSON bytes.
-// Even without a wire bound, up to eleven rows always fit including NUL and cJSON margin.
-_Static_assert(sizeof("{\"ok\":true,\"skills\":[]}") + 5 + 11 *
-               (sizeof(",{\"name\":\"skill_\",\"description\":\"\"}") - 1 + SKILL_NAME_MAX +
-                2 * (sizeof(((skill_manifest_t *)0)->description) - 1)) <= QR_SKILL_OUTPUT_CAP,
-               "catalog output too small");
+enum { LIST_SKILLS = 1, FIRST_SKILL = 2 };
+_Static_assert(SKILL_REGISTRY_MAX == 16, "offered mask size");
 
 static const skill_view_t *live_view(const qr_skill_set_t *set, size_t i)
 {
     if (!set->snapshot || i >= SKILL_REGISTRY_MAX) return NULL;
     const skill_view_t *view = skill_snapshot_at(set->snapshot, i);
-    return view && view->manifest && view->source && view->size && skill_view_live(view) ? view : NULL;
+    return view && view->header.json && view->source && view->size && skill_view_live(view) ? view : NULL;
 }
 
 bool qr_skills_append(qr_skill_set_t *set, char *dst, size_t cap, size_t budget, bool history)
 {
-    if (!set || !dst || !cap || budget > QR_TOOLS_MAX_BYTES) return false;
+    if (!dst || !cap || budget > QR_TOOLS_MAX_BYTES) return false;
+    if (!set) {
+        *dst = 0;
+        return true;
+    }
     set->offered = 0;
     uint16_t offered = 0;
     size_t used = 0;
@@ -47,18 +31,18 @@ bool qr_skills_append(qr_skill_set_t *set, char *dst, size_t cap, size_t budget,
     for (size_t i = 0; i < count && i < SKILL_REGISTRY_MAX; ++i) {
         const skill_view_t *v = live_view(set, i);
         if (!v) continue;
-        size_t bytes = skill_manifest_tool_json(v->manifest, NULL, 0);
-        if (!bytes || bytes >= budget - used) continue; // Include the comma.
-        if (bytes + 1 >= cap - used) {
-            if (history) return false;
-            continue;
+        size_t bytes = strlen(v->tool);
+        if (bytes >= budget - used || bytes + 1 >= cap - used) {
+            if (history && bytes < budget - used) return false;
+            ESP_LOGW("qwen_skill", "tools truncated at %s, used=%zu", v->name, used);
+            break;
         }
-        if (skill_manifest_tool_json(v->manifest, dst + used + 1, bytes + 1) != bytes ||
-            !skill_view_live(v)) continue;
+        memcpy(dst + used + 1, v->tool, bytes);
         dst[used] = ',';
         used += bytes + 1;
         offered |= 1u << i;
     }
+    if (count > SKILL_REGISTRY_MAX) ESP_LOGW("qwen_skill", "16 skill limit, enabled=%zu", count);
     dst[used] = 0;
     set->offered = offered;
     return true;
@@ -107,14 +91,12 @@ bool qr_skill_parse(const qr_skill_set_t *set, const char *name, const char *arg
     for (unsigned i = 0; i < SKILL_REGISTRY_MAX; ++i) {
         if (!(set->offered & (1u << i))) continue;
         const skill_view_t *v = live_view(set, i);
-        if (!v || strcmp(name + 6, v->manifest->name)) continue;
-        if (!skill_manifest_args_text(v->manifest, args, length, &call.present, call.values, call.text))
-            return false;
-        if (v->manifest->allow_weather && call.text[0]) {
-            char normalized[64];
-            if (!qr_city_normalize(call.text, normalized)) return false;
-            strcpy(call.text, normalized); // Normalization only strips surrounding whitespace.
-        }
+        if (!v || strcmp(name + 6, v->name)) continue;
+        cJSON *obj = s31_json_parse(args, length, 256, 8, 64);
+        bool valid = skill_args_valid(v->header.json, obj);
+        cJSON_Delete(obj);
+        if (!valid) return false;
+        memcpy(call.args, args, length + 1);
         call.id = FIRST_SKILL + i;
         *out = call;
         return true;
@@ -124,10 +106,8 @@ bool qr_skill_parse(const qr_skill_set_t *set, const char *name, const char *arg
 
 bool qr_skill_equal(const qr_skill_call_t *a, const qr_skill_call_t *b)
 {
-    return a && b && a->id == b->id && a->present == b->present &&
-           a->set.snapshot == b->set.snapshot && a->set.offered == b->set.offered &&
-           !strncmp(a->text, b->text, sizeof(a->text)) &&
-           !memcmp(a->values, b->values, sizeof(a->values));
+    return a && b && a->id == b->id && a->set.snapshot == b->set.snapshot &&
+           a->set.offered == b->set.offered && !strcmp(a->args, b->args);
 }
 
 static bool failure(char *out, size_t cap, const char *code)
@@ -154,12 +134,11 @@ static bool listing(qr_skill_set_t set, char *out, size_t cap)
         // The validated stem is an ASCII identifier. The description must
         // be JSON quoted, even when the entire result will be quoted again.
         int n = snprintf(out + used, cap - used, "%s{\"name\":\"skill_%s\",\"description\":",
-                         used == sizeof(prefix) - 1 ? "" : ",", v->manifest->name);
+                         used == sizeof(prefix) - 1 ? "" : ",", v->name);
         if (n < 0 || (size_t)n >= cap - used) goto small;
         used += (size_t)n;
-        cJSON value = {.type = cJSON_String | cJSON_IsReference,
-                       .valuestring = (char *)v->manifest->description};
-        if (!cJSON_PrintPreallocated(&value, out + used, (int)(cap - used), false)) goto small;
+        cJSON *desc = cJSON_GetObjectItemCaseSensitive(v->header.json, "desc");
+        if (!cJSON_PrintPreallocated(desc, out + used, (int)(cap - used), false)) goto small;
         used += strlen(out + used);
         if (cap - used < 4) goto small;
         out[used++] = '}';
@@ -173,9 +152,7 @@ small:
 
 bool qr_skill_recheck(qr_skill_call_t *call, char *result, size_t cap)
 {
-    static const char success[] = "{\"ok\":true,";
-    if (!call || !result || cap < sizeof(success) || strncmp(result, success, sizeof(success) - 1) ||
-        qr_skill_live(call)) return false;
+    if (!call || !result || !cap || qr_skill_live(call)) return false;
     if (call->id == LIST_SKILLS) {
         call->set.offered = live_mask(&call->set);
         listing(call->set, result, cap);
@@ -185,82 +162,26 @@ bool qr_skill_recheck(qr_skill_call_t *call, char *result, size_t cap)
     return true;
 }
 
-bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t, uint8_t),
-                     char *out, size_t cap)
+bool qr_skill_invoke(const qr_skill_call_t *call, char *out, size_t cap)
 {
     if (!out || !cap) return false;
-    if (call && call->id == LIST_SKILLS && !call->present) return listing(call->set, out, cap);
+    if (call && call->id == LIST_SKILLS) return listing(call->set, out, cap);
     const skill_view_t *view = bound_view(call);
-    if (!view || !skill_manifest_validate_args(view->manifest, call->present, call->values))
-        return failure(out, cap, "invalid_call");
-    const skill_manifest_t *skill = view->manifest;
-    qr_lua_arg_t args[SKILL_MAX_PARAMS] = {0};
-    size_t count = 0;
-    for (unsigned i = 0; i < skill->count; ++i) {
-        if (!(call->present & (1u << i))) continue;
-        const skill_param_t *param = &skill->params[i];
-        qr_lua_arg_t *arg = &args[count++];
-        arg->name = param->name;
-        arg->number = call->values[i];
-        switch (param->type) {
-        case SKILL_PARAM_INT: arg->type = QR_LUA_INT; break;
-        case SKILL_PARAM_BOOL: arg->type = QR_LUA_BOOL; break;
-        case SKILL_PARAM_TEXT:
-            if ((!skill->allow_weather && !skill->allow_timer) || !memchr(call->text, 0, sizeof(call->text)))
-                return failure(out, cap, "invalid_call");
-            arg->type = QR_LUA_STRING;
-            arg->text = call->text;
-            break;
-        case SKILL_PARAM_ENUM:
-            arg->type = QR_LUA_STRING;
-            arg->text = skill_manifest_enum(skill, i, arg->number);
-            if (!arg->text) return failure(out, cap, "invalid_call");
-            break;
-        default: return failure(out, cap, "invalid_call");
-        }
-    }
-    qr_lua_result_t result = {0};
-    if (!skill_view_live(view)) return failure(out, cap, "skill_revoked");
-    const char *error =
-        (skill->allow_weather || skill->allow_timer) ? qr_lua_run_trusted(view, args, count, call->access, &result) :
-        qr_lua_run_bundle(view, args, count, &result);
-    if (error) goto finish;
-
-    // VM already checked UTF-8 and excluded control characters.
-    static const char prefix[] = "{\"ok\":true,\"result\":\"";
-    static const char suffix[] = "\"}";
-    size_t needed = sizeof(prefix) - 1 + sizeof(suffix);
-    for (const char *p = result.text; *p; ++p) needed += (*p == '"' || *p == '\\') ? 2 : 1;
-    if (needed > cap) {
-        error = "output_too_small";
-        goto finish;
-    }
-    memcpy(out, prefix, sizeof(prefix) - 1);
-    char *dst = out + sizeof(prefix) - 1;
-    for (const char *p = result.text; *p; ++p) {
-        if (*p == '"' || *p == '\\') *dst++ = '\\';
-        *dst++ = *p;
-    }
-    memcpy(dst, suffix, sizeof(suffix));
-    if (!skill_view_live(view)) {
-        error = "skill_revoked";
-        goto finish;
-    }
-    if (result.set_light && (!skill->allow_light || !light ||
-                             !light(result.red, result.green, result.blue))) {
-        error = "light_failed";
-    }
-
-finish:
+    if (!view) return failure(out, cap, "invalid_call");
+    cJSON *args = s31_json_parse(call->args, strlen(call->args), 256, 8, 64);
+    if (!args) return failure(out, cap, "invalid_args");
+    qr_lua_result_t result;
+    const qr_lua_input_t input = {
+        .name = view->name, .source = view->source, .size = view->size,
+        .grants = view->header.grants, .args = args, .snapshot = call->set.snapshot,
+        .view = view, .access = call->access, .epoch = engine_voice_epoch(),
+    };
+    const char *error = qr_lua_run(&input, &result);
+    cJSON_Delete(args);
     if (!skill_view_live(view)) error = "skill_revoked";
-    if (!error && result.set_guard) {
-        qr_skill_access_t *job = call->access;
-        if (!skill->allow_wake_guard || !job || !job->current) error = "wake_guard_denied";
-        else if (!job->current(job->ctx)) error = "cancelled";
-        else job->strict_view = qr_wake_guard_set(result.guard_minutes > 0, result.guard_minutes) > 0 ? view : NULL;
-    }
-#ifdef ESP_PLATFORM
-    ESP_LOGI("qwen_skill", "name=%s ok=%d peak_bytes=%zu", skill->name, !error, result.peak_bytes);
-#endif
-    return error ? failure(out, cap, error) : true;
+    ESP_LOGI("qwen_skill", "name=%s ok=%d peak_bytes=%zu", view->name, !error, result.peak_bytes);
+    if (error) return failure(out, cap, error);
+    if (strlen(result.text) >= cap) return failure(out, cap, "output_too_small");
+    strcpy(out, result.text);
+    return true;
 }

@@ -622,11 +622,13 @@ void qr_audio_idle_timeout(qr_audio_handle_t a)
     xSemaphoreGive(a->lock);
 }
 
-bool qr_audio_alarm(qr_audio_handle_t a)
+static bool play_tone(qr_audio_handle_t a, qr_tone_kind_t kind, bool timer)
 {
+    if (!a) return false;
     xSemaphoreTake(a->lock, portMAX_DELAY);
-    bool idle = a->ready ? a->gate.mode == QR_MIC_LISTEN && !a->gate.tool_pending :
-                          a->gate.mode == QR_MIC_OFFLINE && a->standby.armed;
+    bool idle = a->ready ? (a->gate.mode == QR_MIC_LISTEN && (!timer || !a->gate.tool_pending)) ||
+                           (!timer && a->gate.mode == QR_MIC_HOLD) :
+                           a->gate.mode == QR_MIC_OFFLINE && a->standby.armed;
     bool play = idle && !a->probe.active && !a->wake_pending && !a->cue_remaining &&
                 !a->output_in_flight && !a->mute_blocks && !a->pa_tail && !a->jitter.ring.count &&
                 esp_timer_get_time() >= a->far_until && !qr_audio_faulted(a) && !atomic_load(&a->stopping);
@@ -634,10 +636,20 @@ bool qr_audio_alarm(qr_audio_handle_t a)
         if (a->ready) switch_mic_locked(a, QR_MIC_HOLD);
         else reset_reference(a);
         qr_wake_reset(&a->standby, true);
-        tone_locked(a, QR_TONE_ALARM);
+        tone_locked(a, kind);
     }
     xSemaphoreGive(a->lock);
     return play;
+}
+
+bool qr_audio_alarm(qr_audio_handle_t a)
+{
+    return play_tone(a, QR_TONE_ALARM, true);
+}
+
+bool qr_audio_beep(qr_audio_handle_t a, qr_tone_kind_t kind)
+{
+    return play_tone(a, kind, false);
 }
 
 void qr_audio_set_ready(qr_audio_handle_t a, bool ready, unsigned output_hz)

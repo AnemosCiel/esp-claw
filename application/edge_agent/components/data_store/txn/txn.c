@@ -23,7 +23,8 @@ typedef struct {
 } edit_t;
 
 typedef struct {
-    edit_t edits[2];  // First member stays at offset 8 in both page formats.
+    edit_t edit;
+    uint8_t reserved[sizeof(edit_t)]; // Keep the on-device index offset fixed.
     ds_catalog_index_t index;
 } journal_t;
 
@@ -65,17 +66,15 @@ bool ds_stem_valid(const char *name, size_t n)
         if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
             !(c >= '0' && c <= '9') && c != '_') return false;
     }
-    if (n == 3 && (!strncasecmp(name, "con", 3) || !strncasecmp(name, "prn", 3) ||
-                   !strncasecmp(name, "nul", 3) || !strncasecmp(name, "aux", 3))) return false;
-    return !(n == 4 && name[3] >= '0' && name[3] <= '9' &&
-             (!strncasecmp(name, "com", 3) || !strncasecmp(name, "lpt", 3)));
+    return true;
 }
 
 static bool matches(const char *rel, const char *prefix, const char *suffix)
 {
     size_t n = strlen(rel), a = strlen(prefix), b = strlen(suffix);
-    return n > a + b && !strncmp(rel, prefix, a) && !strcmp(rel + n - b, suffix) &&
-           ds_stem_valid(rel + a, n - a - b);
+    if (n <= a + b || n > a + b + DATA_SCRIPT_MAX || strncmp(rel, prefix, a) ||
+        strcmp(rel + n - b, suffix) || rel[a] < 'a' || rel[a] > 'z') return false;
+    return strspn(rel + a, "abcdefghijklmnopqrstuvwxyz_0123456789") == n - a - b;
 }
 
 bool ds_public_path(const char *rel)
@@ -89,8 +88,7 @@ bool ds_public_path(const char *rel)
            !strcmp(rel, "profile/volume.json") ||
 #endif
            matches(rel, "scripts/", ".lua") ||
-           matches(rel, "scripts/lib/", "/init.lua") ||
-           matches(rel, "skills/", ".json");
+           matches(rel, "lib/", ".lua");
 }
 
 // Internal KV domain names hex-encode every byte, including case. A FAT
@@ -192,16 +190,9 @@ static bool valid_edit(const edit_t *edit)
     return edit->next.kind == LIVE || edit->previous.kind == LIVE;
 }
 
-// Wave 2 wrote all zeroes after the first edit. DSJ2 becomes sticky on
-// the first catalog transaction so an older reader cannot replay half a pair.
 static bool valid_journal(const journal_t *journal)
 {
-    const edit_t *a = &journal->edits[0], *b = &journal->edits[1];
-    if (!valid_edit(a) || !ds_catalog_valid(&journal->index)) return false;
-    if (!b->seq) return true;
-    return journal->index.format == 2 && valid_edit(b) && b->seq == a->seq &&
-           b->flags == a->flags && a->revision == b->revision &&
-           a->revision == journal->index.rev && ds_catalog_pair(a->rel, b->rel);
+    return valid_edit(&journal->edit) && ds_catalog_valid(&journal->index);
 }
 
 static const char *magic(const journal_t *journal)
@@ -220,7 +211,7 @@ static data_status_t record(const journal_t *journal, unsigned phase)
     memcpy(page->magic, journal ? magic(journal) : "DSB2", 4);
     page->phase = phase;
     if (journal) page->journal = *journal;
-    else page->journal.edits[0].flags = known_flags;
+    else page->journal.edit.flags = known_flags;
     page->crc = ds_crc32(page, offsetof(page_t, crc));
     uint32_t expected = page->crc;
     data_status_t rc;
@@ -288,41 +279,30 @@ static data_status_t check_switch(const edit_t *edit, switch_t *state, bool comm
 
 static data_status_t finish(const journal_t *journal, bool committed)
 {
-    switch_t state[2];
-    size_t count = journal->edits[1].seq ? 2 : 1;
-    // Validate both roles before the first rename, including during recovery.
-    for (size_t i = 0; i < count; ++i) {
-        DS_TRY(check_switch(&journal->edits[i], &state[i], committed));
-    }
+    const edit_t *edit = &journal->edit;
+    switch_t state;
+    DS_TRY(check_switch(edit, &state, committed));
     if (!committed) {
-        for (size_t i = 0; i < count; ++i) {
-            const edit_t *edit = &journal->edits[i];
-            paths_t *paths = &state[i].paths;
-            image_t current = state[i].current;
-            if (state[i].staged) {
-                if (current.kind != MISSING) {
-                    DS_TRY(ds_move(target(paths, current.kind), paths->backup));
-                    state[i].backed = true;
-                    DS_TRY(DS_CUT(i ? "pair_after_backup" : "after_backup"));
-                }
-                DS_TRY(ds_move(paths->pending, target(paths, edit->next.kind)));
-                DS_TRY(DS_CUT(i ? "pair_after_publish" : "after_publish"));
-                DS_TRY(inspect(paths, &current));
-                if (!same_image(current, edit->next)) return ds_fault("published_conflict");
+        paths_t *paths = &state.paths;
+        image_t current = state.current;
+        if (state.staged) {
+            if (current.kind != MISSING) {
+                DS_TRY(ds_move(target(paths, current.kind), paths->backup));
+                state.backed = true;
+                DS_TRY(DS_CUT("after_backup"));
             }
-            DS_TRY(DS_CUT(i ? "pair_after_verify" : "after_verify"));
+            DS_TRY(ds_move(paths->pending, target(paths, edit->next.kind)));
+            DS_TRY(DS_CUT("after_publish"));
+            DS_TRY(inspect(paths, &current));
+            if (!same_image(current, edit->next)) return ds_fault("published_conflict");
         }
+        DS_TRY(DS_CUT("after_verify"));
         DS_TRY(record(journal, COMMIT));
         DS_TRY(DS_CUT("after_commit"));
     }
-    for (size_t i = 0; i < count; ++i) {
-        if (state[i].backed) {
-            DS_TRY(ds_unlink(state[i].paths.backup));
-            DS_TRY(DS_CUT(i ? "pair_after_cleanup" : "after_cleanup"));
-        }
-    }
-    last_seq = journal->edits[0].seq;
-    known_flags = journal->edits[0].flags;
+    if (state.backed) DS_TRY(ds_unlink(state.paths.backup));
+    last_seq = journal->edit.seq;
+    known_flags = journal->edit.flags;
     *current_index = journal->index;
     return DATA_OK;
 }
@@ -364,8 +344,7 @@ data_status_t ds_marker(data_marker_t marker, bool set, bool *done)
 }
 
 typedef struct {
-    const data_catalog_edit_t *edits;
-    size_t count;
+    const data_catalog_edit_t *edit;
     bool create_only;
     ds_guard_t guard;
     ds_catalog_query_t *request;
@@ -377,12 +356,12 @@ static bool active(const batch_t *batch)
     return ds_active(batch->guard) && (!q || !q->guard || q->guard(q->ctx));
 }
 
-static data_status_t prepare_member(const batch_t *batch, size_t i,
+static data_status_t prepare_member(const batch_t *batch,
                                     paths_t *paths, journal_t *journal)
 {
-    const data_catalog_edit_t *item = &batch->edits[i];
+    const data_catalog_edit_t *item = batch->edit;
     const char *rel = item->rel;
-    edit_t *edit = &journal->edits[i];
+    edit_t *edit = &journal->edit;
     bool catalog = ds_catalog_path(rel);
     bool deleting = item->deleting;
     if (catalog && !batch->request) DS_TRY(ds_catalog_check(rel, false));
@@ -396,7 +375,7 @@ static data_status_t prepare_member(const batch_t *batch, size_t i,
     if (batch->create_only && edit->previous.kind != MISSING) return DATA_EXISTS;
     if (deleting && edit->previous.kind != LIVE) return DATA_NOT_FOUND;
     if (batch->request) {
-        const data_catalog_entry_t *checked = &batch->request->files[i];
+        const data_catalog_entry_t *checked = &batch->request->file;
         if ((edit->previous.kind == LIVE) != (checked->rev != 0) ||
             (checked->rev && (edit->previous.sum.size != checked->size ||
                               edit->previous.sum.crc != checked->crc32))) return DATA_CONFLICT;
@@ -413,16 +392,15 @@ static data_status_t prepare_member(const batch_t *batch, size_t i,
     return DATA_OK;
 }
 
-static data_status_t stage(const paths_t *paths, const data_catalog_edit_t *item, size_t i)
+static data_status_t stage(const paths_t *paths, const data_catalog_edit_t *item)
 {
     // No outstanding PREPARE exists. Any old .new here is unpublished.
     if (ds_type(paths->pending) != DS_ABSENT) DS_TRY(ds_unlink(paths->pending));
-    DS_TRY(DS_CUT(i ? "pair_before_data" : "before_data"));
+    DS_TRY(DS_CUT("before_data"));
     const void *data = item->deleting ? tomb : item->data;
     size_t len = item->deleting ? sizeof(tomb) - 1 : item->size;
     DS_TRY(ds_file_write(paths->pending, data, len, true));
-    DS_TRY(DS_CUT(i ? "pair_after_data" : "after_data"));
-    (void)i;
+    DS_TRY(DS_CUT("after_data"));
     return DATA_OK;
 }
 
@@ -432,16 +410,9 @@ static data_status_t commit_batch(const batch_t *batch, journal_t *journal)
     if (!active(batch)) return DATA_CANCELLED;
     journal->index = *current_index;
     if (batch->request) journal->index.format = 2;
-    paths_t paths[2];
-    for (size_t i = 0; i < batch->count; ++i) {
-        DS_TRY(prepare_member(batch, i, &paths[i], journal));
-    }
-    data_status_t rc = DATA_OK;
-    size_t attempted = 0;
-    while (attempted < batch->count && rc == DATA_OK) {
-        size_t i = attempted++;
-        rc = stage(&paths[i], &batch->edits[i], i);
-    }
+    paths_t paths;
+    DS_TRY(prepare_member(batch, &paths, journal));
+    data_status_t rc = stage(&paths, batch->edit);
     if (rc == DATA_OK && batch->request && !last_seq && !have_baseline) {
         rc = record(NULL, COMMIT);
         if (rc != DATA_OK) {
@@ -455,9 +426,7 @@ static data_status_t commit_batch(const batch_t *batch, journal_t *journal)
         // Leave media alone after unknown I/O errors. Full and cancelled
         // requests have no durable intent and can release their staging files.
         if (rc == DATA_FULL || rc == DATA_CANCELLED) {
-            for (size_t i = 0; i < attempted; ++i) {
-                if (ds_type(paths[i].pending) == DS_REGULAR) DS_TRY(ds_unlink(paths[i].pending));
-            }
+            if (ds_type(paths.pending) == DS_REGULAR) DS_TRY(ds_unlink(paths.pending));
         }
         return rc;
     }
@@ -483,15 +452,14 @@ static data_status_t submit_batch(const batch_t *batch)
 
 data_status_t ds_catalog_publish(ds_catalog_query_t *query)
 {
-    return submit_batch(&(batch_t){.edits = query->edits, .count = query->count,
-                                   .create_only = query->op == CAT_SEED, .request = query});
+    return submit_batch(&(batch_t){.edit = &query->edit, .request = query});
 }
 
 data_status_t ds_update(const char *rel, const void *buf, size_t len, uint64_t revision,
                         bool create_only, bool deleting, ds_guard_t guard)
 {
     data_catalog_edit_t edit = {rel, buf, len, revision, deleting};
-    return submit_batch(&(batch_t){.edits = &edit, .count = 1,
+    return submit_batch(&(batch_t){.edit = &edit,
                                    .create_only = create_only, .guard = guard});
 }
 
@@ -521,14 +489,14 @@ static data_status_t read_slot(unsigned index, slot_t *out, page_t *page)
     } else if (page->crc != ds_crc32(page, offsetof(page_t, crc))) {
         out->state = TORN_SLOT;
     } else if (!memcmp(page->magic, "DSB2", 4)) {
-        uint32_t flags = page->journal.edits[0].flags;
+        uint32_t flags = page->journal.edit.flags;
         if (index != COMMIT || page->phase != COMMIT || (flags & ~1u)) return ds_fault("journal_format");
-        page->journal.edits[0].flags = 0;
+        page->journal.edit.flags = 0;
         for (size_t offset = offsetof(page_t, journal); offset < offsetof(page_t, crc); ++offset) {
             if (((const uint8_t *)page)[offset]) return ds_fault("journal_format");
         }
         out->state = BASE_SLOT;
-        out->journal.edits[0].flags = flags;
+        out->journal.edit.flags = flags;
     } else if (memcmp(page->magic, magic(&page->journal), 4) || page->phase != index ||
                !valid_journal(&page->journal)) {
         return ds_fault("journal_format");
@@ -605,7 +573,7 @@ static data_status_t recover_slots(slot_t *pair)
     if (rc != DATA_OK) return rc;
     const slot_t *intent = &pair[PREPARE], *commit = &pair[COMMIT];
     have_baseline = commit->state == BASE_SLOT;
-    uint32_t baseline_flags = commit->journal.edits[0].flags;
+    uint32_t baseline_flags = commit->journal.edit.flags;
     if ((intent->state == ZERO_SLOT && commit->state == ZERO_SLOT) ||
         (have_baseline && (intent->state == ZERO_SLOT || intent->state == TORN_SLOT))) {
         // Only an uninitialized legacy journal or the explicitly marked
@@ -634,15 +602,15 @@ static data_status_t recover_slots(slot_t *pair)
     bool committed = commit->state == VALID_SLOT;
     if (intent->state == VALID_SLOT) {
         chosen = &intent->journal;
-        if (have_baseline && (chosen->edits[0].seq != 1 ||
-            (chosen->edits[0].flags & baseline_flags) != baseline_flags)) return ds_fault("journal_order");
+        if (have_baseline && (chosen->edit.seq != 1 ||
+            (chosen->edit.flags & baseline_flags) != baseline_flags)) return ds_fault("journal_order");
         if (committed) {
             const journal_t *prev = &commit->journal;
-            if (chosen->edits[0].seq == prev->edits[0].seq) {
+            if (chosen->edit.seq == prev->edit.seq) {
                 if (memcmp(chosen, prev, sizeof(*chosen))) return ds_fault("journal_diverged");
             } else {
-                if (chosen->edits[0].seq <= prev->edits[0].seq || chosen->edits[0].seq - prev->edits[0].seq != 1 ||
-                    (chosen->edits[0].flags & prev->edits[0].flags) != prev->edits[0].flags) return ds_fault("journal_order");
+                if (chosen->edit.seq <= prev->edit.seq || chosen->edit.seq - prev->edit.seq != 1 ||
+                    (chosen->edit.flags & prev->edit.flags) != prev->edit.flags) return ds_fault("journal_order");
                 committed = false;
             }
         }
@@ -659,10 +627,10 @@ static data_status_t recover_slots(slot_t *pair)
     uint32_t creating = 0;
     if (!committed) {
         for (unsigned i = 0; i < 2; ++i) {
-            if (!strcmp(chosen->edits[0].rel, markers[i])) creating = 1u << i;
+            if (!strcmp(chosen->edit.rel, markers[i])) creating = 1u << i;
         }
     }
-    if ((flags | creating) != chosen->edits[0].flags) return ds_fault("marker_conflict");
+    if ((flags | creating) != chosen->edit.flags) return ds_fault("marker_conflict");
     return finish(chosen, committed);
 }
 
@@ -677,7 +645,10 @@ data_status_t ds_recover(void)
     slot_t *pair = ds_alloc(2 * sizeof(*pair));
     if (!pair) return DATA_BUSY;
     data_status_t rc = recover_slots(pair);
-    if (rc == DATA_OK && !current_index->rev) current_index->rev = 1;
+    if (rc == DATA_OK) {
+        if (!current_index->rev) current_index->rev = 1;
+        ds_catalog_compact(current_index);
+    }
     ds_free(pair, 2 * sizeof(*pair));
     return rc;
 }

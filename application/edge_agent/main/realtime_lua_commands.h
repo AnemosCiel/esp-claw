@@ -11,13 +11,8 @@ typedef struct {
     bool library;
     char name[QR_SCRIPT_NAME_MAX + 1];
     char source[QR_SCRIPT_MAX];
-#if defined(S31_WAVE3) && S31_WAVE3
-    uint32_t epoch, skill_crc;
-    uint64_t expected_rev, skill_expected_rev;
-    size_t skill_length, skill_used;
-    bool manifest;
-    char skill_source[1024]; // Paired manifest only. Standalone files use source.
-#endif
+    uint32_t epoch;
+    uint64_t expected_rev;
 } lua_upload_t;
 
 // Consumes a mutable command without line endings. NULL means result contains JSON.

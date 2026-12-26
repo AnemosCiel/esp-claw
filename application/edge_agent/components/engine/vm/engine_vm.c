@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "engine_internal.h"
+#include "skill_header.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,6 +71,9 @@ static const char *read_chunk(lua_State *L, void *ud, size_t *length)
 
 static const char *load_source(lua_State *L, reader_t *reader)
 {
+    size_t bom = skill_skip_bom(reader->data, reader->remaining);
+    reader->data += bom;
+    reader->remaining -= bom;
     int status = lua_load(L, read_chunk, reader, "=script", "t");
     if (reader->error) return reader->error;
     if (status == LUA_ERRMEM) return "compile_memory";
@@ -177,6 +181,5 @@ void e_vm_close(e_lane_t *lane)
     lane->vm = NULL;
     lane->heap.used = 0;
     lane->length = 0;
-    lane->protected_depth = 0;
     lane->wake_us = 0;
 }

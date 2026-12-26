@@ -20,19 +20,19 @@ typedef struct {
     ds_catalog_row_t rows[DATA_CATALOG_MAX];
 } ds_catalog_index_t;
 
-typedef enum { CAT_LIST, CAT_READ, CAT_APPLY, CAT_SEED } ds_catalog_op_t;
+typedef enum { CAT_LIST, CAT_READ, CAT_APPLY } ds_catalog_op_t;
 typedef struct {
     ds_catalog_op_t op;
     size_t count;
     uint64_t rev;
     data_catalog_guard_t guard;
     void *ctx;
-    data_catalog_edit_t edits[2];
-    data_catalog_entry_t files[2];
+    data_catalog_edit_t edit;
+    data_catalog_entry_t file;
 } ds_catalog_query_t;
 
 bool ds_catalog_path(const char *rel);
-bool ds_catalog_pair(const char *first, const char *second);
+void ds_catalog_compact(ds_catalog_index_t *index);
 bool ds_catalog_valid(const ds_catalog_index_t *index);
 data_status_t ds_catalog_check(const char *rel, bool writing);
 data_status_t ds_catalog_change(ds_catalog_index_t *index, const char *rel,

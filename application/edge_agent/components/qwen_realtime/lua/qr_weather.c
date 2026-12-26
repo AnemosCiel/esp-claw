@@ -15,38 +15,22 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
 enum { BODY_LIMIT = 4096, HTTP_BLOCK = 1024, QUERY_CAP = 320 };
 static atomic_flag busy = ATOMIC_FLAG_INIT;
 
-// DNS, TLS and socket teardown can block beyond a transport timeout. A single
-// worker owns the HTTP handles. It never retains the caller's stack, Lua VM,
-// configuration or cancellation context. No second worker can queue behind it.
+// Owned by the network worker; only the cancellation flag crosses tasks.
 typedef struct {
-    atomic_uint refs;
-    atomic_bool done, cancelled;
-    _Atomic(const char *) step;
-    atomic_uint infocode;
+    const atomic_bool *cancelled;
+    const char *step, *key;
+    unsigned infocode;
     int64_t deadline;
-    char key[64];
-    const char *error;
     qr_weather_result_t result;
 } weather_job_t;
 
-static void release(weather_job_t *job)
-{
-    if (atomic_fetch_sub(&job->refs, 1) == 1) {
-        mbedtls_platform_zeroize(job->key, sizeof(job->key));
-        free(job);
-        atomic_flag_clear(&busy);
-    }
-}
-
 static int remaining_ms(const weather_job_t *job)
 {
-    if (atomic_load(&job->cancelled)) return 0;
+    if (atomic_load(job->cancelled)) return 0;
     int64_t left = job->deadline - esp_timer_get_time();
     return left > 0 ? (int)(left / 1000) : 0;
 }
@@ -95,8 +79,8 @@ static bool digits(const char *value, size_t length)
 static const char *get_json(weather_job_t *job, const char *step, const char *path,
                             const char *params, char *body, cJSON **root)
 {
-    atomic_store(&job->step, step);
-    atomic_store(&job->infocode, 0);
+    job->step = step;
+    job->infocode = 0;
     int left = remaining_ms(job);
     if (!left) return "timeout";
     char query[QUERY_CAP];
@@ -119,7 +103,7 @@ static const char *get_json(weather_job_t *job, const char *step, const char *pa
     *root = s31_json_parse(body, used, BODY_LIMIT, 8, 160);
     if (!cJSON_IsObject(*root)) return "invalid_response";
     const char *info = cJSON_GetStringValue(field(*root, "infocode"));
-    if (digits(info, 5)) atomic_store(&job->infocode, (unsigned)strtoul(info, NULL, 10));
+    if (digits(info, 5)) job->infocode = (unsigned)strtoul(info, NULL, 10);
     const char *status = cJSON_GetStringValue(field(*root, "status"));
     if (!status) return "invalid_response";
     return !strcmp(status, "1") ? NULL : "amap_error";
@@ -271,32 +255,18 @@ static const char *query(weather_job_t *job, char *body)
     return NULL;
 }
 
-static void weather_worker(void *arg)
-{
-    weather_job_t *job = arg;
-    char *body = heap_caps_malloc(BODY_LIMIT + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    job->error = body ? query(job, body) : "network";
-    free(body);
-    atomic_store(&job->done, true);
-    release(job);
-    vTaskDelete(NULL);
-}
-
 static const char *failure(const weather_job_t *job, const char *error, int64_t start)
 {
     ESP_LOGW("qr_weather", "step=%s err=%s infocode=%u elapsed_ms=%u",
-             job ? atomic_load(&job->step) : "setup", error, job ? atomic_load(&job->infocode) : 0,
+             job ? job->step : "setup", error, job ? job->infocode : 0,
              (unsigned)((esp_timer_get_time() - start) / 1000));
     return error;
 }
 
 const char *qr_weather_query(const char *city, const char *default_city, const char *amap_key,
-                             bool (*current)(void *), void *ctx, qr_weather_result_t *out)
+                             int64_t deadline, const atomic_bool *cancelled, qr_weather_result_t *out)
 {
-    // Reserve two scheduler ticks for the waiting task to wake and return.
     int64_t start = esp_timer_get_time();
-    int64_t deadline = start + 6000000 - 2 * portTICK_PERIOD_MS * 1000;
-    if (!out || !current || !current(ctx)) return failure(NULL, "cancelled", start);
     if (!amap_key || !amap_key[0]) return failure(NULL, "missing_key", start);
     char name[64];
     if ((city && strlen(city) > 48) || !qr_city_normalize(city ? city : "", name)) return failure(NULL, "invalid_city", start);
@@ -306,45 +276,14 @@ const char *qr_weather_query(const char *city, const char *default_city, const c
         source = name[0] ? "default" : "ip";
     }
     if (atomic_flag_test_and_set(&busy)) return failure(NULL, "busy", start);
-    weather_job_t *job = heap_caps_calloc(1, sizeof(*job), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!job) {
-        atomic_flag_clear(&busy);
-        return failure(NULL, "network", start);
-    }
-    atomic_init(&job->refs, 2);
-    atomic_init(&job->step, "setup");
-    atomic_init(&job->infocode, 0);
-    atomic_init(&job->done, false);
-    atomic_init(&job->cancelled, false);
-    job->deadline = deadline;
-    strcpy(job->key, amap_key);
-    job->result.source = source;
-    strcpy(job->result.city, name);
-    if (xTaskCreate(weather_worker, "qr_weather", 8192, job, 3, NULL) != pdPASS) {
-        mbedtls_platform_zeroize(job->key, sizeof(job->key));
-        free(job);
-        atomic_flag_clear(&busy);
-        return failure(NULL, "network", start);
-    }
-    const char *error;
-    for (;;) {
-        if (!current(ctx)) {
-            error = "cancelled";
-            break;
-        }
-        if (!remaining_ms(job)) {
-            error = "timeout";
-            break;
-        }
-        if (atomic_load(&job->done)) {
-            error = job->error;
-            if (!error) *out = job->result;
-            break;
-        }
-        vTaskDelay(1);
-    }
-    atomic_store(&job->cancelled, true);
-    if (error) failure(job, error, start);
-    release(job);
-    return error;
+    weather_job_t job = {.step = "setup", .key = amap_key, .cancelled = cancelled, .deadline = deadline};
+    job.result.source = source;
+    strcpy(job.result.city, name);
+    char *body = heap_caps_malloc(BODY_LIMIT + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const char *error = body ? query(&job, body) : "network";
+    free(body);
+    atomic_flag_clear(&busy);
+    if (error) return failure(&job, error, start);
+    *out = job.result;
+    return NULL;
 }

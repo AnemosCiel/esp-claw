@@ -36,6 +36,8 @@ esp_err_t http_server_register_assets_routes(httpd_handle_t server);
 esp_err_t http_server_register_status_routes(httpd_handle_t server);
 bool http_server_config_try_lock(void);
 void http_server_config_unlock(void);
+cJSON *http_server_receive_json(httpd_req_t *req, size_t max_size, unsigned max_depth, bool integers);
+esp_err_t http_server_register_skill_routes(httpd_handle_t server);
 esp_err_t http_server_register_qwen_routes(httpd_handle_t server);
 esp_err_t http_server_qwen_tls_start(void);
 esp_err_t http_server_qwen_tls_stop(void);

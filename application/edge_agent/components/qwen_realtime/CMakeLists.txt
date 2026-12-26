@@ -5,7 +5,7 @@ if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME)
         INCLUDE_DIRS "include" "config"
         PRIV_INCLUDE_DIRS "." "audio" "net" "../../boards/espressif/esp32_s31_coreboard1"
         PRIV_REQUIRES nvs_flash esp_timer esp_event esp_netif esp_wifi mbedtls tcp_transport
-                      esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_rmt esp_board_manager
+                      esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_ledc esp_driver_rmt esp_board_manager
                       board_profile engine data_store s31_json
     )
 else()
@@ -15,24 +15,13 @@ endif()
 if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     idf_build_get_property(python PYTHON)
     # The component manifest supplies espressif/lua and its public ABI flags.
-    set(skill_dir "${CMAKE_CURRENT_SOURCE_DIR}/lua/skills")
-    set(skill_packer "${CMAKE_CURRENT_SOURCE_DIR}/lua/pack_skills.py")
-    set(default_header "${CMAKE_CURRENT_BINARY_DIR}/qr_lua_defaults.h")
-    set(default_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../fatfs_image/storage/scripts")
-    file(GLOB_RECURSE skill_files CONFIGURE_DEPENDS "${skill_dir}/*")
-    file(GLOB default_files CONFIGURE_DEPENDS
-         "${default_dir}/espclaw_*.lua" "${default_dir}/lib/espclaw_*/init.lua")
-    # Removing a file must invalidate the bundle even with no newer inputs.
-    set(skill_list "${CMAKE_CURRENT_BINARY_DIR}/qr_skill_inputs.txt")
-    file(GENERATE OUTPUT "${skill_list}" CONTENT "${skill_files};${default_files}")
-    add_custom_command(OUTPUT "${default_header}"
-        COMMAND "${python}" -B "${skill_packer}" --wave4 "${skill_dir}" "${default_header}"
-        DEPENDS "${skill_packer}" "${skill_list}" ${skill_files} ${default_files}
-        VERBATIM)
+    foreach(skill device_status light_scene local_time local_weather timer_alarm wake_guard)
+        target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/lua/scripts/${skill}.lua" TEXT)
+    endforeach()
     target_sources(${COMPONENT_LIB} PRIVATE "lua/qr_lua.c" "lua/qr_skills.c" "lua/qr_script_store.c"
-                   "lua/qr_weather.c" "${default_header}")
+                   "lua/qr_weather.c" "lua/qr_modules.c" "lua/qr_lua_net.c" "lua/qr_lua_io.c")
     target_link_libraries(${COMPONENT_LIB} PRIVATE idf::skill_registry idf::esp_http_client)
-    target_include_directories(${COMPONENT_LIB} PRIVATE "lua" "${CMAKE_CURRENT_BINARY_DIR}")
+    target_include_directories(${COMPONENT_LIB} PRIVATE "lua" "../../../../components/claw_modules/claw_core/include")
     # Keep the existing OTA layout. ESP-SR's default model partition is not used.
     idf_component_get_property(sr_dir espressif__esp-sr COMPONENT_DIR)
     set(wake_bin "${CMAKE_CURRENT_BINARY_DIR}/qr_mn7.z")

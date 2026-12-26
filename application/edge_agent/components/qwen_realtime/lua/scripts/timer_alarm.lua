@@ -1,3 +1,37 @@
+--[[@skill
+{
+  "desc": "本机倒计时提醒，最多3个。set 传秒数和可选标签（最多48字节），list 查询，cancel 传编号，0 全部取消。",
+  "params": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "set",
+        "list",
+        "cancel"
+      ]
+    },
+    "seconds": {
+      "type": "integer",
+      "min": 5,
+      "max": 10800
+    },
+    "label": {
+      "type": "string"
+    },
+    "id": {
+      "type": "integer",
+      "min": 0,
+      "max": 3
+    }
+  },
+  "required": [
+    "action"
+  ],
+  "caps": [
+    "timer"
+  ]
+}
+]]
 if args.action == "set" then
     if not args.seconds then return "请提供5秒到3小时的倒计时时长。" end
     local id = timer.set(args.seconds, args.label or "")

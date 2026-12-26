@@ -19,6 +19,7 @@ idf_component_register(
         "http_server_status_api.c"
         "http_server_json.c"
         "http_server_qwen_api.c"
+        "http_server_skill_api.c"
         "http_server_qwen_tls.c"
     INCLUDE_DIRS
         "include"
@@ -28,7 +29,7 @@ idf_component_register(
     REQUIRES
         app_config esp_http_server heap
     PRIV_REQUIRES
-        qwen_realtime esp_https_server mbedtls nvs_flash wifi_manager s31_json
+        qwen_realtime engine skill_registry esp_timer esp_https_server mbedtls nvs_flash wifi_manager s31_json
 )
 
 # Rebuild the component whenever the bundled UI asset changes on disk.

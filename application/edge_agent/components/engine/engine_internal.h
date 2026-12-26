@@ -3,6 +3,7 @@
 
 #include <stdatomic.h>
 #include "engine.h"
+#include "claw_lua_api.h"
 #include "engine_arena.h"
 #include "lua.h"
 
@@ -47,7 +48,7 @@ typedef struct {
     char *source;
     size_t length;
     uint64_t wake_us;
-    unsigned protected_depth;
+    claw_lua_context_t api;
 } e_lane_t;
 
 typedef struct {

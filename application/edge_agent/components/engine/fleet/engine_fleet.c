@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "engine_internal.h"
+#include "skill_header.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -56,24 +57,6 @@ void engine_pool_status(engine_pool_status_t *out)
 #endif
 }
 
-static bool valid_name(const char *name)
-{
-    if (!name || !*name) return false;
-    char lower[ENGINE_SCRIPT_MAX + 1];
-    size_t n = 0;
-    for (; name[n]; ++n) {
-        if (n == ENGINE_SCRIPT_MAX) return false;
-        char c = name[n];
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        if (c != '_' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')) return false;
-        lower[n] = c;
-    }
-    lower[n] = 0;
-    return strcmp(lower, "con") && strcmp(lower, "nul") && strcmp(lower, "prn") &&
-           strcmp(lower, "aux") && !(n == 4 && lower[3] >= '0' && lower[3] <= '9' &&
-           (!memcmp(lower, "com", 3) || !memcmp(lower, "lpt", 3)));
-}
-
 const char *engine_fleet_start(unsigned index, uint8_t slot, const char *script,
                                const char *source, size_t len)
 {
@@ -84,7 +67,7 @@ const char *engine_fleet_start_at(uint32_t epoch, unsigned index, uint8_t slot,
                                   const char *script, const char *source, size_t len)
 {
     if (!engine_epoch_valid(epoch)) return "stopped";
-    if (index >= ENGINE_LANES || slot > 3 || !valid_name(script)) return "invalid_args";
+    if (index >= ENGINE_LANES || slot > 3 || !skill_name_valid(script)) return "invalid_args";
     if (!source || !len || len > ENGINE_SOURCE_MAX || memchr(source, 0, len)) return "invalid_source";
     e_lane_t *lane = &e_service.lanes[index];
     engine_lane_status_t status = {.state = ENGINE_QUEUED, .slot = slot};
@@ -207,16 +190,11 @@ static void service_lane(e_lane_t *lane)
                              lane->wake_us ? ENGINE_SLEEPING : ENGINE_RUNNING;
     }
     e_unlock();
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
-    // Preserve only public denial identifiers. Do not publish raw Lua errors.
-    if (rc == LUA_ERRRUN && lua_type(lane->vm, -1) == LUA_TSTRING) {
-        const char *reason = lua_tostring(lane->vm, -1);
-        if (!strcmp(reason, "weather_denied") || !strcmp(reason, "wake_guard_denied")) {
-            retire(lane, !strcmp(reason, "weather_denied") ? "weather_denied" : "wake_guard_denied");
-            return;
-        }
+    if (rc == LUA_ERRRUN && lua_type(lane->vm, -1) == LUA_TSTRING &&
+        strstr(lua_tostring(lane->vm, -1), "pin_denied")) {
+        retire(lane, "pin_denied");
+        return;
     }
-#endif
     if (done) retire(lane, rc == LUA_OK || rc == LUA_YIELD ? NULL :
                           rc == LUA_ERRMEM ? "memory" : "runtime");
 }

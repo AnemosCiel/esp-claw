@@ -3,7 +3,7 @@
 
 #include "data_store.h"
 
-enum { DS_NAME_CAP = 96, DS_JOURNAL_SIZE = 4096, DS_RATE_MS = 250 };
+enum { DS_NAME_CAP = 96, DS_JOURNAL_SIZE = 4096 };
 
 typedef struct {
     data_kv_guard_t current;
@@ -53,6 +53,5 @@ data_status_t ds_update(const char *rel, const void *buf, size_t len, uint64_t r
                         bool create_only, bool deleting, ds_guard_t guard);
 data_status_t ds_marker(data_marker_t marker, bool set, bool *done);
 bool ds_domain_valid(uint8_t slot, const char *script, const char *key);
-void ds_kv_reset(void);
 data_status_t ds_kv(const ds_domain_t *domain, bool write, void *data, size_t *len,
                     ds_guard_t guard);

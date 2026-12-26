@@ -11,7 +11,7 @@ extern "C" {
 
 typedef enum {
     DATA_OK, DATA_NOT_FOUND, DATA_EXISTS, DATA_INVALID, DATA_BUSY, DATA_IO, DATA_FULL,
-    DATA_READ_ONLY, DATA_LIMIT, DATA_RATE, DATA_CANCELLED, DATA_CONFLICT
+    DATA_READ_ONLY, DATA_LIMIT, DATA_CANCELLED, DATA_CONFLICT
 } data_status_t;
 
 typedef enum { DATA_SEED_DONE, DATA_QRP1_DONE } data_marker_t;
@@ -33,7 +33,7 @@ const char *data_store_reason(void);
 const char *data_status_name(data_status_t status);
 
 // Task context only, never safety, WS callbacks or ISR. Relative paths are
-// validated against script, library, skill and profile namespaces. A read is
+// validated against script, library and profile namespaces. A read is
 // binary, does not append NUL and never returns a partial value. Revision
 // is opaque owner metadata for the journal, not a compare-and-swap token.
 // A create-only write returns DATA_EXISTS for live files and deletion
@@ -41,14 +41,12 @@ const char *data_status_name(data_status_t status);
 data_status_t data_read(const char *rel, void *buf, size_t cap, size_t *len);
 data_status_t data_write(const char *rel, const void *buf, size_t len,
                          uint64_t revision, bool create_only);
-#if defined(S31_WAVE4) && S31_WAVE4 == 1
 // Synchronous. The DATA owner checks current(ctx) before PREPARE. This
 // callback must not wait or submit store work. Neither callback nor ctx is
 // retained after return. Cancellation cannot undo an issued PREPARE.
 data_status_t data_write_guarded(const char *rel, const void *buf, size_t len,
                                  uint64_t revision, bool create_only,
                                  bool (*current)(void *), void *ctx);
-#endif
 data_status_t data_delete(const char *rel, uint64_t revision);
 
 // Independent, monotonic. Only late, explicit data_mark() ends a first-run
@@ -58,6 +56,7 @@ data_status_t data_mark(data_marker_t marker);
 
 data_status_t data_kv_get(uint8_t slot, const char *script, const char *key,
                           void *buf, size_t cap, size_t *len);
+// A NULL buffer with len == 0 deletes the key.
 data_status_t data_kv_set(uint8_t slot, const char *script, const char *key,
                           const void *buf, size_t len);
 

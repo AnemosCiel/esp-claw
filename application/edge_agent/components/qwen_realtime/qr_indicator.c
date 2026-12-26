@@ -2,6 +2,7 @@
 #include "include/qr_indicator.h"
 #include "include/qr_output.h"
 #include "qr_light.h"
+#include "qr_modules.h"
 #include "qr_wake.h"
 #include "engine.h"
 
@@ -27,6 +28,7 @@ static struct {
     qr_indicator_net_t net;
     qr_indicator_voice_t voice;
     uint32_t manual_rgb;
+    int64_t blink_start, blink_us;
     bool known, unsafe, blackout;
     uint32_t displayed;
     request_state_t state;
@@ -66,7 +68,10 @@ static uint32_t desired(void)
     if (led.fault) return 0x400000;
     if (led.net == QR_NET_PROVISIONING) return 0x401000;
     if (led.net == QR_NET_OFFLINE) return 0x403000;
-    if (led.manual) return led.manual_rgb;
+    if (led.manual) {
+        if (led.blink_us && ((esp_timer_get_time() - led.blink_start) / led.blink_us) % 2) return 0;
+        return led.manual_rgb;
+    }
     if (led.voice == QR_IND_IDLE && led.pulse_until > esp_timer_get_time()) return 0x002010;
     if (led.voice == QR_IND_IDLE && qr_wake_guard_active()) return 0x080400;
     if (led.voice == QR_IND_PROCESSING) {
@@ -162,6 +167,7 @@ bool qr_light_safe_off(void)
     bool safe = !led.unsafe;
     led.blackout = !safe;
     publish(rejected);
+    qr_gpio_safe_off();
     return safe;
 }
 
@@ -175,6 +181,12 @@ bool qr_light_set_guarded(uint8_t red, uint8_t green, uint8_t blue, qr_light_gua
     // The voice epoch and job authority are local to the calling worker.
     uint32_t epoch = engine_voice_epoch();
     if (!epoch) epoch = engine_epoch();
+    return qr_light_pattern(red, green, blue, 0, epoch, guard);
+}
+
+bool qr_light_pattern(uint8_t red, uint8_t green, uint8_t blue, unsigned ms,
+                      uint32_t epoch, qr_light_guard_t guard)
+{
     int64_t deadline = esp_timer_get_time() + 100000;
     lock_led();
     if (!led.owner || led.state != SLOT_FREE || led.blackout || overridden() ||
@@ -231,6 +243,8 @@ bool qr_light_set_guarded(uint8_t red, uint8_t green, uint8_t blue, qr_light_gua
             signal_owner();
         } else if (state == SENT && led.state == SENT) {
             led.manual_rgb = led.rgb;
+            led.blink_start = now;
+            led.blink_us = (int64_t)ms * 1000;
             led.manual = true;
             led.state = SLOT_FREE;
             unlock_led();
@@ -346,8 +360,11 @@ static TickType_t service(void)
     bool changed = !led.known || led.displayed != rgb;
     bool animate = !overridden() && !led.manual &&
                    (led.voice == QR_IND_PROCESSING || (led.voice == QR_IND_IDLE && rgb == 0x002010));
+    int64_t next = led.manual && led.blink_us && !overridden() ?
+        led.blink_us - (esp_timer_get_time() - led.blink_start) % led.blink_us : 0;
     bool amber = !led.manual && rgb == 0x080400;
     unlock_led();
+    if (!changed && next) return pdMS_TO_TICKS(next / 1000) + 1;
     if (!changed && amber) return pdMS_TO_TICKS(1000);
     if (!changed) return animate ? pdMS_TO_TICKS(40) + 1 : portMAX_DELAY;
     return refresh(phase, rgb, false) ? retry : 0;

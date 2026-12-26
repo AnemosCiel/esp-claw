@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+bool s31_utf8(const char *text, size_t len);
+
 /**
  * Parse one immutable UTF-8 JSON span. len excludes any terminator. Only
  * space, tab, CR and LF are allowed around the value. All limits are inclusive.

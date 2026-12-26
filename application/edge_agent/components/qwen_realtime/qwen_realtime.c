@@ -238,6 +238,14 @@ static void publish_fault(void)
     portEXIT_CRITICAL(&s_service.lock);
 }
 
+bool qr_service_beep(qr_tone_kind_t kind)
+{
+    portENTER_CRITICAL(&s_service.lock);
+    qr_audio_handle_t audio = s_service.audio;
+    portEXIT_CRITICAL(&s_service.lock);
+    return qr_audio_beep(audio, kind);
+}
+
 void qr_service_poll_fault(void)
 {
     portENTER_CRITICAL(&s_service.lock);

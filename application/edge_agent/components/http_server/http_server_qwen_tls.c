@@ -190,8 +190,8 @@ esp_err_t http_server_qwen_tls_start(void)
         config.transport_mode = HTTPD_SSL_TRANSPORT_SECURE;
         config.port_secure = 443;
         config.httpd.ctrl_port = HTTP_SERVER_CTRL_PORT + 1;
-        config.httpd.stack_size = 12288;
-        config.httpd.max_uri_handlers = 13;
+        config.httpd.stack_size = 24576;
+        config.httpd.max_uri_handlers = 18;
         config.httpd.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
         config.httpd.max_open_sockets = 2;
         config.servercert = id->cert;
@@ -208,7 +208,8 @@ esp_err_t http_server_qwen_tls_start(void)
     }
     if (http_server_register_assets_routes(s_https) != ESP_OK ||
         http_server_register_status_routes(s_https) != ESP_OK ||
-        http_server_register_qwen_routes(s_https) != ESP_OK) {
+        http_server_register_qwen_routes(s_https) != ESP_OK ||
+        http_server_register_skill_routes(s_https) != ESP_OK) {
         http_server_qwen_tls_stop();
         return ESP_FAIL;
     }

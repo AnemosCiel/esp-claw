@@ -6,11 +6,11 @@
 #include <string.h>
 #include <strings.h>
 
-enum { SCRIPT = 1, SKILL, LIBRARY };
+enum { SCRIPT = 1, LIBRARY = 4 };
 
 _Static_assert(sizeof(ds_catalog_row_t) == 48, "fixed journal row size");
 _Static_assert(DATA_FILE_MAX <= UINT16_MAX, "catalog length field too small");
-_Static_assert(DATA_CATALOG_PATH >= sizeof("scripts/lib//init.lua") + DATA_SCRIPT_MAX,
+_Static_assert(DATA_CATALOG_PATH >= sizeof("scripts/.lua") + DATA_SCRIPT_MAX,
                "public paths must fit an entry");
 
 bool ds_catalog_path(const char *rel)
@@ -21,22 +21,24 @@ bool ds_catalog_path(const char *rel)
 // Called only after the full relative path has passed the public grammar.
 static unsigned key(const char *rel, char *stem)
 {
-    unsigned kind = !strncmp(rel, "skills/", 7) ? SKILL :
-                    !strncmp(rel, "scripts/lib/", 12) ? LIBRARY : SCRIPT;
-    const char *start = rel + (kind == LIBRARY ? 12 : kind == SKILL ? 7 : 8);
-    size_t n = strcspn(start, "./");
+    bool library = !strncmp(rel, "lib/", 4);
+    const char *start = rel + (library ? 4 : 8);
+    size_t n = strcspn(start, ".");
     memcpy(stem, start, n);
     stem[n] = 0;
-    return kind;
+    return library ? LIBRARY : SCRIPT;
 }
 
-bool ds_catalog_pair(const char *first, const char *second)
+// Drop retired row kinds from the in-memory index after CRC-checked recovery.
+void ds_catalog_compact(ds_catalog_index_t *index)
 {
-    if (!ds_catalog_path(first) || !ds_catalog_path(second)) return false;
-    char a[DATA_SCRIPT_MAX + 1], b[DATA_SCRIPT_MAX + 1];
-    unsigned left = key(first, a), right = key(second, b);
-    return ((left == SCRIPT && right == SKILL) || (left == SKILL && right == SCRIPT)) &&
-           !strcmp(a, b);
+    size_t n = 0;
+    for (size_t i = 0; i < index->count; ++i) {
+        unsigned kind = index->rows[i].kind;
+        if (kind == SCRIPT || kind == LIBRARY) index->rows[n++] = index->rows[i];
+    }
+    memset(index->rows + n, 0, (index->count - n) * sizeof(index->rows[0]));
+    index->count = n;
 }
 
 static size_t lookup(const ds_catalog_index_t *index, const char *rel)
@@ -57,7 +59,7 @@ bool ds_catalog_valid(const ds_catalog_index_t *index)
         if (row->kind < SCRIPT || row->kind > LIBRARY || row->rev < 2 ||
             row->rev > index->rev || !row->size || row->size > DATA_FILE_MAX ||
             !memchr(row->stem, 0, sizeof(row->stem)) ||
-            !ds_stem_valid(row->stem, strlen(row->stem))) return false;
+            !row->stem[0] || strspn(row->stem, "abcdefghijklmnopqrstuvwxyz_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") != strlen(row->stem)) return false;
         for (size_t j = 0; j < i; ++j) {
             if (index->rows[j].kind == row->kind &&
                 !strcasecmp(index->rows[j].stem, row->stem)) return false;
@@ -182,8 +184,7 @@ static data_status_t collect(const char *name, void *ctx)
 {
     scan_t *scan = ctx;
     data_catalog_entry_t file = {0};
-    const char *format = scan->kind == LIBRARY ? "scripts/lib/%s/init.lua" :
-                         scan->kind == SKILL ? "skills/%s" : "scripts/%s";
+    const char *format = scan->kind == LIBRARY ? "lib/%s" : "scripts/%s";
     int n = snprintf(file.rel, sizeof(file.rel), format, name);
     if (n <= 0 || (size_t)n >= sizeof(file.rel) || !ds_catalog_path(file.rel)) return DATA_OK;
     if (scan->kind == LIBRARY && ds_catalog_check(file.rel, false) != DATA_OK) return DATA_OK;
@@ -205,14 +206,13 @@ static data_status_t scan_directory(scan_t *scan, const char *rel, unsigned kind
     if (type != DS_DIRECTORY) return DATA_OK;
     scan->kind = kind;
     DS_TRY(ds_visit(rel, collect, scan));
-    if (kind == SCRIPT) return scan_directory(scan, "scripts/lib", LIBRARY);
     return DATA_OK;
 }
 
 static data_status_t enumerate(scan_t *scan)
 {
     DS_TRY(scan_directory(scan, "scripts", SCRIPT));
-    return scan_directory(scan, "skills", SKILL);
+    return scan_directory(scan, "lib", LIBRARY);
 }
 
 static int compare_entries(const void *a, const void *b)
@@ -222,7 +222,7 @@ static int compare_entries(const void *a, const void *b)
 
 static data_status_t read_entry(ds_catalog_query_t *q, void *bytes, size_t cap)
 {
-    data_catalog_entry_t *entry = &q->files[0];
+    data_catalog_entry_t *entry = &q->file;
     DS_TRY(ds_catalog_check(entry->rel, false));
     DS_TRY(metadata(entry));
     if (q->rev && q->rev != entry->rev) return DATA_CONFLICT;
@@ -248,33 +248,14 @@ data_status_t ds_catalog_run(ds_catalog_query_t *q, void *bytes, size_t cap)
     }
     if (q->op == CAT_READ) return read_entry(q, bytes, cap);
 
-    int added = 0;
-    for (size_t i = 0; i < q->count; ++i) {
-        const data_catalog_edit_t *edit = &q->edits[i];
-        data_status_t rc = ds_catalog_check(edit->rel, true);
-        if (q->op == CAT_SEED && rc == DATA_CONFLICT) return DATA_EXISTS;
-        if (rc != DATA_OK) return rc;
-        if (q->op == CAT_SEED) {
-            // Never replace an existing file, even if an older installation
-            // changed its bytes without updating the current revision table.
-            char path[DS_PATH_CAP];
-            rc = ds_path(edit->rel, path, false);
-            if (rc == DATA_OK) {
-                if (ds_type(path) == DS_REGULAR) return DATA_EXISTS;
-                strcat(path, ".del");
-                if (ds_type(path) == DS_REGULAR) return DATA_EXISTS;
-            } else if (rc != DATA_NOT_FOUND) return rc;
-        }
-        rc = metadata(&q->files[i]);
-        if (rc != DATA_OK && rc != DATA_NOT_FOUND) return rc;
-        if (q->op == CAT_SEED && rc == DATA_OK) return DATA_EXISTS;
-        if (edit->deleting && rc == DATA_NOT_FOUND) return DATA_NOT_FOUND;
-        if (edit->expected_rev != q->files[i].rev) return DATA_CONFLICT;
-        if (rc == DATA_NOT_FOUND) ++added;
-        if (edit->deleting) --added;
-    }
-    if (added > 0) {
-        scan_t scan = {.cap = DATA_CATALOG_MAX - (size_t)added};
+    const data_catalog_edit_t *edit = &q->edit;
+    DS_TRY(ds_catalog_check(edit->rel, true));
+    data_status_t rc = metadata(&q->file);
+    if (rc != DATA_OK && rc != DATA_NOT_FOUND) return rc;
+    if (edit->deleting && rc == DATA_NOT_FOUND) return DATA_NOT_FOUND;
+    if (edit->expected_rev != q->file.rev) return DATA_CONFLICT;
+    if (rc == DATA_NOT_FOUND) {
+        scan_t scan = {.cap = DATA_CATALOG_MAX - 1};
         DS_TRY(enumerate(&scan));
     }
     if (index->rev == UINT64_MAX) return DATA_LIMIT;

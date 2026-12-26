@@ -42,7 +42,7 @@ const char *s31_seed_defaults(void)
         scripts[0] = 0;
         return "storage_path_failed";
     }
-    const char *error = qr_script_seed(scripts);
+    const char *error = qr_script_seed();
     if (error) scripts[0] = 0;
     return error;
 }

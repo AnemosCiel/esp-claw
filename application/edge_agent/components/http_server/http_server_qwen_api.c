@@ -219,7 +219,7 @@ static void free_settings(cJSON *root)
     cJSON_Delete(root);
 }
 
-static cJSON *receive_settings(httpd_req_t *req, size_t max_size, unsigned max_depth)
+cJSON *http_server_receive_json(httpd_req_t *req, size_t max_size, unsigned max_depth, bool integers)
 {
     char type[40];
     if (req->content_len == 0 || req->content_len > max_size ||
@@ -239,13 +239,19 @@ static cJSON *receive_settings(httpd_req_t *req, size_t max_size, unsigned max_d
         }
         offset += (size_t)n;
     }
-    /* Only unsigned integer literals are used. Reject rounded fractions
-     * and exponents before conversion. Field types are checked by the route. */
-    cJSON *root = offset == req->content_len ?
-                  s31_json_parse_uint(buf, offset, max_size, max_depth, 24, NULL) : NULL;
+    cJSON *root = NULL;
+    if (offset == req->content_len) {
+        root = integers ? s31_json_parse_uint(buf, offset, max_size, max_depth, 24, NULL)
+                        : s31_json_parse(buf, offset, max_size, max_depth, 1024);
+    }
     wipe(buf, req->content_len);
     free(buf);
     return root;
+}
+
+static cJSON *receive_settings(httpd_req_t *req, size_t max_size, unsigned max_depth)
+{
+    return http_server_receive_json(req, max_size, max_depth, true);
 }
 
 static esp_err_t probe_handler(httpd_req_t *req)

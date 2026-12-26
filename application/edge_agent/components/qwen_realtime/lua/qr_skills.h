@@ -19,10 +19,8 @@ typedef struct {
 
 typedef struct {
     uint8_t id;
-    uint8_t present;
-    int32_t values[4];
+    char args[257];
     qr_skill_set_t set; // Borrowed from the wake or the retaining voice job.
-    char text[49];
     struct qr_skill_access *access; // Bound only by the retaining job.
 } qr_skill_call_t;
 
@@ -34,6 +32,5 @@ bool qr_skill_live(const qr_skill_call_t *call);
 // Called before TX, when a completed job may have outlived a deletion.
 bool qr_skill_recheck(qr_skill_call_t *call, char *result, size_t cap);
 bool qr_skill_equal(const qr_skill_call_t *a, const qr_skill_call_t *b);
-// Returns true on success. Output is JSON, ready for encoding as a tool result.
-bool qr_skill_invoke(const qr_skill_call_t *call, bool (*light)(uint8_t, uint8_t, uint8_t),
-                     char *out, size_t cap);
+// Returns true on success. Return the Lua string directly for encoding as a tool result.
+bool qr_skill_invoke(const qr_skill_call_t *call, char *out, size_t cap);

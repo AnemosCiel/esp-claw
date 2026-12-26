@@ -1,4 +1,25 @@
-local w, err = device.weather(args.city or "")
+--[[@skill
+{
+  "desc": "查询当地或指定城市天气。city 省略或空为当地，指定时最多48字节。day 默认 today，明天用 tomorrow，两天用 both。只转述结果，失败说明原因，不编造。",
+  "params": {
+    "city": {
+      "type": "string"
+    },
+    "day": {
+      "type": "string",
+      "enum": [
+        "today",
+        "tomorrow",
+        "both"
+      ]
+    }
+  },
+  "caps": [
+    "net"
+  ]
+}
+]]
+local w, err = net.weather(args.city or "")
 if not w then
     if err == "missing_key" then
         return "请先在网页语音台配置高德 Web 服务 Key，再查询天气。"

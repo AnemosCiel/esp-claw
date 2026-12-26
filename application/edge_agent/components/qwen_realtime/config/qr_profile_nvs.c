@@ -42,7 +42,6 @@ static qr_profile_result_t store_failure(data_status_t status)
 {
     switch (status) {
     case DATA_BUSY:      return fail(QR_PROFILE_BUSY, "data_busy");
-    case DATA_RATE:      return fail(QR_PROFILE_BUSY, "data_rate");
     case DATA_EXISTS:    return fail(QR_PROFILE_CONFLICT, "data_exists");
     case DATA_INVALID:
     case DATA_LIMIT:     return fail(QR_PROFILE_INVALID, "data_invalid");

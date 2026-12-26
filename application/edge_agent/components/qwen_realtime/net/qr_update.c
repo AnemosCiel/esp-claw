@@ -10,7 +10,7 @@
     "结合人设和语境用一句话自然道别，不套模板，播完回待机，不追问、不辩解、不断电、不关灯、不声称断电。" \
     "打断续聊（等一下、暂停）、尚有请求（我要睡了给我讲个故事）、否定、转述、讨论他人或询问词义时不调用。"
 _Static_assert(QR_UPDATE_CAP == 24 * 1024 && QR_TOOLS_MAX_BYTES == 8192, "session budgets");
-_Static_assert(SKILL_REGISTRY_MAX + 5 == 19 && QR_MEMORY_COUNT == 10, "S31 allocation");
+_Static_assert(SKILL_REGISTRY_MAX + 5 == 21 && QR_MEMORY_COUNT == 10, "S31 allocation");
 
 #include <limits.h>
 #include <stdio.h>

@@ -1329,7 +1329,6 @@ static void rx_worker(void *arg)
 {
     net_t *n = arg;
     qr_wifi_ps_init();
-    qr_timer_init();
     buffers_t *b = n->buf;
     qr_cache_bind(n->cfg->voice, qr_effective_voice(n->cfg));
     bool boot = true;

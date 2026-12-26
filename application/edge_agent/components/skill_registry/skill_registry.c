@@ -10,7 +10,7 @@
 #include "data_catalog.h"
 #include "engine.h"
 
-#ifdef ESP_PLATFORM
+#include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 static portMUX_TYPE refs = portMUX_INITIALIZER_UNLOCKED;
@@ -20,17 +20,8 @@ static void *alloc_zero(size_t size)
 {
     return heap_caps_calloc(1, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
-#else
-#include <pthread.h>
-static pthread_mutex_t refs = PTHREAD_MUTEX_INITIALIZER;
-static void lock_refs(void) { pthread_mutex_lock(&refs); }
-static void unlock_refs(void) { pthread_mutex_unlock(&refs); }
-static void *alloc_zero(size_t size) { return calloc(1, size); }
-#endif
 
-_Static_assert((int)ENGINE_SOURCE_MAX == (int)DATA_CATALOG_SOURCE_MAX &&
-               SKILL_MANIFEST_MAX_BYTES == DATA_CATALOG_SKILL_MAX &&
-               SKILL_NAME_MAX == DATA_SCRIPT_MAX && SKILL_MAX_LIBS == 4,
+_Static_assert((int)ENGINE_SOURCE_MAX == DATA_CATALOG_SOURCE_MAX && (int)SKILL_NAME_MAX == DATA_SCRIPT_MAX,
                "Registration and storage budgets must agree");
 
 // An edit publishes a new immutable snapshot. Unchanged bundles are shared.
@@ -44,8 +35,7 @@ typedef struct {
 
 typedef struct {
     skill_view_t view;
-    skill_manifest_t parsed;
-    uint64_t library_revs[SKILL_MAX_LIBS];
+    skill_kind_t kind;
     unsigned refs;
     authority_t *authority;
     char bytes[];
@@ -53,15 +43,19 @@ typedef struct {
 
 struct skill_snapshot {
     unsigned refs;
-    size_t count;
-    bundle_t *items[SKILL_REGISTRY_MAX];
+    size_t count, total;
+    bundle_t *items[DATA_CATALOG_MAX]; // Enabled scripts sorted by stem, then libraries.
 };
 
+typedef struct {
+    data_catalog_entry_t files[DATA_CATALOG_MAX];
+    size_t count;
+    uint64_t rev;
+} catalog_t;
+
 static skill_snapshot_t *current;
-static skill_builtin_t defaults[SKILL_BUILTIN_MAX];
+static const skill_builtin_t *defaults;
 static size_t default_count;
-static bool fallback;
-static bool initialized;
 // Fail fast if a second control writer appears. Readers need no writer lock.
 static atomic_flag writing = ATOMIC_FLAG_INIT;
 
@@ -96,7 +90,11 @@ static void drop_bundle(bundle_t *b)
     bool retire = last && --b->authority->refs == 0;
     unlock_refs();
     if (retire) free(b->authority);
-    if (last) free(b);
+    if (last) {
+        cJSON_Delete(b->view.header.json);
+        cJSON_free(b->view.tool);
+        free(b);
+    }
 }
 
 void skill_registry_release(skill_snapshot_t *s)
@@ -106,7 +104,7 @@ void skill_registry_release(skill_snapshot_t *s)
     bool last = --s->refs == 0;
     unlock_refs();
     if (!last) return;
-    for (size_t i = 0; i < s->count; i++) drop_bundle(s->items[i]);
+    for (size_t i = 0; i < s->total; i++) drop_bundle(s->items[i]);
     free(s);
 }
 
@@ -140,83 +138,41 @@ static void publish(skill_snapshot_t *next, bundle_t *deleted)
     skill_registry_release(old);
 }
 
-static const skill_builtin_t *builtin(const char *name)
+bool skill_registry_builtin(const char *name)
 {
-    for (size_t i = 0; i < default_count; i++) {
-        if (!strcmp(name, defaults[i].name)) return &defaults[i];
-    }
-    return NULL;
-}
-
-static bundle_t *lookup(const skill_snapshot_t *s, const char *name)
-{
-    for (size_t i = 0; i < s->count; i++) {
-        if (!strcmp(s->items[i]->parsed.name, name)) return s->items[i];
-    }
-    return NULL;
-}
-
-static bool has_room(const skill_snapshot_t *s, const char *name)
-{
-    if (s->count >= SKILL_REGISTRY_MAX) return false;
-    if (builtin(name)) return true;
-    size_t users = 0;
-    for (size_t i = 0; i < s->count; i++) {
-        if (!builtin(s->items[i]->parsed.name)) users++;
-    }
-    return users < SKILL_USER_MAX;
-}
-
-static bool referenced(const skill_snapshot_t *s, const char *library)
-{
-    for (size_t i = 0; i < s->count; i++) {
-        const skill_manifest_t *m = &s->items[i]->parsed;
-        for (unsigned j = 0; j < m->lib_count; j++) {
-            if (!strcmp(m->libs[j], library)) return true;
-        }
-    }
+    for (size_t i = 0; i < default_count; ++i)
+        if (!strcmp(defaults[i].name, name)) return true;
     return false;
 }
 
-typedef struct {
-    data_catalog_entry_t files[DATA_CATALOG_MAX];
-    size_t count;
-    uint64_t rev;
-} catalog_t;
-
-static bool valid_name(const char *name, bool lowercase)
+const char *skill_snapshot_library(const skill_snapshot_t *s, const char *name, size_t *size)
 {
-    if (!name || !*name) return false;
-    size_t n = 0;
-    for (; name[n]; n++) {
-        char c = name[n];
-        if (n == SKILL_NAME_MAX ||
-            (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '_' &&
-             (lowercase || !(c >= 'A' && c <= 'Z')))) return false;
+    if (!s) return NULL;
+    for (size_t i = s->count; i < s->total; ++i) {
+        const skill_view_t *v = &s->items[i]->view;
+        if (!strcmp(v->name, name) && skill_view_live(v)) {
+            *size = v->size;
+            return v->source;
+        }
     }
-    if (n == 3 && (!strcasecmp(name, "aux") || !strcasecmp(name, "con") ||
-                   !strcasecmp(name, "prn") || !strcasecmp(name, "nul"))) return false;
-    return !(n == 4 && (!strncasecmp(name, "com", 3) || !strncasecmp(name, "lpt", 3)) &&
-             name[3] >= '0' && name[3] <= '9');
+    return NULL;
 }
 
-static const char *const prefixes[] = {"scripts/", "scripts/lib/", "skills/"};
-static const char *const suffixes[] = {".lua", "/init.lua", ".json"};
+static const char *const prefixes[] = {"scripts/", "lib/"};
 
 static void path_for(skill_kind_t kind, const char *name, char path[DATA_CATALOG_PATH])
 {
-    snprintf(path, DATA_CATALOG_PATH, "%s%s%s", prefixes[kind], name, suffixes[kind]);
+    snprintf(path, DATA_CATALOG_PATH, "%s%s.lua", prefixes[kind], name);
 }
 
 static bool get_name(skill_kind_t kind, const char *path, char name[SKILL_NAME_MAX + 1])
 {
-    size_t len = strlen(path), a = strlen(prefixes[kind]), b = strlen(suffixes[kind]);
-    if (len <= a + b || len - a - b > SKILL_NAME_MAX || strncmp(path, prefixes[kind], a) ||
-        strcmp(path + len - b, suffixes[kind])) return false;
-    size_t n = len - a - b;
-    memcpy(name, path + a, n);
-    name[n] = 0;
-    return valid_name(name, false);
+    size_t len = strlen(path), a = strlen(prefixes[kind]);
+    if (len <= a + 4 || len > a + 4 + SKILL_NAME_MAX || strncmp(path, prefixes[kind], a) ||
+        strcmp(path + len - 4, ".lua")) return false;
+    memcpy(name, path + a, len - a - 4);
+    name[len - a - 4] = 0;
+    return skill_name_valid(name);
 }
 
 static const char *status_error(data_status_t status)
@@ -232,15 +188,6 @@ static const char *load_catalog(catalog_t *catalog)
                                           &catalog->count, &catalog->rev));
 }
 
-// Check for case aliases before looking up the file on a case-insensitive FAT.
-static const data_catalog_entry_t *find_file(const catalog_t *catalog, const char *path)
-{
-    for (size_t i = 0; i < catalog->count; i++) {
-        if (!strcasecmp(path, catalog->files[i].rel)) return &catalog->files[i];
-    }
-    return NULL;
-}
-
 static void describe(skill_entry_t *entry, const char *name, const data_catalog_entry_t *file)
 {
     strcpy(entry->name, name);
@@ -253,11 +200,11 @@ const char *skill_registry_list(skill_kind_t kind, size_t cursor, uint64_t expec
                                 skill_entry_t *entries, size_t cap, size_t *count,
                                 size_t *next, uint64_t *rev)
 {
-    if ((unsigned)kind > SKILL_MANIFEST || !entries || !cap || !count || !next || !rev)
+    if ((unsigned)kind > SKILL_LIB || !entries || !cap || !count || !next || !rev)
         return "invalid_args";
     *count = *next = *rev = 0;
     if (cursor && !expected_rev) return "rev_conflict";
-    if (fallback || !data_store_ready()) return "storage_unavailable";
+    if (!data_store_ready()) return "storage_unavailable";
     catalog_t *catalog = alloc_zero(sizeof(*catalog));
     if (!catalog) return "memory";
     const char *error = load_catalog(catalog);
@@ -284,9 +231,9 @@ const char *skill_registry_list(skill_kind_t kind, size_t cursor, uint64_t expec
 const char *skill_registry_read(skill_kind_t kind, const char *name, uint64_t expected_rev,
                                 void *buf, size_t cap, skill_entry_t *info)
 {
-    if ((unsigned)kind > SKILL_MANIFEST || !info || (!buf && cap)) return "invalid_args";
-    if (!valid_name(name, false)) return "invalid_name";
-    if (fallback || !data_store_ready()) return "storage_unavailable";
+    if ((unsigned)kind > SKILL_LIB || !info || (!buf && cap)) return "invalid_args";
+    if (!skill_name_valid(name)) return "invalid_name";
+    if (!data_store_ready()) return "storage_unavailable";
     char path[DATA_CATALOG_PATH];
     path_for(kind, name, path);
     data_catalog_entry_t file;
@@ -299,336 +246,144 @@ const char *skill_registry_read(skill_kind_t kind, const char *name, uint64_t ex
     return NULL;
 }
 
-// Temporary registration workspace is never allocated on the task stack or
-// on the wake path. Each source gets a sentinel outside its byte budget.
-typedef struct {
-    catalog_t catalog;
-    data_catalog_edit_t edits[2];
-    char paths[2][DATA_CATALOG_PATH];
-    size_t count;
-    char json[SKILL_MANIFEST_MAX_BYTES + 1];
-    skill_manifest_t parsed;
-    engine_source_t sources[SKILL_MAX_LIBS + 1];
-    uint64_t library_revs[SKILL_MAX_LIBS];
-    char code[ENGINE_SOURCE_MAX + SKILL_MAX_LIBS + 1];
-} work_t;
-
-static const char *read_part(const work_t *w, skill_kind_t kind, const char *name,
-                             char *buf, size_t capacity, size_t *size, uint64_t *rev)
+static const char *insert(skill_snapshot_t *s, skill_kind_t kind, const char *name,
+                          const char *src, size_t size, bundle_t *old)
 {
-    char path[DATA_CATALOG_PATH];
-    path_for(kind, name, path);
-    const void *input = NULL;
-    const data_catalog_entry_t *file = NULL;
-    if (fallback) {
-        const skill_builtin_t *b = builtin(name);
-        if (!b || kind == SKILL_LIB) return "not_found";
-        input = kind == SKILL_SCRIPT ? b->source : b->manifest;
-        *size = strlen(input);
-    } else {
-        for (size_t i = 0; i < w->count; i++) {
-            if (strcmp(w->edits[i].rel, path)) continue;
-            if (w->edits[i].deleting) return "not_found";
-            input = w->edits[i].data;
-            *size = w->edits[i].size;
-            break;
+    skill_header_t h = {0};
+    if (kind == SKILL_SCRIPT) {
+        const char *error = skill_header_parse(src, size, &h);
+        if (error) return error;
+        if (!h.enabled) {
+            cJSON_Delete(h.json);
+            return NULL;
         }
-        if (!input) {
-            file = find_file(&w->catalog, path);
-            if (!file) return "not_found";
-            if (strcmp(file->rel, path)) return "invalid_name";
-            *size = file->size;
+    } else if (!s31_utf8(src, size)) return "invalid_source";
+
+    bundle_t *b = s->total < DATA_CATALOG_MAX ? alloc_zero(sizeof(*b) + size + 1) : NULL;
+    if (!b) {
+        cJSON_Delete(h.json);
+        return "memory";
+    }
+    b->authority = old ? old->authority : alloc_zero(sizeof(authority_t));
+    if (!b->authority) {
+        cJSON_Delete(h.json);
+        free(b);
+        return "memory";
+    }
+    lock_refs();
+    ++b->authority->refs;
+    unlock_refs();
+    b->refs = 1;
+    b->kind = kind;
+    b->view.header = h;
+    strcpy(b->view.name, name);
+    memcpy(b->bytes, src, size);
+    b->view.source = b->bytes;
+    b->view.size = size;
+    size_t pos = s->total;
+    if (kind == SKILL_SCRIPT) {
+        b->view.tool = skill_tool_json(name, h.json);
+        if (!b->view.tool) {
+            drop_bundle(b);
+            return "memory";
         }
+        pos = s->count++;
+        while (pos && strcmp(s->items[pos - 1]->view.name, name) > 0) --pos;
     }
-    if (*size > (kind == SKILL_MANIFEST ? SKILL_MANIFEST_MAX_BYTES : ENGINE_SOURCE_MAX))
-        return "entry_too_large";
-    if (*size > capacity) return "bundle_too_large";
-    if (file) {
-        data_catalog_entry_t info;
-        data_status_t status = data_catalog_read(path, file->rev, buf, *size, &info);
-        if (status != DATA_OK) return status_error(status);
-        if (info.size != *size || info.rev != file->rev || strcmp(info.rel, path))
-            return "rev_conflict";
-    } else {
-        memcpy(buf, input, *size);
-    }
-    if (rev) *rev = file ? file->rev : 0;
-    buf[*size] = 0;
+    memmove(s->items + pos + 1, s->items + pos, (s->total - pos) * sizeof(b));
+    s->items[pos] = b;
+    ++s->total;
     return NULL;
 }
 
-static bool identical(const char *str, const char *data, size_t size)
+static const char *load_files(skill_snapshot_t *s)
 {
-    return strlen(str) == size && !memcmp(str, data, size);
-}
-
-// Only a previously admitted bundle is a cache hit. Compare actual bytes,
-// including the entry, and every explicit dependency's identity and revision.
-static bool cache_hit(const work_t *w, const bundle_t *prior)
-{
-    if (!prior || prior->parsed.lib_count != w->parsed.lib_count ||
-        prior->view.size != w->sources[0].length ||
-        memcmp(prior->view.source, w->code, prior->view.size)) return false;
-    for (size_t i = 0; i < w->parsed.lib_count; i++) {
-        const engine_source_t *source = &w->sources[i + 1];
-        if (strcmp(prior->parsed.libs[i], w->parsed.libs[i]) ||
-            prior->library_revs[i] != w->library_revs[i] ||
-            prior->view.library_sizes[i] != source->length ||
-            memcmp(prior->view.libraries[i], source->data, source->length)) return false;
-    }
-    return true;
-}
-
-static bundle_t *freeze_bundle(const work_t *w, size_t bytes, bundle_t *prior)
-{
-    bundle_t *b = alloc_zero(sizeof(*b) + bytes);
-    if (!b) return NULL;
-    if (prior) {
-        b->authority = prior->authority;
-        lock_refs();
-        ++b->authority->refs;
-        unlock_refs();
-    } else {
-        b->authority = alloc_zero(sizeof(*b->authority));
-        if (!b->authority) {
-            free(b);
-            return NULL;
+    if (!data_store_volume_ready()) {
+        for (size_t i = 0; i < default_count; ++i) {
+            const char *src = defaults[i].source;
+            const char *err = insert(s, SKILL_SCRIPT, defaults[i].name, src, strlen(src), NULL);
+            if (err) return err;
         }
-        b->authority->refs = 1;
+        return NULL;
     }
-    b->refs = 1;
-    b->parsed = w->parsed;
-    memcpy(b->bytes, w->code, bytes);
-    b->view.manifest = &b->parsed;
-    b->view.source = b->bytes;
-    b->view.size = w->sources[0].length;
-    for (size_t i = 0; i < w->parsed.lib_count; i++) {
-        b->view.libraries[i] = b->bytes + (w->sources[i + 1].data - w->code);
-        b->view.library_sizes[i] = w->sources[i + 1].length;
-        b->library_revs[i] = w->library_revs[i];
+    catalog_t *cat = alloc_zero(sizeof(*cat));
+    char *src = alloc_zero(ENGINE_SOURCE_MAX);
+    const char *err = cat && src ? load_catalog(cat) : "memory";
+    for (size_t i = 0; !err && i < cat->count; ++i) {
+        const data_catalog_entry_t *file = &cat->files[i];
+        skill_kind_t kind = !strncmp(file->rel, "lib/", 4) ? SKILL_LIB : SKILL_SCRIPT;
+        char name[SKILL_NAME_MAX + 1];
+        if (!get_name(kind, file->rel, name)) continue;
+        skill_entry_t info;
+        const char *reason = skill_registry_read(kind, name, file->rev, src, ENGINE_SOURCE_MAX, &info);
+        if (!reason) reason = insert(s, kind, name, src, info.size, NULL);
+        if (reason) ESP_LOGW("skills", "skip %s: %s", name, reason);
     }
-    return b;
-}
-
-static const char *admit(work_t *w, const char *name, uint32_t epoch,
-                         bundle_t *prior, bundle_t **out)
-{
-    size_t json_len, total;
-    const char *err = read_part(w, SKILL_MANIFEST, name, w->json, SKILL_MANIFEST_MAX_BYTES,
-                                &json_len, NULL);
-    if (err) return err;
-    err = read_part(w, SKILL_SCRIPT, name, w->code, ENGINE_SOURCE_MAX, &total, NULL);
-    if (err) return err;
-    const skill_builtin_t *original = builtin(name);
-    bool trusted = original && identical(original->source, w->code, total) &&
-                   identical(original->manifest, w->json, json_len);
-    if (!skill_manifest_parse(name, w->json, json_len, trusted, &w->parsed))
-        return "invalid_manifest";
-    w->sources[0] = (engine_source_t){w->code, total};
-    for (size_t i = 0; i < w->parsed.lib_count; i++) {
-        char *dest = w->code + total + i + 1;
-        size_t length;
-        err = read_part(w, SKILL_LIB, w->parsed.libs[i], dest, ENGINE_SOURCE_MAX - total,
-                        &length, &w->library_revs[i]);
-        if (err) return err;
-        w->sources[i + 1] = (engine_source_t){dest, length};
-        total += length;
-    }
-    if (!engine_epoch_valid(epoch)) return "cancelled";
-    if (!cache_hit(w, prior)) {
-        err = engine_compile_at(epoch, w->sources, 1 + w->parsed.lib_count, NULL);
-        if (err) return err;
-    }
-    *out = freeze_bundle(w, total + 1 + w->parsed.lib_count, prior);
-    return *out ? NULL : "memory";
-}
-
-static const char *initialize(const skill_builtin_t *builtins, size_t count)
-{
-    if (initialized) return "already_initialized";
-    if (count > SKILL_BUILTIN_MAX || (count && !builtins)) return "invalid_args";
-    default_count = 0;
-    for (size_t i = 0; i < count; i++) {
-        const skill_builtin_t *b = &builtins[i];
-        if (!valid_name(b->name, true) || !b->source || !b->manifest || builtin(b->name))
-            return "invalid_args";
-        defaults[default_count++] = *b;
-    }
-    uint32_t epoch = engine_epoch();
-    // Freeze the boot decision even if startup fails. A mounted volume with
-    // faulty recovery may contain tombstones, and must never enable defaults.
-    initialized = true;
-    bool ready = data_store_ready();
-    fallback = !ready && !data_store_volume_ready();
-    if (!ready && !fallback) return "storage_unavailable";
-    work_t *w = alloc_zero(sizeof(*w));
-    skill_snapshot_t *s = new_snapshot();
-    const char *err = (!w || !s) ? "memory" : NULL;
-    if (!err && !fallback) err = load_catalog(&w->catalog);
-    if (!err) {
-        // Factory slots retain a deterministic order. On DATA, even a factory
-        // slot needs two live, valid files. A bad pair never hides its peers.
-        for (size_t i = 0; i < count + w->catalog.count; i++) {
-            char stem[SKILL_NAME_MAX + 1];
-            const char *name;
-            if (i < count) {
-                name = defaults[i].name;
-            } else {
-                if (!get_name(SKILL_MANIFEST, w->catalog.files[i - count].rel, stem) ||
-                    !valid_name(stem, true) || builtin(stem)) continue;
-                name = stem;
-            }
-            if (!has_room(s, name)) continue;
-            bundle_t *b;
-            if (!admit(w, name, epoch, NULL, &b)) s->items[s->count++] = b;
-        }
-        if (!engine_epoch_valid(epoch)) err = "cancelled";
-    }
-    free(w);
-    if (err) skill_registry_release(s);
-    else publish(s, NULL);
+    free(cat);
+    free(src);
     return err;
 }
 
 const char *skill_registry_init(const skill_builtin_t *builtins, size_t count)
 {
-    if (atomic_flag_test_and_set(&writing)) return "busy";
-    const char *err = initialize(builtins, count);
-    atomic_flag_clear(&writing);
+    defaults = builtins;
+    default_count = count;
+    skill_snapshot_t *next = new_snapshot();
+    if (!next) return "memory";
+    const char *err = load_files(next);
+    if (err) skill_registry_release(next);
+    else publish(next, NULL);
     return err;
-}
-
-static const char *stage_edits(work_t *w, const skill_edit_t *edits, size_t count)
-{
-    for (size_t i = 0; i < count; i++) {
-        const skill_edit_t *e = &edits[i];
-        if ((unsigned)e->kind > SKILL_MANIFEST) return "invalid_args";
-        if (!valid_name(e->name, true)) return "invalid_name";
-        if (!strncmp(e->name, "espclaw_", 8)) return "reserved";
-        if (e->deleting) {
-            if (e->data || e->size) return "invalid_args";
-            if (!e->expected_rev) return "rev_conflict";
-        } else {
-            if (e->size > (e->kind == SKILL_MANIFEST ? SKILL_MANIFEST_MAX_BYTES : ENGINE_SOURCE_MAX))
-                return "entry_too_large";
-            if (!e->data || !e->size)
-                return e->kind == SKILL_MANIFEST ? "invalid_manifest" : "invalid_source";
-        }
-        path_for(e->kind, e->name, w->paths[i]);
-        const data_catalog_entry_t *file = find_file(&w->catalog, w->paths[i]);
-        if (file && strcmp(w->paths[i], file->rel)) return "invalid_name";
-        if ((file ? file->rev : 0) != e->expected_rev) return "rev_conflict";
-        w->edits[i] = (data_catalog_edit_t){
-            w->paths[i], e->data, e->size, e->expected_rev, e->deleting
-        };
-    }
-    if (count == 2 && (edits[0].kind == SKILL_LIB || edits[1].kind == SKILL_LIB ||
-        edits[0].kind == edits[1].kind || strcmp(edits[0].name, edits[1].name) ||
-        edits[0].deleting != edits[1].deleting)) return "invalid_args";
-    w->count = count;
-    return NULL;
-}
-
-// Construct the entire replacement before PREPARE. There is no allocation
-// between a successful store commit and publication of the new generation.
-static skill_snapshot_t *replace(bundle_t *prior, bundle_t *replacement)
-{
-    skill_snapshot_t *s = new_snapshot();
-    if (!s) return NULL;
-    for (size_t i = 0; i < current->count; i++) {
-        bundle_t *b = current->items[i];
-        if (b == prior) {
-            if (replacement) s->items[s->count++] = replacement;
-        } else {
-            lock_refs();
-            ++b->refs;
-            unlock_refs();
-            s->items[s->count++] = b;
-        }
-    }
-    if (!prior && replacement) s->items[s->count++] = replacement;
-    return s;
 }
 
 static bool commit_allowed(void *ctx)
 {
-    return engine_epoch_valid(*(const uint32_t *)ctx);
+    return engine_epoch_valid(*(uint32_t *)ctx);
 }
 
-static const char *mutate(work_t *w, const skill_edit_t *edits, size_t count,
-                          uint32_t epoch, uint64_t *new_rev)
+// Prepare the immutable replacement before PREPARE. Publication cannot fail after the write.
+static const char *mutate(const skill_edit_t *edit, uint32_t epoch, uint64_t *new_rev)
 {
-    const char *err = load_catalog(&w->catalog);
-    if (!err) err = stage_edits(w, edits, count);
-    if (err) return err;
-    const char *name = edits[0].name;
-    bool deleting = edits[0].deleting;
-    bool is_lib = edits[0].kind == SKILL_LIB;
-    bool paired = count == 2 || edits[0].kind == SKILL_MANIFEST;
-    if (is_lib && referenced(current, name)) return "library_in_use";
-    if (!paired && !is_lib) {
+    if (!engine_epoch_valid(epoch)) return "stopped";
+    if (!edit->deleting) {
+        engine_source_t src = {edit->data, edit->size};
+        const char *error = engine_compile_at(epoch, &src, 1, NULL);
+        if (error) return error;
+    }
+    skill_snapshot_t *next = new_snapshot();
+    if (!next) return "memory";
+    bundle_t *old = NULL;
+    for (size_t i = 0; i < current->total; ++i) {
+        bundle_t *b = current->items[i];
+        if (b->kind == edit->kind && !strcmp(b->view.name, edit->name)) {
+            old = b;
+            continue;
+        }
+        lock_refs();
+        ++b->refs;
+        unlock_refs();
+        next->items[next->total++] = b;
+        if (b->kind == SKILL_SCRIPT) ++next->count;
+    }
+    const char *err = edit->deleting ? NULL :
+        insert(next, edit->kind, edit->name, edit->data, edit->size, old);
+    if (!err) {
         char path[DATA_CATALOG_PATH];
-        path_for(SKILL_MANIFEST, name, path);
-        const data_catalog_entry_t *manifest = find_file(&w->catalog, path);
-        if (manifest && strcmp(path, manifest->rel)) return "invalid_name";
-        if (!manifest) {
-            // Enumeration may omit corrupt legacy files. Do not silently
-            // detach such a manifest or sign over its entry point.
-            data_catalog_entry_t info;
-            data_status_t rc = data_catalog_read(path, 0, NULL, 0, &info);
-            if (rc != DATA_NOT_FOUND) return rc == DATA_OK ? "rev_conflict" : status_error(rc);
-        }
-        paired = manifest != NULL;
-        if (paired && (deleting || !edits[0].expected_rev)) return "paired_revision_required";
+        path_for(edit->kind, edit->name, path);
+        data_catalog_edit_t change = {path, edit->data, edit->size, edit->expected_rev, edit->deleting};
+        err = status_error(data_catalog_apply(&change, commit_allowed, &epoch, new_rev));
     }
-    bundle_t *prior = is_lib ? NULL : lookup(current, name);
-    // A published pair cannot become a standalone script behind this writer.
-    if (prior && !paired) return "rev_conflict";
-    bundle_t *replacement = NULL;
-    if (!engine_epoch_valid(epoch)) return "cancelled";
-    if (!deleting) {
-        if (paired) {
-            if (!prior && !has_room(current, name)) return "skill_limit";
-            err = admit(w, name, epoch, prior, &replacement);
-        } else {
-            const engine_source_t source = {edits[0].data, edits[0].size};
-            err = engine_compile_at(epoch, &source, 1, NULL);
-        }
-        if (err) return err;
-    }
-    skill_snapshot_t *next = NULL;
-    if (prior || replacement) {
-        next = replace(prior, replacement);
-        if (!next) {
-            if (replacement) drop_bundle(replacement);
-            return "memory";
-        }
-    }
-    if (!commit_allowed(&epoch)) err = "cancelled";
-    else err = status_error(data_catalog_apply(w->edits, count, commit_allowed, &epoch, new_rev));
-    if (next) {
-        // After PREPARE a failed store may finish the deletion in recovery.
-        // Retire the name conservatively when durability is uncertain.
-        if (!err || (deleting && !data_store_ready())) publish(next, deleting ? prior : NULL);
-        else skill_registry_release(next);
-    }
+    if (err) skill_registry_release(next);
+    else publish(next, edit->deleting ? old : NULL);
     return err;
 }
 
-const char *skill_registry_apply(const skill_edit_t *edits, size_t count,
-                                 uint32_t epoch, uint64_t *new_rev)
+const char *skill_registry_apply(const skill_edit_t *edit, uint32_t epoch, uint64_t *new_rev)
 {
-    if (!edits || !count || count > 2 || !new_rev) return "invalid_args";
-    *new_rev = 0;
+    if (!edit || (unsigned)edit->kind > SKILL_LIB || !skill_name_valid(edit->name))
+        return "invalid_name";
     if (atomic_flag_test_and_set(&writing)) return "busy";
-    const char *err;
-    if (!current || fallback || !data_store_ready()) err = "storage_unavailable";
-    else if (!engine_epoch_valid(epoch)) err = "cancelled";
-    else {
-        work_t *w = alloc_zero(sizeof(*w));
-        err = w ? mutate(w, edits, count, epoch, new_rev) : "memory";
-        free(w);
-    }
+    const char *error = current && data_store_ready() ? mutate(edit, epoch, new_rev) : "storage_unavailable";
     atomic_flag_clear(&writing);
-    return err;
+    return error;
 }

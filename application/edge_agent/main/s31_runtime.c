@@ -11,9 +11,7 @@
 #include "qr_output.h"
 #include "qr_script_store.h"
 #include "realtime_control_platform.h"
-#if S31_WAVE3
 #include "skill_registry.h"
-#endif
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
@@ -68,32 +66,6 @@ static bool submit_kv(const engine_kv_request_t *req)
                           req->value, req->length, engine_kv_complete);
 }
 
-#if S31_WAVE3 && defined(ESP_PLATFORM)
-static void registry_worker(void *done)
-{
-    qr_skills_registry_init();
-    xSemaphoreGive((SemaphoreHandle_t)done);
-    vTaskSuspend(NULL);
-}
-
-static void load_registry(void)
-{
-    // Keep the 20 KiB internal main stack out of Lua compilation. Pin this
-    // higher priority worker to the boot core and reap it from main, avoiding
-    // the extra cleanup task allocated by a self-deleting WithCaps task.
-    StaticSemaphore_t storage;
-    SemaphoreHandle_t done = xSemaphoreCreateBinaryStatic(&storage);
-    TaskHandle_t worker;
-    if (!done || xTaskCreatePinnedToCoreWithCaps(registry_worker, "skill_boot", 40960, done,
-            3, &worker, xPortGetCoreID(), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        ESP_LOGW(TAG, "No skill boot worker, continuing without skills");
-        return;
-    }
-    xSemaphoreTake(done, portMAX_DELAY);
-    vTaskDeleteWithCaps(worker);
-}
-#endif
-
 void s31_runtime_init(void)
 {
     if (data_store_start() == DATA_OK) {
@@ -109,23 +81,15 @@ void s31_runtime_init(void)
         .safe_outputs = qr_light_safe_off, .kv_submit = submit_kv,
     });
     if (!initialized) ESP_LOGE(TAG, "Engine unavailable, script execution disabled");
-#if S31_WAVE3
-    // The registry chooses firmware fallback when DATA is unavailable.
-#ifdef ESP_PLATFORM
-    if (initialized) load_registry();
-#else
     if (initialized) qr_skills_registry_init();
-#endif
-#endif
 }
 
 static const char *admit(uint32_t epoch, unsigned lane, const char *script, bool configure)
 {
     if (!engine_epoch_valid(epoch)) return "stopped";
     if (!seeded || !data_store_ready()) return "storage_unavailable";
-    // Factory names are reserved for writes, but may be read and run.
     const char *name_error = qr_script_check_name(script);
-    if (name_error && strcmp(name_error, "reserved")) return name_error;
+    if (name_error) return name_error;
 #ifdef ESP_PLATFORM
     char *src = heap_caps_malloc(ENGINE_SOURCE_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 #else
@@ -133,18 +97,11 @@ static const char *admit(uint32_t epoch, unsigned lane, const char *script, bool
 #endif
     if (!src) return "memory";
     size_t size = 0;
-#if S31_WAVE3
     // The catalog verifies both file integrity and the exact stored spelling.
     // A case alias on FAT must not select a different KV namespace.
     skill_entry_t entry;
     const char *error = skill_registry_read(SKILL_SCRIPT, script, 0, src, ENGINE_SOURCE_MAX, &entry);
     if (!error) size = entry.size;
-#else
-    char path[sizeof("scripts/.lua") + ENGINE_SCRIPT_MAX];
-    snprintf(path, sizeof(path), "scripts/%s.lua", script);
-    data_status_t status = data_read(path, src, ENGINE_SOURCE_MAX, &size);
-    const char *error = status == DATA_OK ? NULL : data_status_name(status);
-#endif
     if (!error) {
         const engine_source_t input = {.data = src, .length = size};
         error = engine_compile_at(epoch, &input, 1, NULL);
