@@ -180,7 +180,7 @@ static int wait_response(lua_State *L, int status, lua_KContext token)
         if (ctx->mode == CLAW_FLEET) return lua_yieldk(L, 0, token, wait_response);
         vTaskDelay(1);
     }
-    ctx->network_us += esp_timer_get_time() - r->start;
+    ctx->io_us += esp_timer_get_time() - r->start;
     int n;
     if (!claw_lua_current(ctx)) n = failure(L, "cancelled");
     else if (!remaining(r) || !atomic_load(&r->done)) n = failure(L, "timeout");

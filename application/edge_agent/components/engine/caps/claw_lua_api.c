@@ -171,7 +171,7 @@ static int submit_kv(lua_State *L, bool write, bool deleting)
         uint64_t start = e_now_us();
         bool ok = write ? data_kv_set(0, ctx->script, key, value, length) == DATA_OK
                         : data_kv_get(0, ctx->script, key, buf, sizeof(buf), &length) == DATA_OK;
-        ctx->network_us += e_now_us() - start;
+        ctx->io_us += e_now_us() - start;
         if (!ok) goto reject;
         if (write) lua_pushboolean(L, 1);
         else lua_pushlstring(L, buf, length);
@@ -235,7 +235,7 @@ void e_caps_open(lua_State *L)
     const char *err = skill_header_parse(lane->source, lane->length, &header);
     if (err) luaL_error(L, "%s", err);
     lane->api = (claw_lua_context_t){
-        .mode = CLAW_FLEET, .script = lane->status.script, .epoch = lane->epoch,
+        .mode = CLAW_FLEET, .lane = lane - e_service.lanes, .script = lane->status.script, .epoch = lane->epoch,
         .grants = header.grants, .ctx = lane, .current = fleet_current,
     };
     cJSON_Delete(header.json);

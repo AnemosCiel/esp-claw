@@ -69,9 +69,9 @@ static bool current(void *ctx)
 static const char *interrupted(run_t *r)
 {
     int64_t now = esp_timer_get_time();
-    // network_us includes blocking KV and filesystem calls. Only the wall limit charges I/O.
+    // Blocking I/O counts against the wall deadline, not the Lua CPU budget.
     if (r->steps >= INSTRUCTIONS || now >= r->api.deadline_us ||
-        now - r->start - r->api.network_us >= SCRIPT_US) return "budget";
+        now - r->start - r->api.io_us >= SCRIPT_US) return "budget";
     return claw_lua_current(&r->api) ? NULL : "cancelled";
 }
 
@@ -111,10 +111,10 @@ const char *qr_lua_run(const qr_lua_input_t *in, qr_lua_result_t *out)
     memset(out, 0, sizeof(*out));
     run_t r = {.input = in, .result = out, .start = esp_timer_get_time()};
     r.api = (claw_lua_context_t){
-        .mode = CLAW_VOICE, .script = in->name, .epoch = in->epoch, .grants = in->grants,
+        .mode = CLAW_VOICE, .lane = -1, .script = in->name, .epoch = in->epoch, .grants = in->grants,
         .ctx = &r, .current = current, .library = library, .log = capture,
         .deadline_us = r.start + ((in->grants & CLAW_NET) ? NET_US :
-                                  (in->grants & (CLAW_KV | CLAW_FS)) ? STORAGE_US : SCRIPT_US),
+                                  (in->grants & (CLAW_KV | CLAW_FS | CLAW_HARDWARE)) ? STORAGE_US : SCRIPT_US),
     };
     if (!engine_arena_open(&r.arena, HEAP)) return "memory";
     lua_State *L = lua_newstate(allocate, &r);
@@ -132,6 +132,7 @@ const char *qr_lua_run(const qr_lua_input_t *in, qr_lua_result_t *out)
     if (!r.error && status != LUA_OK) {
         const char *reason = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
         r.error = status == LUA_ERRMEM ? "memory" : "runtime";
+        if (strstr(reason, "pin_busy")) r.error = "pin_busy";
         if (strstr(reason, "pin_denied")) r.error = "pin_denied";
         if (strstr(reason, "library_cycle")) r.error = "library_cycle";
     }

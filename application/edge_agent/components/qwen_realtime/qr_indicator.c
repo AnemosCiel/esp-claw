@@ -167,8 +167,7 @@ bool qr_light_safe_off(void)
     bool safe = !led.unsafe;
     led.blackout = !safe;
     publish(rejected);
-    qr_gpio_safe_off();
-    return safe;
+    return qr_gpio_safe_off() && safe;
 }
 
 bool qr_light_set(uint8_t red, uint8_t green, uint8_t blue)

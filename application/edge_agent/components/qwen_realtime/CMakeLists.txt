@@ -6,6 +6,7 @@ if(CMAKE_BUILD_EARLY_EXPANSION OR CONFIG_QWEN_REALTIME)
         PRIV_INCLUDE_DIRS "." "audio" "net" "../../boards/espressif/esp32_s31_coreboard1"
         PRIV_REQUIRES nvs_flash esp_timer esp_event esp_netif esp_wifi mbedtls tcp_transport
                       esp_driver_i2c esp_driver_i2s esp_driver_gpio esp_driver_ledc esp_driver_rmt esp_board_manager
+                      esp_adc esp_hal_ana_conv esp_driver_spi esp_driver_uart esp_driver_pcnt esp_driver_twai
                       board_profile engine data_store s31_json
     )
 else()
@@ -18,7 +19,8 @@ if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
         target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/lua/scripts/${skill}.lua" TEXT)
     endforeach()
     target_sources(${COMPONENT_LIB} PRIVATE "lua/qr_lua.c" "lua/qr_skills.c" "lua/qr_script_store.c"
-                   "lua/qr_weather.c" "lua/qr_modules.c" "lua/qr_lua_net.c" "lua/qr_lua_io.c")
+                   "lua/qr_weather.c" "lua/qr_modules.c" "lua/qr_lua_net.c" "lua/qr_lua_io.c"
+                   "lua/claw_pin_mgr.c" "lua/qr_lua_pins.c" "lua/qr_lua_bus.c" "lua/qr_lua_signal.c")
     target_link_libraries(${COMPONENT_LIB} PRIVATE idf::skill_registry idf::esp_http_client)
     target_include_directories(${COMPONENT_LIB} PRIVATE "lua" "../../../../components/claw_modules/claw_core/include")
     # Keep the existing OTA layout. ESP-SR's default model partition is not used.

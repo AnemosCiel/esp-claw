@@ -8,11 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "board_profile.h"
 #include "claw_paths.h"
-#include "driver/gpio.h"
-#include "driver/ledc.h"
-#include "engine.h"
 #include "esp_timer.h"
 #include "lua.h"
 #include "lauxlib.h"
@@ -142,7 +138,7 @@ static int timed_fs(lua_State *L, lua_CFunction op)
 {
     int64_t start = esp_timer_get_time();
     int results = op(L);
-    claw_lua_context(L)->network_us += esp_timer_get_time() - start;
+    claw_lua_context(L)->io_us += esp_timer_get_time() - start;
     return results;
 }
 
@@ -155,129 +151,6 @@ int qr_open_fs(lua_State *L)
 {
     static const luaL_Reg f[] = {{"read", timed_read}, {"write", timed_write}, {"delete", timed_delete},
                                  {"list", timed_list}, {NULL, NULL}};
-    luaL_newlib(L, f);
-    return 1;
-}
-
-// One timer/channel per user pad. The engine serializes all output changes
-// and calls safe_off after draining the active writer on an emergency stop.
-enum { FIRST_PIN = 4, PIN_COUNT = 2 };
-_Static_assert(PIN_COUNT <= SOC_LEDC_TIMER_NUM && PIN_COUNT <= SOC_LEDC_CHANNEL_NUM, "PWM channels");
-_Static_assert(BOARD_GPIO_USER_MASK == (3ULL << FIRST_PIN), "update PWM pin mapping");
-static bool claimed[PIN_COUNT], pwm[PIN_COUNT];
-
-static int user_pin(lua_State *L)
-{
-    int valid;
-    lua_Integer pin = lua_tointegerx(L, 1, &valid);
-    if (!valid || pin < 0 || pin >= SOC_GPIO_PIN_COUNT || !board_gpio_user_allowed(pin))
-        return luaL_error(L, "pin_denied");
-    return pin;
-}
-
-static void begin(lua_State *L, int pin)
-{
-    claw_lua_context_t *ctx = claw_lua_context(L);
-    if (!claw_lua_current(ctx) || !engine_output_begin(ctx->epoch)) luaL_error(L, "output_busy");
-    claimed[pin - FIRST_PIN] = true;
-}
-
-static int finish(lua_State *L, esp_err_t rc)
-{
-    engine_output_end();
-    if (rc != ESP_OK) return failure(L, "gpio_failed");
-    lua_pushboolean(L, 1);
-    return 1;
-}
-
-static void stop_pwm(int i)
-{
-    if (pwm[i]) {
-        ledc_stop(LEDC_LOW_SPEED_MODE, i, 0);
-        pwm[i] = false;
-        gpio_reset_pin(FIRST_PIN + i);
-    }
-}
-
-void qr_gpio_safe_off(void)
-{
-    for (int i = 0; i < PIN_COUNT; ++i) {
-        if (!claimed[i]) continue;
-        stop_pwm(i);
-        gpio_reset_pin(FIRST_PIN + i);
-        claimed[i] = false;
-    }
-}
-
-static int pin_mode(lua_State *L)
-{
-    static const char *const modes[] = {"in", "out", "in_pullup", "in_pulldown", NULL};
-    int pin = user_pin(L);
-    int mode = luaL_checkoption(L, 2, NULL, modes);
-    gpio_config_t cfg = {
-        .pin_bit_mask = 1ULL << pin, .mode = mode == 1 ? GPIO_MODE_INPUT_OUTPUT : GPIO_MODE_INPUT,
-        .pull_up_en = mode == 2, .pull_down_en = mode == 3,
-    };
-    begin(L, pin);
-    stop_pwm(pin - FIRST_PIN);
-    return finish(L, gpio_config(&cfg));
-}
-
-static int pin_read(lua_State *L)
-{
-    lua_pushinteger(L, gpio_get_level(user_pin(L)));
-    return 1;
-}
-
-static int pin_write(lua_State *L)
-{
-    int pin = user_pin(L);
-    lua_Integer level = lua_isboolean(L, 2) ? lua_toboolean(L, 2) : luaL_checkinteger(L, 2);
-    luaL_argcheck(L, level == 0 || level == 1, 2, "invalid_level");
-    begin(L, pin);
-    return finish(L, gpio_set_level(pin, level));
-}
-
-static int pwm_set(lua_State *L)
-{
-    int pin = user_pin(L), i = pin - FIRST_PIN;
-    lua_Integer freq = luaL_checkinteger(L, 2);
-    lua_Number duty = luaL_checknumber(L, 3);
-    luaL_argcheck(L, freq > 0 && freq <= UINT32_MAX, 2, "invalid_freq");
-    luaL_argcheck(L, duty >= 0 && duty <= 100, 3, "invalid_duty");
-    ledc_timer_config_t timer = {
-        .speed_mode = LEDC_LOW_SPEED_MODE, .timer_num = i, .freq_hz = freq,
-        .duty_resolution = LEDC_TIMER_10_BIT, .clk_cfg = LEDC_AUTO_CLK,
-    };
-    ledc_channel_config_t channel = {
-        .gpio_num = pin, .speed_mode = LEDC_LOW_SPEED_MODE, .channel = i,
-        .timer_sel = i, .duty = (uint32_t)(duty * 1024 / 100),
-    };
-    begin(L, pin);
-    esp_err_t rc = ledc_timer_config(&timer);
-    if (rc == ESP_OK) rc = ledc_channel_config(&channel);
-    if (rc == ESP_OK) pwm[i] = true;
-    return finish(L, rc);
-}
-
-static int pwm_stop(lua_State *L)
-{
-    int pin = user_pin(L);
-    begin(L, pin);
-    stop_pwm(pin - FIRST_PIN);
-    return finish(L, ESP_OK);
-}
-
-int qr_open_gpio(lua_State *L)
-{
-    static const luaL_Reg f[] = {{"mode", pin_mode}, {"read", pin_read}, {"write", pin_write}, {NULL, NULL}};
-    luaL_newlib(L, f);
-    return 1;
-}
-
-int qr_open_pwm(lua_State *L)
-{
-    static const luaL_Reg f[] = {{"set", pwm_set}, {"stop", pwm_stop}, {NULL, NULL}};
     luaL_newlib(L, f);
     return 1;
 }

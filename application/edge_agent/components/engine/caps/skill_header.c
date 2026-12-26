@@ -7,7 +7,10 @@
 
 #include "engine.h"
 
-const char *const claw_cap_names[] = {"led", "audio", "timer", "kv", "net", "fs", "gpio"};
+const char *const claw_cap_names[] = {
+    "led", "audio", "timer", "kv", "net", "fs", "gpio", "pwm", "adc",
+    "i2c", "spi", "uart", "rmt", "pcnt", "can"
+};
 
 bool skill_name_valid(const char *name)
 {
@@ -78,6 +81,7 @@ const char *skill_header_parse(const char *src, size_t size, skill_header_t *out
     *out = (skill_header_t){0};
     if (!size || size > ENGINE_SOURCE_MAX || !s31_utf8(src, size)) return "invalid_source";
     const char *p = src + skill_skip_bom(src, size), *end = src + size;
+    out->grants = CLAW_HARDWARE; // Plain main scripts only. Libraries inherit the caller VM.
     static const char marker[] = "--[[@skill";
     for (;;) {
         while (p < end && strchr(" \r\n\t\v\f", *p)) ++p;
@@ -91,6 +95,7 @@ const char *skill_header_parse(const char *src, size_t size, skill_header_t *out
         }
         while (p < end && *p != '\r' && *p != '\n') ++p;
     }
+    out->grants = 0;
     p += sizeof(marker) - 1;
     const char *close = p;
     while (end - close >= 2 && (close[0] != ']' || close[1] != ']')) ++close;

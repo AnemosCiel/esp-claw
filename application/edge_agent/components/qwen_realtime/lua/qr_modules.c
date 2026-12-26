@@ -271,10 +271,19 @@ void qr_modules_register(void)
         {"timer", CLAW_TIMER, CLAW_BOTH, open_timer},
         {"net", CLAW_NET, CLAW_BOTH, qr_open_net},
         {"fs", CLAW_FS, CLAW_BOTH, qr_open_fs},
+        {"pin", 0, CLAW_BOTH, qr_open_pin},
         {"gpio", CLAW_GPIO, CLAW_BOTH, qr_open_gpio},
-        {"pwm", CLAW_GPIO, CLAW_BOTH, qr_open_pwm},
+        {"pwm", CLAW_PWM, CLAW_BOTH, qr_open_pwm},
+        {"adc", CLAW_ADC, CLAW_BOTH, qr_open_adc},
+        {"i2c", CLAW_I2C, CLAW_BOTH, qr_open_i2c},
+        {"spi", CLAW_SPI, CLAW_BOTH, qr_open_spi},
+        {"uart", CLAW_UART, CLAW_BOTH, qr_open_uart},
+        {"rmt", CLAW_RMT, CLAW_BOTH, qr_open_rmt},
+        {"pcnt", CLAW_PCNT, CLAW_BOTH, qr_open_pcnt},
+        {"can", CLAW_CAN, CLAW_BOTH, qr_open_can},
     };
     qr_timer_init();
+    qr_pins_init();
     claw_lua_register_core();
     if (!claw_lua_register(modules, sizeof(modules) / sizeof(*modules))) abort();
 }

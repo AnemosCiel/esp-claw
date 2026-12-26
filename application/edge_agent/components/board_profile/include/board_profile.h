@@ -23,25 +23,27 @@
 #define BOARD_RGB_GPIO 60
 #define BOARD_RGB_RESOLUTION_HZ 10000000
 
-// CoreBoard-1: only the two unclaimed general-purpose pads. Keep the rest
-// reserved, including strap/JTAG, SPI flash/PSRAM, USB 33/34, UART0 58/59,
-// audio 50..57 and the status RGB. Do not infer availability from GPIO count.
-#define BOARD_GPIO_USER_MASK ((1ULL << 4) | (1ULL << 5))
-#define BOARD_GPIO_RESERVED_MASK (0xFULL | (~0ULL << 6))
+// CoreBoard-1 J2. BOOT is separately admitted for plain input only.
+#define BOARD_GPIO_BOOT 61
+#define BOARD_GPIO_USER_MASK (0x1FULL | (0x3FULL << 20) | (0x3FULL << 35) | (0xFFULL << 42))
+// RGMII 5..19, memory/USB 26..34 and 41, audio 50..57, UART0 58/59, RGB 60.
+#define BOARD_GPIO_RESERVED_MASK ((0x7FFFULL << 5) | (0x1FFULL << 26) | (1ULL << 41) | (0x7FFULL << 50))
 #define BOARD_GPIO_OWNED_MASK ((1ULL << BOARD_I2C_SDA) | (1ULL << BOARD_I2C_SCL) | \
     (1ULL << BOARD_I2S_MCLK) | (1ULL << BOARD_I2S_BCLK) | (1ULL << BOARD_I2S_WS) | \
     (1ULL << BOARD_I2S_DOUT) | (1ULL << BOARD_I2S_DIN) | (1ULL << BOARD_PA_GPIO) | (1ULL << BOARD_RGB_GPIO))
+#define BOARD_GPIO_LOCKED_MASK (BOARD_GPIO_RESERVED_MASK | BOARD_GPIO_OWNED_MASK | (1ULL << BOARD_GPIO_BOOT))
 #ifdef __cplusplus
-static_assert((BOARD_GPIO_USER_MASK & (BOARD_GPIO_RESERVED_MASK | BOARD_GPIO_OWNED_MASK |
-              ~SOC_GPIO_VALID_OUTPUT_GPIO_MASK)) == 0, "reserved GPIO in user set");
+static_assert((BOARD_GPIO_USER_MASK & (BOARD_GPIO_LOCKED_MASK | ~SOC_GPIO_VALID_OUTPUT_GPIO_MASK)) == 0,
+              "reserved GPIO in J2 set");
 #else
-_Static_assert((BOARD_GPIO_USER_MASK & (BOARD_GPIO_RESERVED_MASK | BOARD_GPIO_OWNED_MASK |
-               ~SOC_GPIO_VALID_OUTPUT_GPIO_MASK)) == 0, "reserved GPIO in user set");
+_Static_assert((BOARD_GPIO_USER_MASK & (BOARD_GPIO_LOCKED_MASK | ~SOC_GPIO_VALID_OUTPUT_GPIO_MASK)) == 0,
+               "reserved GPIO in J2 set");
 #endif
 
 static inline bool board_gpio_user_allowed(int pin)
 {
-    return pin >= 0 && pin < SOC_GPIO_PIN_COUNT && (BOARD_GPIO_USER_MASK & (1ULL << pin));
+    return pin >= 0 && pin < SOC_GPIO_PIN_COUNT &&
+           (BOARD_GPIO_USER_MASK & ~BOARD_GPIO_LOCKED_MASK & (1ULL << pin));
 }
 
 typedef enum {

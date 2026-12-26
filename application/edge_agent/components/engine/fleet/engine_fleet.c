@@ -190,10 +190,10 @@ static void service_lane(e_lane_t *lane)
                              lane->wake_us ? ENGINE_SLEEPING : ENGINE_RUNNING;
     }
     e_unlock();
-    if (rc == LUA_ERRRUN && lua_type(lane->vm, -1) == LUA_TSTRING &&
-        strstr(lua_tostring(lane->vm, -1), "pin_denied")) {
-        retire(lane, "pin_denied");
-        return;
+    if (rc == LUA_ERRRUN && lua_type(lane->vm, -1) == LUA_TSTRING) {
+        const char *msg = lua_tostring(lane->vm, -1);
+        if (strstr(msg, "pin_denied")) return retire(lane, "pin_denied");
+        if (strstr(msg, "pin_busy")) return retire(lane, "pin_busy");
     }
     if (done) retire(lane, rc == LUA_OK || rc == LUA_YIELD ? NULL :
                           rc == LUA_ERRMEM ? "memory" : "runtime");
