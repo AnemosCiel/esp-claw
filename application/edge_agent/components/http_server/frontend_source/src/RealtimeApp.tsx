@@ -3,6 +3,7 @@ import './pages/QwenPage.css';
 import './pages/QwenRealtime.css';
 import { Banner } from './components/ui/Banner';
 import { currentLocale, t } from './i18n';
+import { RhodesSkillsView } from './pages/realtime/RhodesSkillsView';
 import { RhodesTasksView } from './pages/realtime/RhodesTasksView';
 import { RhodesVoiceView } from './pages/realtime/RhodesVoiceView';
 import { RhodesWifiView } from './pages/realtime/RhodesWifiView';
@@ -10,7 +11,7 @@ import { appStatus, configGeneration, deviceConnected } from './state/config';
 import { useDeviceSession } from './state/deviceSession';
 import { confirmTabSwitch } from './state/dirty';
 
-type ConsoleRoute = 'wifi' | 'tasks' | 'voice' | 'persona';
+type ConsoleRoute = 'wifi' | 'tasks' | 'voice' | 'persona' | 'skills';
 
 function parseRoute(hash: string): ConsoleRoute {
   switch (hash) {
@@ -21,6 +22,8 @@ function parseRoute(hash: string): ConsoleRoute {
       return 'voice';
     case '#persona':
       return 'persona';
+    case '#skills':
+      return 'skills';
     case '#wifi':
     default:
       return 'wifi';
@@ -32,6 +35,7 @@ export default function RealtimeApp() {
   const zh = () => currentLocale() === 'zh-cn';
   const [route, setRoute] = createSignal<ConsoleRoute>(parseRoute(window.location.hash));
   const [personaMeta, setPersonaMeta] = createSignal<{ revision: string; active: number }>();
+  const [skillCount, setSkillCount] = createSignal<number | null>(null);
 
   const syncHash = () => {
     const target = parseRoute(window.location.hash);
@@ -65,9 +69,13 @@ export default function RealtimeApp() {
           ? zh()
             ? 'S31 · 任务监控控制台'
             : 'S31 · Task Monitor'
-          : r === 'persona'
-            ? t('qwenPersonaTitle')
-            : t('qwenConsole');
+          : r === 'skills'
+            ? zh()
+              ? 'S31 · 技能脚本工坊'
+              : 'S31 · Lua Skill Studio'
+            : r === 'persona'
+              ? t('qwenPersonaTitle')
+              : t('qwenConsole');
   });
 
   const isReadonly = () => !!appStatus()?.readonly_reason;
@@ -171,6 +179,26 @@ export default function RealtimeApp() {
                 {voiceBadge()}
               </span>
             </a>
+
+            <a
+              href="#skills"
+              class="rh-sb-item"
+              classList={{ 'rh-sb-active': route() === 'skills' }}
+              aria-current={route() === 'skills' ? 'page' : undefined}
+            >
+              <svg class="rh-sb-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <polyline points="8 7 3 12 8 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                <polyline points="16 7 21 12 16 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                <line x1="14" y1="5" x2="10" y2="19" stroke="#E1B84B" stroke-width="1.8" stroke-linecap="round" />
+              </svg>
+              <div class="rh-sb-copy">
+                <strong>{zh() ? '技能脚本工坊' : 'Skill Studio'}</strong>
+                <span>{zh() ? '单文件 Lua · 试跑 · 热更新' : 'Lua @skill · Run · Hot'}</span>
+              </div>
+              <span class="rh-sb-badge rh-sb-badge-cyan">
+                {skillCount() !== null ? `${skillCount()} AI` : 'LUA'}
+              </span>
+            </a>
           </div>
 
           <div class="rh-sb-foot" aria-hidden="true">
@@ -242,6 +270,9 @@ export default function RealtimeApp() {
                           void handleRestartRequest({ reloadOnSuccess: true, wifiChange })
                         }
                       />
+                    </Match>
+                    <Match when={route() === 'skills'}>
+                      <RhodesSkillsView onCountChange={setSkillCount} />
                     </Match>
                   </Switch>
                 </Show>

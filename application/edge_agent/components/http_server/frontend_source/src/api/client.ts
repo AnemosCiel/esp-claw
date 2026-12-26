@@ -282,10 +282,110 @@ export function fetchStatus(signal?: AbortSignal) {
   return request<StatusInfo>('/api/status', { signal }, 'Failed to load status');
 }
 
-function qwenEndpoint(path: '/api/qwen-realtime' | '/api/qwen-wifi' | '/api/qwen-wifi/scan' | '/api/qwen/profile' | '/api/qwen/volume' | '/api/qwen/test-connection' = '/api/qwen-realtime') {
+function qwenEndpoint(
+  path:
+    | '/api/qwen-realtime'
+    | '/api/qwen-wifi'
+    | '/api/qwen-wifi/scan'
+    | '/api/qwen/profile'
+    | '/api/qwen/volume'
+    | '/api/qwen/test-connection'
+    | '/api/qwen/skills'
+    | '/api/qwen/skill'
+    | '/api/qwen/skill/run' = '/api/qwen-realtime',
+) {
   if (window.location.protocol !== 'https:') throw new Error('Qwen settings require HTTPS');
   // Resolve against the device origin, independent of the page's base URL.
   return window.location.origin + path;
+}
+
+export type QwenSkillKind = 'script' | 'lib';
+
+export type QwenSkillMeta = {
+  kind: QwenSkillKind;
+  name: string;
+  size: number;
+  builtin?: boolean;
+  exposed: boolean;
+  enabled: boolean;
+  desc: string;
+  caps: string[];
+  params: Record<string, { type?: string; desc?: string; enum?: string[]; min?: number; max?: number }>;
+  required: string[];
+  error?: string;
+};
+
+export type QwenSkillListResponse = {
+  caps: string[];
+  items: QwenSkillMeta[];
+};
+
+export type QwenSkillDetail = Omit<QwenSkillMeta, 'size'> & {
+  source: string;
+  size?: number;
+};
+
+export type QwenSkillRunResult = {
+  ok: boolean;
+  result: string;
+  error: string;
+  elapsed_ms: number;
+  peak_bytes: number;
+  logs: string[];
+};
+
+export function fetchQwenSkills() {
+  return request<QwenSkillListResponse>(
+    qwenEndpoint('/api/qwen/skills'),
+    { signal: AbortSignal.timeout(10000), redirect: 'error', cache: 'no-store' },
+    'Failed to load Lua skills',
+  );
+}
+
+export function fetchQwenSkill(kind: QwenSkillKind, name: string) {
+  const qs = new URLSearchParams({ kind, name }).toString();
+  return request<QwenSkillDetail>(
+    qwenEndpoint('/api/qwen/skill') + '?' + qs,
+    { signal: AbortSignal.timeout(10000), redirect: 'error', cache: 'no-store' },
+    'Failed to load Lua source',
+  );
+}
+
+export function saveQwenSkill(kind: QwenSkillKind, name: string, source: string) {
+  return request<QwenSkillMeta & { ok: boolean; wake_pending?: boolean }>(
+    qwenEndpoint('/api/qwen/skill'),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, name, source }),
+      signal: AbortSignal.timeout(10000),
+      redirect: 'error',
+    },
+    'Failed to save Lua skill',
+  );
+}
+
+export function deleteQwenSkill(kind: QwenSkillKind, name: string) {
+  const qs = new URLSearchParams({ kind, name }).toString();
+  return request<{ ok: boolean; deleted: boolean }>(
+    qwenEndpoint('/api/qwen/skill') + '?' + qs,
+    { method: 'DELETE', signal: AbortSignal.timeout(10000), redirect: 'error' },
+    'Failed to delete Lua file',
+  );
+}
+
+export function runQwenSkill(name: string, args: Record<string, unknown>, source?: string) {
+  return request<QwenSkillRunResult>(
+    qwenEndpoint('/api/qwen/skill/run'),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(source !== undefined ? { name, args, source } : { name, args }),
+      signal: AbortSignal.timeout(15000),
+      redirect: 'error',
+    },
+    'Failed to run Lua skill',
+  );
 }
 
 // Never send a saved key mask or pass an untrusted response to the shared error renderer.
