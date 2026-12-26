@@ -24,7 +24,7 @@ def idf_root():
 
 
 def payload():
-    files = {f"scripts/{p.name}": p.read_bytes() for p in (LUA / "scripts").glob("*.lua")}
+    files = {p.name: p.read_bytes() for p in (LUA / "scripts").glob("*.lua")}
     files.update({"state/j0.bin": bytes(SECTOR), "state/j1.bin": bytes(SECTOR), "state/seed.ok": b"SEED1\n"})
     return files
 

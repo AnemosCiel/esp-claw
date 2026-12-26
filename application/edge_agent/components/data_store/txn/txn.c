@@ -87,8 +87,8 @@ bool ds_public_path(const char *rel)
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
            !strcmp(rel, "profile/volume.json") ||
 #endif
-           matches(rel, "scripts/", ".lua") ||
-           matches(rel, "lib/", ".lua");
+           matches(rel, "", ".lua") ||
+           matches(rel, "Library/", ".lua");
 }
 
 // Internal KV domain names hex-encode every byte, including case. A FAT
@@ -160,7 +160,7 @@ static data_status_t inspect(const paths_t *paths, image_t *image)
 
 data_status_t ds_read(const char *rel, void *buf, size_t cap, size_t *len)
 {
-    if (ds_catalog_path(rel)) DS_TRY(ds_catalog_check(rel, false));
+    if (ds_catalog_path(rel)) DS_TRY(ds_catalog_check(rel));
     paths_t paths;
     DS_TRY(paths_for(rel, &paths, false));
     if (ds_type(paths.backup) != DS_ABSENT) return ds_fault("unexpected_backup");
@@ -190,8 +190,18 @@ static bool valid_edit(const edit_t *edit)
     return edit->next.kind == LIVE || edit->previous.kind == LIVE;
 }
 
-static bool valid_journal(const journal_t *journal)
+// The journal index stores stems, but a pending edit also carries its old
+// path. Translate it only after the page CRC has passed, before replay.
+static bool valid_journal(journal_t *journal)
 {
+    char *rel = journal->edit.rel;
+    if (!memchr(rel, 0, sizeof(journal->edit.rel))) return false;
+    if (matches(rel, "scripts/", ".lua")) {
+        memmove(rel, rel + 8, strlen(rel + 8) + 1);
+    } else if (matches(rel, "lib/", ".lua")) {
+        memmove(rel + 8, rel + 4, strlen(rel + 4) + 1);
+        memcpy(rel, "Library/", 8);
+    }
     return valid_edit(&journal->edit) && ds_catalog_valid(&journal->index);
 }
 
@@ -364,7 +374,7 @@ static data_status_t prepare_member(const batch_t *batch,
     edit_t *edit = &journal->edit;
     bool catalog = ds_catalog_path(rel);
     bool deleting = item->deleting;
-    if (catalog && !batch->request) DS_TRY(ds_catalog_check(rel, false));
+    if (catalog && !batch->request) DS_TRY(ds_catalog_check(rel));
     DS_TRY(paths_for(rel, paths, !deleting));
     if (ds_type(paths->backup) != DS_ABSENT) return ds_fault("unexpected_backup");
     edit->seq = last_seq + 1;
@@ -634,8 +644,29 @@ static data_status_t recover_slots(slot_t *pair)
     return finish(chosen, committed);
 }
 
+// Move transaction siblings too, so a reset halfway through migration can
+// resume before journal replay. Never overwrite an existing destination.
+static data_status_t migrate_lua(const char *leaf, void *ctx)
+{
+    if (!matches(leaf, "", ".lua") && !matches(leaf, "", ".lua.del") &&
+        !matches(leaf, "", ".lua.new") && !matches(leaf, "", ".lua.bak")) return DATA_OK;
+    const char *dir = ctx;
+    char rel[DS_NAME_CAP], from[DS_PATH_CAP], to[DS_PATH_CAP];
+    strcpy(rel, dir);
+    strcat(rel, "/");
+    strcat(rel, leaf);
+    DS_TRY(ds_path(rel, from, false));
+    if (ds_type(from) != DS_REGULAR) return DATA_OK;
+    strcpy(rel, !strcmp(dir, "lib") ? "Library/" : "");
+    strcat(rel, leaf);
+    DS_TRY(ds_path(rel, to, true));
+    return ds_type(to) == DS_ABSENT ? ds_move(from, to) : DATA_OK;
+}
+
 data_status_t ds_recover(void)
 {
+    DS_TRY(ds_visit("scripts", migrate_lua, "scripts"));
+    DS_TRY(ds_visit("lib", migrate_lua, "lib"));
     last_seq = 0;
     have_baseline = false;
     known_flags = 0;

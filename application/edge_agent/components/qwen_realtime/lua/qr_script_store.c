@@ -35,7 +35,7 @@ const char *qr_script_seed(void)
         size_t size = strlen(src);
         uint32_t version = esp_rom_crc32_le(0, (const uint8_t *)src, size);
         char path[DATA_CATALOG_PATH];
-        snprintf(path, sizeof(path), "scripts/%s.lua", defaults[i].name);
+        snprintf(path, sizeof(path), "%s.lua", defaults[i].name);
         data_catalog_entry_t live = {0};
         rc = data_catalog_read(path, 0, NULL, 0, &live);
         if (rc != DATA_NOT_FOUND && rc != DATA_OK) return data_status_name(rc);

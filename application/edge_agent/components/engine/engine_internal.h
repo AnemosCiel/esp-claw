@@ -7,9 +7,9 @@
 #include "engine_arena.h"
 #include "lua.h"
 
-_Static_assert(LUA_VERSION_RELEASE_NUM == 50501 && LUA_32BITS == 1 &&
+_Static_assert(LUA_VERSION_RELEASE_NUM == 50409 && LUA_32BITS == 1 &&
                sizeof(lua_Integer) == 4 && sizeof(lua_Number) == 4,
-               "engine requires Lua 5.5.1 with 32-bit integer and float");
+               "engine requires Lua 5.4.9 with 32-bit integer and float");
 
 typedef enum { E_SAFETY, E_VOICE, E_FLEET, E_WORKERS } e_worker_t;
 

@@ -34,7 +34,7 @@ typedef struct {
 bool ds_catalog_path(const char *rel);
 void ds_catalog_compact(ds_catalog_index_t *index);
 bool ds_catalog_valid(const ds_catalog_index_t *index);
-data_status_t ds_catalog_check(const char *rel, bool writing);
+data_status_t ds_catalog_check(const char *rel);
 data_status_t ds_catalog_change(ds_catalog_index_t *index, const char *rel,
                                 ds_sum_t sum, bool deleting, uint64_t revision);
 data_status_t ds_catalog_run(ds_catalog_query_t *query, void *bytes, size_t cap);

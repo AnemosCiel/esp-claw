@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "engine.h"
+#include "luac_store.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "qr_lua.h"
@@ -25,7 +26,11 @@ static cJSON *metadata(skill_kind_t kind, const char *name, const char *source, 
     cJSON *out = cJSON_CreateObject();
     skill_header_t header = {0};
     const char *err = kind == SKILL_SCRIPT ? skill_header_parse(source, size, &header) : NULL;
-    cJSON_AddStringToObject(out, "kind", kind == SKILL_SCRIPT ? "script" : "lib");
+    size_t bytes;
+    bool cached = luac_load(kind, name, luac_source_crc(source, size), NULL, 0, &bytes);
+    cJSON_AddNumberToObject(out, "bytecode_bytes", bytes);
+    cJSON_AddBoolToObject(out, "bytecode_ok", cached);
+    cJSON_AddStringToObject(out, "kind", kind == SKILL_SCRIPT ? "root" : "lib");
     cJSON_AddStringToObject(out, "name", name);
     cJSON_AddNumberToObject(out, "size", size);
     cJSON_AddBoolToObject(out, "builtin", kind == SKILL_SCRIPT && skill_registry_builtin(name));
@@ -78,6 +83,15 @@ static esp_err_t skills_list(httpd_req_t *req)
     return http_server_send_json_response(req, out);
 }
 
+static bool parse_kind(const char *type, skill_kind_t *kind)
+{
+    if (!type) return false;
+    if (!strcmp(type, "root") || !strcmp(type, "script")) *kind = SKILL_SCRIPT;
+    else if (!strcmp(type, "lib")) *kind = SKILL_LIB;
+    else return false;
+    return true;
+}
+
 static esp_err_t skill_file(httpd_req_t *req)
 {
     char query[96], kind_buf[8], name_buf[SKILL_NAME_MAX + 1];
@@ -96,12 +110,12 @@ static esp_err_t skill_file(httpd_req_t *req)
         type = kind_buf;
         name = name_buf;
     }
-    if (!type || (strcmp(type, "script") && strcmp(type, "lib")) || !skill_name_valid(name) ||
+    skill_kind_t kind;
+    if (!parse_kind(type, &kind) || !skill_name_valid(name) ||
         (body && (!src || !*src || strlen(src) > ENGINE_SOURCE_MAX))) {
         cJSON_Delete(body);
         return failed(req, "invalid_args");
     }
-    skill_kind_t kind = !strcmp(type, "lib") ? SKILL_LIB : SKILL_SCRIPT;
     skill_entry_t file = {0};
     char *buf = req->method == HTTP_GET ? source_buffer() : NULL;
     if (req->method == HTTP_GET && !buf) return failed(req, "memory");
@@ -134,6 +148,9 @@ static esp_err_t skill_file(httpd_req_t *req)
 static const char *trial(cJSON *body, qr_lua_result_t *result)
 {
     const char *name = cJSON_GetStringValue(field(body, "name"));
+    skill_kind_t kind = SKILL_SCRIPT;
+    cJSON *type = field(body, "kind");
+    if (type && !parse_kind(cJSON_GetStringValue(type), &kind)) return "invalid_args";
     cJSON *args = field(body, "args"), *draft = field(body, "source");
     if (!skill_name_valid(name) || (draft && !cJSON_IsString(draft))) return "invalid_args";
     if (!args) args = cJSON_AddObjectToObject(body, "args");
@@ -147,7 +164,7 @@ static const char *trial(cJSON *body, qr_lua_result_t *result)
         buf = source_buffer();
         if (!buf) return "memory";
         skill_entry_t file;
-        const char *err = skill_registry_read(SKILL_SCRIPT, name, 0, buf, ENGINE_SOURCE_MAX, &file);
+        const char *err = skill_registry_read(kind, name, 0, buf, ENGINE_SOURCE_MAX, &file);
         if (err) {
             free(buf);
             return err;
@@ -156,13 +173,13 @@ static const char *trial(cJSON *body, qr_lua_result_t *result)
         source = buf;
         size = file.size;
     }
-    skill_header_t header;
-    const char *err = skill_header_parse(source, size, &header);
+    skill_header_t header = {0};
+    const char *err = kind == SKILL_SCRIPT ? skill_header_parse(source, size, &header) : NULL;
     if (!err && !skill_args_valid(header.json, args)) err = "invalid_args";
     if (!err) {
         skill_snapshot_t *snapshot = skill_registry_acquire();
         qr_lua_input_t input = {
-            .name = name, .source = source, .size = size, .grants = header.grants,
+            .kind = kind, .name = name, .source = source, .size = size, .grants = header.grants,
             .args = args, .snapshot = snapshot, .epoch = engine_epoch(),
         };
         err = qr_lua_run(&input, result);

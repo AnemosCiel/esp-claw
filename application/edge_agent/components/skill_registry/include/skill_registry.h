@@ -12,7 +12,6 @@ extern "C" {
 #endif
 
 enum { SKILL_NAME_MAX = 32, SKILL_REGISTRY_MAX = 16 };
-typedef enum { SKILL_SCRIPT, SKILL_LIB } skill_kind_t;
 
 typedef struct {
     char name[33];

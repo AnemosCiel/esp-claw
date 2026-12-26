@@ -9,6 +9,7 @@
 
 #include "data_catalog.h"
 #include "engine.h"
+#include "luac_store.h"
 
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -158,7 +159,7 @@ const char *skill_snapshot_library(const skill_snapshot_t *s, const char *name, 
     return NULL;
 }
 
-static const char *const prefixes[] = {"scripts/", "lib/"};
+static const char *const prefixes[] = {"", "Library/"};
 
 static void path_for(skill_kind_t kind, const char *name, char path[DATA_CATALOG_PATH])
 {
@@ -296,8 +297,26 @@ static const char *insert(skill_snapshot_t *s, skill_kind_t kind, const char *na
     return NULL;
 }
 
+// A reset after a DATA deletion may have left a stale cache entry.
+static void forget_deleted(const catalog_t *cat)
+{
+    luac_info_t *items = alloc_zero(LUAC_SLOTS * sizeof(*items));
+    if (!items) return;
+    size_t n = luac_list(items, LUAC_SLOTS);
+    for (size_t i = 0; i < n; ++i) {
+        char path[DATA_CATALOG_PATH];
+        path_for(items[i].kind, items[i].name, path);
+        size_t j = 0;
+        while (j < cat->count && strcmp(path, cat->files[j].rel)) ++j;
+        if (j == cat->count && !luac_delete(items[i].kind, items[i].name))
+            ESP_LOGW("skills", "cannot discard stale bytecode: %s", path);
+    }
+    free(items);
+}
+
 static const char *load_files(skill_snapshot_t *s)
 {
+    bool cache = luac_store_init();
     if (!data_store_volume_ready()) {
         for (size_t i = 0; i < default_count; ++i) {
             const char *src = defaults[i].source;
@@ -309,13 +328,19 @@ static const char *load_files(skill_snapshot_t *s)
     catalog_t *cat = alloc_zero(sizeof(*cat));
     char *src = alloc_zero(ENGINE_SOURCE_MAX);
     const char *err = cat && src ? load_catalog(cat) : "memory";
+    if (!err && cache) forget_deleted(cat);
     for (size_t i = 0; !err && i < cat->count; ++i) {
         const data_catalog_entry_t *file = &cat->files[i];
-        skill_kind_t kind = !strncmp(file->rel, "lib/", 4) ? SKILL_LIB : SKILL_SCRIPT;
+        skill_kind_t kind = !strncmp(file->rel, "Library/", 8) ? SKILL_LIB : SKILL_SCRIPT;
         char name[SKILL_NAME_MAX + 1];
         if (!get_name(kind, file->rel, name)) continue;
         skill_entry_t info;
         const char *reason = skill_registry_read(kind, name, file->rev, src, ENGINE_SOURCE_MAX, &info);
+        size_t bytes;
+        if (!reason && cache && !luac_load(kind, name, info.crc32, NULL, 0, &bytes)) {
+            const char *error = luac_compile_and_store(kind, name, src, info.size, &bytes);
+            if (error) ESP_LOGW("skills", "bytecode %s: %s", file->rel, error);
+        }
         if (!reason) reason = insert(s, kind, name, src, info.size, NULL);
         if (reason) ESP_LOGW("skills", "skip %s: %s", name, reason);
     }
@@ -345,13 +370,16 @@ static bool commit_allowed(void *ctx)
 static const char *mutate(const skill_edit_t *edit, uint32_t epoch, uint64_t *new_rev)
 {
     if (!engine_epoch_valid(epoch)) return "stopped";
-    if (!edit->deleting) {
-        engine_source_t src = {edit->data, edit->size};
-        const char *error = engine_compile_at(epoch, &src, 1, NULL);
-        if (error) return error;
-    }
     skill_snapshot_t *next = new_snapshot();
     if (!next) return "memory";
+    luac_chunk_t chunk = {0};
+    if (!edit->deleting) {
+        const char *error = luac_prepare(epoch, edit->data, edit->size, &chunk);
+        if (error) {
+            skill_registry_release(next);
+            return error;
+        }
+    }
     bundle_t *old = NULL;
     for (size_t i = 0; i < current->total; ++i) {
         bundle_t *b = current->items[i];
@@ -374,7 +402,14 @@ static const char *mutate(const skill_edit_t *edit, uint32_t epoch, uint64_t *ne
         err = status_error(data_catalog_apply(&change, commit_allowed, &epoch, new_rev));
     }
     if (err) skill_registry_release(next);
-    else publish(next, edit->deleting ? old : NULL);
+    else {
+        publish(next, edit->deleting ? old : NULL);
+        const char *cache_error = edit->deleting ?
+            (luac_delete(edit->kind, edit->name) ? NULL : "bytecode_io") :
+            luac_store(edit->kind, edit->name, &chunk);
+        if (cache_error) ESP_LOGW("skills", "bytecode %s: %s", edit->name, cache_error);
+    }
+    free(chunk.data);
     return err;
 }
 

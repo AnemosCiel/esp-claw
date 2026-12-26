@@ -8,6 +8,7 @@
 #include "skill_header.h"
 #include "lua.h"
 #include "lauxlib.h"
+#include "luac_store.h"
 
 static char libraries;
 
@@ -45,28 +46,31 @@ int claw_lua_require(lua_State *L)
 
     const claw_lua_context_t *ctx = claw_lua_context(L);
     if (!claw_lua_current(ctx)) return luaL_error(L, "cancelled");
-    const char *src;
+    int status;
     if (ctx->library) {
-        src = ctx->library(ctx->ctx, name, &n);
+        const char *src = ctx->library(ctx->ctx, name, &n);
         if (!src) return luaL_error(L, "library_not_found");
+        status = luac_load_chunk(L, SKILL_LIB, name, src, n);
     } else {
         char path[DATA_CATALOG_PATH];
-        snprintf(path, sizeof(path), "lib/%s.lua", name);
+        snprintf(path, sizeof(path), "Library/%s.lua", name);
         data_catalog_entry_t entry;
         if (data_catalog_read(path, 0, NULL, 0, &entry) != DATA_OK)
             return luaL_error(L, "library_not_found");
-        char *buf = lua_newuserdatauv(L, entry.size, 0);
-        if (data_catalog_read(path, entry.rev, buf, entry.size, &entry) != DATA_OK)
-            return luaL_error(L, "library_read");
-        src = buf;
-        n = entry.size;
+        status = luac_load_binary(L, SKILL_LIB, name, entry.crc32);
+        if (status == LUAC_MISS) {
+            char *buf = lua_newuserdatauv(L, entry.size, 0);
+            if (data_catalog_read(path, entry.rev, buf, entry.size, &entry) != DATA_OK)
+                return luaL_error(L, "library_read");
+            size_t bom = skill_skip_bom(buf, entry.size);
+            status = luaL_loadbufferx(L, buf + bom, entry.size - bom, name, "t");
+            lua_remove(L, 3);
+        }
     }
-    size_t bom = skill_skip_bom(src, n);
-    if (luaL_loadbufferx(L, src + bom, n - bom, name, "t") != LUA_OK) return lua_error(L);
-    if (!ctx->library) lua_remove(L, 3);
+    if (status != LUA_OK) return lua_error(L);
     lua_pushlightuserdata(L, &libraries);
     lua_setfield(L, 2, name);
-    int status = lua_pcallk(L, 0, 1, 0, 0, finish_require);
+    status = lua_pcallk(L, 0, 1, 0, 0, finish_require);
     return finish_require(L, status, 0);
 }
 

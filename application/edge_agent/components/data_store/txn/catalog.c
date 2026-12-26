@@ -10,7 +10,7 @@ enum { SCRIPT = 1, LIBRARY = 4 };
 
 _Static_assert(sizeof(ds_catalog_row_t) == 48, "fixed journal row size");
 _Static_assert(DATA_FILE_MAX <= UINT16_MAX, "catalog length field too small");
-_Static_assert(DATA_CATALOG_PATH >= sizeof("scripts/.lua") + DATA_SCRIPT_MAX,
+_Static_assert(DATA_CATALOG_PATH >= sizeof("Library/.lua") + DATA_SCRIPT_MAX,
                "public paths must fit an entry");
 
 bool ds_catalog_path(const char *rel)
@@ -21,8 +21,8 @@ bool ds_catalog_path(const char *rel)
 // Called only after the full relative path has passed the public grammar.
 static unsigned key(const char *rel, char *stem)
 {
-    bool library = !strncmp(rel, "lib/", 4);
-    const char *start = rel + (library ? 4 : 8);
+    bool library = !strncmp(rel, "Library/", 8);
+    const char *start = rel + (library ? 8 : 0);
     size_t n = strcspn(start, ".");
     memcpy(stem, start, n);
     stem[n] = 0;
@@ -113,9 +113,8 @@ static data_status_t match_part(const char *name, void *ctx)
     return DATA_OK;
 }
 
-data_status_t ds_catalog_check(const char *rel, bool writing)
+data_status_t ds_catalog_check(const char *rel)
 {
-    if (writing && strpbrk(rel, "ABCDEFGHIJKLMNOPQRSTUVWXYZ")) return DATA_INVALID;
     char dir[DATA_CATALOG_PATH] = {0}, parts[DATA_CATALOG_PATH];
     strcpy(parts, rel);
     char *part = parts;
@@ -184,10 +183,10 @@ static data_status_t collect(const char *name, void *ctx)
 {
     scan_t *scan = ctx;
     data_catalog_entry_t file = {0};
-    const char *format = scan->kind == LIBRARY ? "lib/%s" : "scripts/%s";
+    const char *format = scan->kind == LIBRARY ? "Library/%s" : "%s";
     int n = snprintf(file.rel, sizeof(file.rel), format, name);
     if (n <= 0 || (size_t)n >= sizeof(file.rel) || !ds_catalog_path(file.rel)) return DATA_OK;
-    if (scan->kind == LIBRARY && ds_catalog_check(file.rel, false) != DATA_OK) return DATA_OK;
+    if (scan->kind == LIBRARY && ds_catalog_check(file.rel) != DATA_OK) return DATA_OK;
     // A bad legacy file does not invalidate unrelated programs. A direct
     // read still reports its error and a create cannot overwrite it.
     if (metadata(&file) != DATA_OK) return DATA_OK;
@@ -197,22 +196,12 @@ static data_status_t collect(const char *name, void *ctx)
     return DATA_OK;
 }
 
-static data_status_t scan_directory(scan_t *scan, const char *rel, unsigned kind)
-{
-    char path[DS_PATH_CAP];
-    DS_TRY(ds_path(rel, path, false));
-    ds_type_t type = ds_type(path);
-    if (type == DS_BAD) return DATA_IO;
-    if (type != DS_DIRECTORY) return DATA_OK;
-    scan->kind = kind;
-    DS_TRY(ds_visit(rel, collect, scan));
-    return DATA_OK;
-}
-
 static data_status_t enumerate(scan_t *scan)
 {
-    DS_TRY(scan_directory(scan, "scripts", SCRIPT));
-    return scan_directory(scan, "lib", LIBRARY);
+    scan->kind = SCRIPT;
+    DS_TRY(ds_visit("", collect, scan));
+    scan->kind = LIBRARY;
+    return ds_visit("Library", collect, scan);
 }
 
 static int compare_entries(const void *a, const void *b)
@@ -223,7 +212,7 @@ static int compare_entries(const void *a, const void *b)
 static data_status_t read_entry(ds_catalog_query_t *q, void *bytes, size_t cap)
 {
     data_catalog_entry_t *entry = &q->file;
-    DS_TRY(ds_catalog_check(entry->rel, false));
+    DS_TRY(ds_catalog_check(entry->rel));
     DS_TRY(metadata(entry));
     if (q->rev && q->rev != entry->rev) return DATA_CONFLICT;
     if (!cap) return DATA_OK;
@@ -249,7 +238,7 @@ data_status_t ds_catalog_run(ds_catalog_query_t *q, void *bytes, size_t cap)
     if (q->op == CAT_READ) return read_entry(q, bytes, cap);
 
     const data_catalog_edit_t *edit = &q->edit;
-    DS_TRY(ds_catalog_check(edit->rel, true));
+    DS_TRY(ds_catalog_check(edit->rel));
     data_status_t rc = metadata(&q->file);
     if (rc != DATA_OK && rc != DATA_NOT_FOUND) return rc;
     if (edit->deleting && rc == DATA_NOT_FOUND) return DATA_NOT_FOUND;

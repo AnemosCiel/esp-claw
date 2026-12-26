@@ -608,8 +608,8 @@ def offline_command(data_root, command, stem=None, source=None):
         raise ValueError("use a DATA path without parent traversal")
     for parent in reversed(data.parents):
         directory(parent)
-    scripts = directory(child(directory(data), "scripts"))
-    libraries = directory(child(data, "lib"))
+    scripts = directory(data)
+    libraries = directory(child(data, "Library"))
     for path in BUILTINS.glob("*.lua"):
         publish(scripts, Path(path.name), path.read_bytes(), seed=True)
     if command != "list":
@@ -747,7 +747,7 @@ def _usb(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--data-root", type=Path, help="offline DATA directory (contains scripts/)")
+    target.add_argument("--data-root", type=Path, help="offline DATA directory (root scripts and Library/)")
     target.add_argument("--port", "--usb", help="physical USB Serial/JTAG port, e.g. COM12")
     parser.add_argument("--timeout", type=float, default=6, help="seconds per exchange")
     parser.add_argument("--device-code", help="require this device.info code before issuing USB commands")

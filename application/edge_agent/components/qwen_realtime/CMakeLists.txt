@@ -14,7 +14,6 @@ endif()
 
 if(CONFIG_QWEN_REALTIME AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     idf_build_get_property(python PYTHON)
-    # The component manifest supplies espressif/lua and its public ABI flags.
     foreach(skill device_status light_scene local_time local_weather timer_alarm wake_guard)
         target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_SOURCE_DIR}/lua/scripts/${skill}.lua" TEXT)
     endforeach()

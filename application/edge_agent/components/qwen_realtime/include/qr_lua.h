@@ -13,6 +13,7 @@ typedef struct qr_skill_access {
 } qr_skill_access_t;
 
 typedef struct {
+    skill_kind_t kind;
     const char *name, *source;
     size_t size;
     unsigned grants;

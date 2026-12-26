@@ -102,10 +102,6 @@ static const char *admit(uint32_t epoch, unsigned lane, const char *script, bool
     skill_entry_t entry;
     const char *error = skill_registry_read(SKILL_SCRIPT, script, 0, src, ENGINE_SOURCE_MAX, &entry);
     if (!error) size = entry.size;
-    if (!error) {
-        const engine_source_t input = {.data = src, .length = size};
-        error = engine_compile_at(epoch, &input, 1, NULL);
-    }
     // Role and KV namespace come from the physical instance number. Neither
     // script text nor a voice-tool argument can select another domain.
     if (!error && configure) {

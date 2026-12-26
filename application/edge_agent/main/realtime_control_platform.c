@@ -38,7 +38,7 @@ const char *s31_seed_defaults(void)
 {
     scripts[0] = 0;
     if (!data_store_ready()) return "storage_unavailable";
-    if (claw_paths_join(CLAW_PATH_DATA, "scripts", scripts, sizeof(scripts)) != ESP_OK) {
+    if (claw_paths_join(CLAW_PATH_DATA, "", scripts, sizeof(scripts)) != ESP_OK) {
         scripts[0] = 0;
         return "storage_path_failed";
     }

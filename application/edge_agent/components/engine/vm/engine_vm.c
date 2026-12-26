@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "engine_internal.h"
-#include "skill_header.h"
+#include "luac_store.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -80,25 +80,22 @@ static const char *load_source(lua_State *L, reader_t *reader)
     return status == LUA_OK ? NULL : "syntax";
 }
 
-const char *engine_compile(const engine_source_t *sources, size_t count,
-                           engine_compile_stats_t *stats)
+static int dump_chunk(lua_State *L, const void *bytes, size_t size, void *ctx)
 {
-    return engine_compile_at(engine_epoch(), sources, count, stats);
+    (void)L;
+    luac_chunk_t *chunk = ctx;
+    if (size > LUAC_MAX_BYTES - chunk->size) return 1;
+    if (size) memcpy(chunk->data + chunk->size, bytes, size);
+    chunk->size += size;
+    return 0;
 }
 
-const char *engine_compile_at(uint32_t epoch, const engine_source_t *sources, size_t count,
-                              engine_compile_stats_t *stats)
+const char *luac_prepare(uint32_t epoch, const char *src, size_t len, luac_chunk_t *chunk)
 {
-    if (stats) *stats = (engine_compile_stats_t){0};
+    *chunk = (luac_chunk_t){0};
     if (!engine_epoch_valid(epoch)) return "stopped";
-    if (!sources || !count || count > 5) return "invalid_source";
-    size_t total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        size_t n = sources[i].length;
-        if (n > ENGINE_SOURCE_MAX - total) return "entry_too_large";
-        if (!sources[i].data || !n || memchr(sources[i].data, 0, n)) return "invalid_source";
-        total += n;
-    }
+    if (len > ENGINE_SOURCE_MAX) return "entry_too_large";
+    if (!src || !len || memchr(src, 0, len)) return "invalid_source";
     e_lock();
     bool admit = engine_epoch_valid(epoch) && !e_service.compiling;
     if (admit) e_service.compiling = true;
@@ -108,27 +105,30 @@ const char *engine_compile_at(uint32_t epoch, const engine_source_t *sources, si
     uint64_t start = e_now_us();
     e_heap_t heap = {.limit = ENGINE_COMPILE_BYTES};
     lua_State *L = engine_arena_open(&heap.arena, heap.limit) ?
-                   lua_newstate(allocate, &heap, (unsigned)start) : NULL;
+                   lua_newstate(allocate, &heap) : NULL;
     const char *err = L ? NULL : "compile_memory";
-    // Keep every compiled closure live: count entry and libraries together.
-    for (size_t i = 0; !err && i < count; ++i) {
-        reader_t reader = {
-            .data = sources[i].data, .remaining = sources[i].length,
-            .deadline = start + ENGINE_COMPILE_US, .epoch = epoch,
-        };
-        err = load_source(L, &reader);
+    reader_t reader = {
+        .data = src, .remaining = len, .deadline = start + ENGINE_COMPILE_US, .epoch = epoch,
+    };
+    if (!err) err = load_source(L, &reader);
+    if (!err && luac_available()) {
+        chunk->src_crc32 = luac_source_crc(src, len);
+        chunk->data = heap_caps_malloc(LUAC_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!chunk->data) err = "compile_memory";
+        else if (lua_dump(L, dump_chunk, chunk, 0)) err = "bytecode_too_large";
     }
     if (L) lua_close(L);
     engine_arena_close(&heap.arena);
     uint64_t elapsed = e_now_us() - start;
-    if (stats) *stats = (engine_compile_stats_t){
-        .peak_bytes = heap.peak, .elapsed_us = elapsed, .epoch = epoch
-    };
     e_lock();
     if (!engine_epoch_valid(epoch)) err = "cancelled";
     else if (elapsed >= ENGINE_COMPILE_US) err = "compile_timeout";
     e_service.compiling = false;
     e_unlock();
+    if (err) {
+        free(chunk->data);
+        chunk->data = NULL;
+    }
     return err;
 }
 
@@ -149,19 +149,24 @@ static void slice(lua_State *L, lua_Debug *ar)
 
 const char *e_vm_open(e_lane_t *lane)
 {
-    uint64_t start = e_now_us();
     lane->heap.used = lane->heap.peak = lane->length;
-    lane->vm = lua_newstate(allocate, &lane->heap, (unsigned)start);
+    lane->vm = lua_newstate(allocate, &lane->heap);
     if (!lane->vm) return "memory";
     lua_pushcfunction(lane->vm, setup);
     int status = lua_pcall(lane->vm, 0, 0, 0);
     if (status != LUA_OK) return status == LUA_ERRMEM ? "memory" : "setup";
-    reader_t reader = {
-        .data = lane->source, .remaining = lane->length,
-        .deadline = start + ENGINE_COMPILE_US, .epoch = lane->epoch, .lane = lane,
-    };
-    const char *err = load_source(lane->vm, &reader);
-    if (err) return err;
+    if (e_cancelled(lane)) return "cancelled";
+    status = luac_load_binary(lane->vm, SKILL_SCRIPT, lane->status.script,
+                              luac_source_crc(lane->source, lane->length));
+    if (status == LUAC_MISS) {
+        reader_t reader = {
+            .data = lane->source, .remaining = lane->length,
+            .deadline = e_now_us() + ENGINE_COMPILE_US, .epoch = lane->epoch, .lane = lane,
+        };
+        const char *err = load_source(lane->vm, &reader);
+        if (err) return err;
+    } else if (status != LUA_OK) return status == LUA_ERRMEM ? "memory" : "syntax";
+    if (e_cancelled(lane)) return "cancelled";
     engine_arena_free(&lane->heap.arena, lane->source);
     lane->source = NULL;
     e_pool_change(lane->length, 0);

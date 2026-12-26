@@ -15,9 +15,6 @@ project(edge_agent VERSION 0.1.0)
 # The voice-only application is self-contained. Keep the existing partition
 # table for upgrades, but never include either legacy filesystem in flash_args.
 if(CONFIG_QWEN_REALTIME_ONLY)
-    # Bound parser recursion on the 32 KiB Fleet, voice and admission stacks.
-    idf_component_get_property(s31_lua espressif__lua COMPONENT_LIB)
-    target_compile_definitions(${s31_lua} PRIVATE LUAI_MAXCCALLS=32)
     return()
 endif()
 

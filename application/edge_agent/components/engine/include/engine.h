@@ -46,17 +46,6 @@ typedef struct {
 } engine_lane_status_t;
 
 typedef struct {
-    const char *data;
-    size_t length;
-} engine_source_t;
-
-typedef struct {
-    size_t peak_bytes;
-    uint64_t elapsed_us;
-    uint32_t epoch;
-} engine_compile_stats_t;
-
-typedef struct {
     // Requested bytes for four VM heaps, pending source copies and shared
     // metadata. Excludes the OS task stacks and malloc's private block headers.
     size_t used_bytes, peak_bytes, metadata_bytes;
@@ -94,13 +83,6 @@ typedef void (*engine_voice_job_t)(void *ctx, uint32_t epoch);
 bool engine_voice_submit_at(uint32_t epoch, engine_voice_job_t job, void *ctx);
 bool engine_voice_submit(engine_voice_job_t job, void *ctx);
 uint32_t engine_voice_epoch(void); // zero outside the voice worker
-
-// One temporary VM on the caller's worker stack. Compile only, never execute.
-// Sources (entry, then <=4 libraries) are borrowed until return. NULL = success.
-const char *engine_compile(const engine_source_t *sources, size_t count,
-                           engine_compile_stats_t *stats);
-const char *engine_compile_at(uint32_t epoch, const engine_source_t *sources, size_t count,
-                              engine_compile_stats_t *stats);
 
 // Kill latches immediately and does not wait for any worker. Only acknowledge
 // physical completion when quiescent. No re-arm while work or shutdown remains.

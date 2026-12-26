@@ -6,6 +6,7 @@
 #include "engine_arena.h"
 #include "esp_timer.h"
 #include "lua.h"
+#include "luac_store.h"
 #include "lauxlib.h"
 
 enum { HEAP = 128 * 1024, STEP = 100, INSTRUCTIONS = 50000,
@@ -97,8 +98,7 @@ static int prepare(lua_State *L)
     if (in->args) claw_lua_push_json(L, in->args);
     else lua_newtable(L);
     lua_setglobal(L, "args");
-    size_t bom = skill_skip_bom(in->source, in->size);
-    int status = luaL_loadbufferx(L, in->source + bom, in->size - bom, in->name, "t");
+    int status = luac_load_chunk(L, in->kind, in->name, in->source, in->size);
     if (status != LUA_OK) {
         r->error = status == LUA_ERRMEM ? "memory" : "syntax";
         return lua_error(L);
@@ -117,7 +117,7 @@ const char *qr_lua_run(const qr_lua_input_t *in, qr_lua_result_t *out)
                                   (in->grants & (CLAW_KV | CLAW_FS)) ? STORAGE_US : SCRIPT_US),
     };
     if (!engine_arena_open(&r.arena, HEAP)) return "memory";
-    lua_State *L = lua_newstate(allocate, &r, (unsigned)r.start);
+    lua_State *L = lua_newstate(allocate, &r);
     if (!L) {
         engine_arena_close(&r.arena);
         return "memory";

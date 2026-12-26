@@ -8,6 +8,8 @@
 extern "C" {
 #endif
 
+typedef enum { SKILL_SCRIPT, SKILL_LIB } skill_kind_t;
+
 typedef struct {
     cJSON *json; // Owned by caller. NULL for local scripts.
     unsigned grants;
