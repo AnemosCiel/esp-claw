@@ -10,7 +10,8 @@ typedef bool (*qr_script_visit_t)(bool library, const char *stem, void *ctx);
 
 // root is the absolute DATA/scripts path from claw_paths. Production seeding
 // is boot-only, following recovery. Only standalone host fixtures use local I/O.
-// NULL on success, otherwise a static error code. No function replaces a file.
+// NULL on success, otherwise a static error code. Only complete, stale
+// trusted skill pairs are replaced, atomically at boot.
 const char *qr_script_seed(const char *root);
 // Boot only, after engine initialization, even when DATA is unavailable.
 void qr_skills_registry_init(void);

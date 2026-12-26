@@ -172,10 +172,34 @@ void qr_skills_registry_init(void)
 #endif
 }
 
-// Boot is serialized before any control writer starts. Never attach a missing
-// partner by name, revision or CRC alone. A tombstone looks absent to readers,
-// so even a verified repair must use the owner's tombstone-aware seed operation.
-static data_status_t seed_pair(const qr_default_file_t files[2], bool skill)
+typedef enum { SEED_CLI, SEED_SKILL, SEED_TRUSTED } seed_kind_t;
+
+// Only a confirmed content difference permits replacement. Never treat a
+// revision conflict, an ambiguous path or a failed read as stale content.
+static data_status_t seed_matches(const data_catalog_edit_t *edit, const data_catalog_entry_t *info,
+                                  bool *same)
+{
+    *same = false;
+    if (strcmp(info->rel, edit->rel)) return DATA_EXISTS;
+    if (info->size != edit->size) return DATA_OK;
+    void *buf = malloc(edit->size);
+    if (!buf) return DATA_FULL;
+    data_catalog_entry_t current;
+    data_status_t s = data_catalog_read(edit->rel, info->rev, buf, edit->size, &current);
+    if (s == DATA_CONFLICT || s == DATA_NOT_FOUND) s = DATA_EXISTS;
+    if (s == DATA_OK) {
+        if (current.rev != info->rev || current.size != info->size || strcmp(current.rel, edit->rel))
+            s = DATA_EXISTS;
+        else
+            *same = !memcmp(buf, edit->data, edit->size);
+    }
+    free(buf);
+    return s;
+}
+
+// Boot is serialized before any control writer starts. Missing files still
+// use the owner's tombstone-aware seed operation.
+static data_status_t seed_pair(const qr_default_file_t files[2], seed_kind_t type)
 {
     data_catalog_entry_t info[2];
     data_catalog_edit_t edits[2] = {0};
@@ -190,48 +214,52 @@ static data_status_t seed_pair(const qr_default_file_t files[2], bool skill)
         if (s != DATA_OK && s != DATA_NOT_FOUND) return s;
         live[i] = s == DATA_OK;
     }
-    if (live[0] && live[1]) return DATA_EXISTS;
+    if (live[0] && live[1]) {
+        if (type != SEED_TRUSTED) return DATA_EXISTS;
+        // Registry privileges require both files to match this APP byte for byte.
+        bool changed = false;
+        for (size_t i = 0; i < 2; ++i) {
+            edits[i].expected_rev = info[i].rev;
+            bool same;
+            data_status_t s = seed_matches(&edits[i], &info[i], &same);
+            if (s != DATA_OK) return s;
+            if (!same) changed = true;
+        }
+        return changed ? data_catalog_apply(edits, 2, NULL, NULL, NULL) : DATA_EXISTS;
+    }
     if (!live[0] && !live[1]) {
-        if (skill) return data_catalog_seed(edits, 2, NULL);
+        if (type != SEED_CLI) return data_catalog_seed(edits, 2, NULL);
         // CLI libraries and scripts are separate transactions. Publish the
         // dependency first so a deleted library cannot enable a new caller.
         data_status_t s = data_catalog_seed(edits, 1, NULL);
         return s == DATA_OK ? data_catalog_seed(edits + 1, 1, NULL) : s;
     }
     size_t i = live[0] ? 0 : 1;
-    if (strcmp(info[i].rel, edits[i].rel) || info[i].size != edits[i].size) return DATA_EXISTS;
-    void *buf = malloc(edits[i].size);
-    if (!buf) return DATA_FULL;
-    uint64_t rev = info[i].rev;
-    data_status_t s = data_catalog_read(edits[i].rel, rev, buf, edits[i].size, &info[i]);
-    // A changed or removed partner invalidates the repair, even if the new
-    // bytes match. Do not retry against the latest version or mask I/O errors.
-    if (s == DATA_CONFLICT || s == DATA_NOT_FOUND) s = DATA_EXISTS;
-    if (s == DATA_OK && (info[i].rev != rev || info[i].size != edits[i].size ||
-                         strcmp(info[i].rel, edits[i].rel) ||
-                         memcmp(buf, edits[i].data, edits[i].size))) s = DATA_EXISTS;
-    free(buf);
-    return s == DATA_OK ? data_catalog_seed(&edits[1 - i], 1, NULL) : s;
+    bool same;
+    data_status_t s = seed_matches(&edits[i], &info[i], &same);
+    if (s != DATA_OK) return s;
+    return same ? data_catalog_seed(&edits[1 - i], 1, NULL) : DATA_EXISTS;
 }
 
 static data_status_t seed_catalog(bool upgrade)
 {
     for (size_t i = 0; i < ARRAY_LEN(qr_builtins); ++i) {
         const skill_builtin_t *b = &qr_builtins[i];
-        if (upgrade && strcmp(b->name, "local_weather") && strcmp(b->name, "wake_guard") &&
-            strcmp(b->name, "timer_alarm")) continue;
+        bool trusted = !strcmp(b->name, "local_weather") || !strcmp(b->name, "wake_guard") ||
+                       !strcmp(b->name, "timer_alarm") || !strcmp(b->name, "light_scene");
+        if (upgrade && !trusted) continue;
         char script[DATA_CATALOG_PATH], manifest[DATA_CATALOG_PATH];
         int n = snprintf(script, sizeof(script), "scripts/%s.lua", b->name);
         int m = snprintf(manifest, sizeof(manifest), "skills/%s.json", b->name);
         if (n < 0 || (size_t)n >= sizeof(script) || m < 0 || (size_t)m >= sizeof(manifest))
             return DATA_INVALID;
         const qr_default_file_t pair[] = {{script, b->source}, {manifest, b->manifest}};
-        data_status_t s = seed_pair(pair, true);
+        data_status_t s = seed_pair(pair, trusted ? SEED_TRUSTED : SEED_SKILL);
         if (s != DATA_OK && s != DATA_EXISTS) return s;
     }
     if (upgrade) return DATA_OK;
     for (size_t i = 0; i < ARRAY_LEN(qr_cli_defaults); ++i) {
-        data_status_t s = seed_pair(qr_cli_defaults[i], false);
+        data_status_t s = seed_pair(qr_cli_defaults[i], SEED_CLI);
         if (s != DATA_OK && s != DATA_EXISTS) return s;
     }
     return DATA_OK;
@@ -242,9 +270,8 @@ const char *qr_script_seed(const char *root)
     bool done = false;
     const char *error = check_workspace(root, &done);
     if (!error && done) {
-        // Existing boards already have seed.ok. Add only the Wave 4 pairs,
-        // respecting tombstones and user edits. A full volume must not
-        // disable working CLI scripts just because a new pair did not fit.
+        // APP-only upgrades retain DATA. Refresh only the trusted pairs;
+        // a full volume must not disable otherwise working CLI scripts.
         data_status_t upgrade = seed_catalog(true);
 #ifdef ESP_PLATFORM
         if (upgrade != DATA_OK) ESP_LOGW("qr_script_store", "Wave 4 seed: %s", data_status_name(upgrade));
