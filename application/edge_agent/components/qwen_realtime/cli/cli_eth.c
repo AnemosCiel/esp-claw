@@ -45,8 +45,12 @@ void cli_eth_start(void)
         !phy_delay(eth, 0xa001, 0, 1u << 8) || !phy_delay(eth, 0xa003, 0xff, 0xdd)) goto failed;
     netif = esp_netif_new(&cfg);
     glue = esp_eth_new_netif_glue(eth);
-    if (!netif || !glue || esp_netif_attach(netif, glue) != ESP_OK || esp_eth_start(eth) != ESP_OK)
+    if (!netif || !glue || esp_netif_attach(netif, glue) != ESP_OK) goto failed;
+    if (esp_eth_start(eth) != ESP_OK) {
+        // IDF marks the driver started before negotiating or starting the link timer.
+        esp_eth_stop(eth);
         goto failed;
+    }
     atomic_store(&ethernet, eth);
     return;
 failed:

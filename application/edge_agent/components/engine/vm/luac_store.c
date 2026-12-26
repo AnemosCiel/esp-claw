@@ -140,8 +140,16 @@ bool luac_load(skill_kind_t kind, const char *name, uint32_t expected_src_crc32,
     if (!index_ram || !name) return false;
     xSemaphoreTake(mutex, portMAX_DELAY);
     slot_t *s = lookup(kind, name);
-    bool ok = s && s->info.src_crc32 == expected_src_crc32;
-    if (ok && out_buf) ok = cap >= s->info.bc_len && read_chunk(s, out_buf);
+    bool ok = s && s->magic == MAGIC && s->info.src_crc32 == expected_src_crc32;
+    if (ok && out_buf) {
+        ok = cap >= s->info.bc_len;
+        if (ok && !read_chunk(s, out_buf)) {
+            // Retain ownership of these sectors for deletion or repair, but
+            // never report a bad chunk as a cache hit or skip its recompile.
+            s->magic = 0;
+            ok = false;
+        }
+    }
     if (ok) *out_len = s->info.bc_len;
     xSemaphoreGive(mutex);
     return ok;
@@ -170,7 +178,7 @@ bool luac_delete(skill_kind_t kind, const char *name)
 static const char *publish(slot_t *next, uint8_t *data)
 {
     slot_t *old = lookup(next->info.kind, next->info.name);
-    if (old && old->info.src_crc32 == next->info.src_crc32 &&
+    if (old && old->magic == MAGIC && old->info.src_crc32 == next->info.src_crc32 &&
         old->info.bc_crc32 == next->info.bc_crc32) return NULL;
     if (old) mark(old, false);
     unsigned count = 0;
@@ -230,7 +238,7 @@ luac_stats_t luac_stats(void)
     xSemaphoreTake(mutex, portMAX_DELAY);
     for (unsigned i = 0; i < LUAC_SLOTS; ++i) {
         if (index_ram->used[i]) result.used_bytes += SECTOR;
-        if (index_ram->slots[i].info.bc_len) ++result.entries;
+        if (index_ram->slots[i].magic == MAGIC) ++result.entries;
     }
     xSemaphoreGive(mutex);
     return result;
@@ -242,8 +250,8 @@ size_t luac_list(luac_info_t *items, size_t cap)
     size_t n = 0;
     xSemaphoreTake(mutex, portMAX_DELAY);
     for (unsigned i = 0; i < LUAC_SLOTS && n < cap; ++i) {
-        const luac_info_t *info = &index_ram->slots[i].info;
-        if (info->bc_len) items[n++] = *info;
+        const slot_t *s = &index_ram->slots[i];
+        if (s->magic == MAGIC) items[n++] = s->info;
     }
     xSemaphoreGive(mutex);
     return n;

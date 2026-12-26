@@ -143,6 +143,7 @@ const char *qr_lua_run(const qr_lua_input_t *in, qr_lua_result_t *out)
         if (!text || n >= sizeof(out->text) || !s31_utf8(text, n)) r.error = "invalid_result";
         else memcpy(out->text, text, n);
     }
+    if (r.error && r.api.abort_pins) r.api.abort_pins(r.api.pin_run);
     lua_close(L);
     engine_arena_close(&r.arena);
     return r.error;

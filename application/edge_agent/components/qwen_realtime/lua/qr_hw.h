@@ -24,6 +24,7 @@ typedef struct {
 typedef struct hw_device {
     hw_owner_t owner;
     int id, lane;
+    uint32_t run;
     char script[33];
     esp_err_t (*close)(struct hw_device *);
 } hw_device_t;

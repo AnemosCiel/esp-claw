@@ -56,6 +56,7 @@ static esp_err_t server_config(httpd_req_t *req)
 typedef struct {
     uint32_t source;
     size_t used;
+    bool fragmented;
     char line[CLI_LINE_MAX];
 } ws_peer_t;
 
@@ -90,8 +91,9 @@ static esp_err_t ws_receive(httpd_req_t *req)
         f.payload = discard;
         return f.len ? httpd_ws_recv_frame(req, &f, sizeof(discard)) : ESP_OK;
     }
-    if (f.type == HTTPD_WS_TYPE_TEXT) peer->used = 0;
-    else if (f.type != HTTPD_WS_TYPE_CONTINUE) return ESP_FAIL;
+    if (f.type != (peer->fragmented ? HTTPD_WS_TYPE_CONTINUE : HTTPD_WS_TYPE_TEXT))
+        return ESP_FAIL;
+    peer->fragmented = !f.final;
     if (f.len > sizeof(peer->line) - peer->used) return ESP_ERR_INVALID_SIZE;
     f.payload = (uint8_t *)peer->line + peer->used;
     if (f.len && httpd_ws_recv_frame(req, &f, f.len) != ESP_OK) return ESP_FAIL;

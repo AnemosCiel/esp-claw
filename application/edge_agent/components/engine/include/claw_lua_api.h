@@ -36,6 +36,8 @@ typedef struct {
     uint32_t epoch;
     unsigned mode, grants;
     int lane; // Fleet lane, -1 for Voice.
+    uint32_t pin_run; // Set on first claim. A lane or script name can be reused.
+    void (*abort_pins)(uint32_t run);
     bool (*current)(void *ctx);
     void *ctx;
     int64_t deadline_us;

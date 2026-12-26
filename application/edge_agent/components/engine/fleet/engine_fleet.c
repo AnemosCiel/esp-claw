@@ -145,6 +145,14 @@ static void retire(e_lane_t *lane, const char *error)
     e_vm_close(lane);
     e_lock();
     bool stopped = e_cancelled(lane);
+    if ((stopped || error) && lane->api.abort_pins) {
+        // Keep the lane reserved but never hold the engine lock across driver teardown.
+        e_unlock();
+        lane->api.abort_pins(lane->api.pin_run);
+        e_lock();
+        stopped = e_cancelled(lane);
+    }
+    lane->api.abort_pins = NULL;
     lane->status.state = stopped ? ENGINE_STOPPED : error ? ENGINE_FAILED : ENGINE_DONE;
     lane->status.error = stopped ? "cancelled" : error;
     lane->status.used_bytes = 0;

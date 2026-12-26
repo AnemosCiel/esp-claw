@@ -102,6 +102,8 @@ hw_device_t *hw_get(lua_State *L, hw_owner_t owner, int id)
     return d;
 }
 
+static void abort_pins(uint32_t run);
+
 hw_device_t *hw_claim(lua_State *L, hw_owner_t owner, int id, const hw_pad_t *pins,
                       size_t count, size_t bytes, esp_err_t (*close)(hw_device_t *))
 {
@@ -119,7 +121,12 @@ hw_device_t *hw_claim(lua_State *L, hw_owner_t owner, int id, const hw_pad_t *pi
     hw_device_t *d = calloc(1, bytes);
     if (!d) luaL_error(L, "memory");
     claw_lua_context_t *ctx = claw_lua_context(L);
-    *d = (hw_device_t){.owner = owner, .id = id, .lane = ctx->lane, .close = close};
+    if (!ctx->abort_pins) {
+        static uint32_t next_run; // Serialized by the hardware mutex.
+        ctx->pin_run = ++next_run;
+        ctx->abort_pins = abort_pins;
+    }
+    *d = (hw_device_t){.owner = owner, .id = id, .lane = ctx->lane, .run = ctx->pin_run, .close = close};
     strlcpy(d->script, ctx->script, sizeof(d->script));
     for (size_t i = 0; i < count; ++i) {
         int pin = pins[i].pin;
@@ -145,6 +152,17 @@ static esp_err_t release(hw_device_t *d)
     }
     free(d);
     return ESP_OK;
+}
+
+// Successful one-shot scripts intentionally leave their outputs configured.
+static void abort_pins(uint32_t run)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (int i = 0; i < SOC_GPIO_PIN_COUNT; ++i) {
+        hw_device_t *d = pads[i].device;
+        if (d && d->run == run) release(d);
+    }
+    xSemaphoreGive(lock);
 }
 
 static bool reset_all(void)
@@ -304,7 +322,7 @@ static int invoke_step(lua_State *L, int status, lua_KContext poll)
     int results = lua_gettop(L) - base;
     if (poll && results == 1 && (lua_isnil(L, -1) ||
         (lua_type(L, -1) == LUA_TSTRING && !lua_rawlen(L, -1))) &&
-        esp_timer_get_time() < lua_tointeger(L, base)) {
+        esp_timer_get_time() < *(int64_t *)lua_touserdata(L, base)) {
         lua_pop(L, 1);
         return lua_yieldk(L, 0, poll, invoke_step);
     }
@@ -321,7 +339,8 @@ static int fleet_poll(lua_State *L)
     int index = lua_tointeger(L, lua_upvalueindex(2));
     int64_t until = hw_until(L, index);
     lua_settop(L, index - 1);
-    lua_pushinteger(L, until);
+    // Lua integers are 32-bit on S31. Keep the full monotonic deadline across yields.
+    *(int64_t *)lua_newuserdatauv(L, sizeof(int64_t), 0) = until;
     return invoke_step(L, 0, 1);
 }
 
