@@ -1979,6 +1979,30 @@
 .rh-skills-console { width: 100%; min-height: 92px; margin: 0; background: #0b0e14; border: 1px solid #273040; color: #dce6f5; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; padding: 8px 10px; white-space: pre-wrap; word-break: break-word; }
 .rh-skills-console.muted { color: #6e7a90; }
 .rh-skills-console.err { border-color: var(--rh-red); color: #ff9a9a; }
+.rh-skills-subtabs { display: flex; gap: 8px; flex-wrap: wrap; }
+.rh-skills-subtab { background: #131720; border: 1px solid #2b3446; color: #9aa7bd; font-size: 12px; font-weight: 700; padding: 7px 14px; cursor: pointer; }
+.rh-skills-subtab.active { border-color: var(--rh-cyan); color: var(--rh-cyan); background: rgba(101,230,253,0.1); }
+.rh-skill-badges { display: flex; gap: 4px; align-items: center; }
+.rh-skill-tag.luac { border-color: #4f7b9a; color: #8ad8ff; }
+.rh-cli-pane, .rh-pins-pane, .rh-srv-pane { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.rh-cli-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.rh-cli-screen { min-height: 300px; max-height: 460px; overflow-y: auto; background: #090c11; border: 1px solid #252f40; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+.rh-cli-line { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.rh-cli-line.cmd { color: var(--rh-gold); }
+.rh-cli-line.ok { color: #d5e1f2; }
+.rh-cli-line.lua { color: var(--rh-cyan); }
+.rh-cli-line.err { color: #ff8c8c; }
+.rh-cli-input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.rh-pins-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 10px; }
+.rh-pin-card { background: #11151d; border: 1px solid #293243; padding: 10px; display: flex; flex-direction: column; gap: 5px; }
+.rh-pin-card.busy { border-color: var(--rh-cyan); background: rgba(101,230,253,0.06); }
+.rh-pin-card.ro { border-color: rgba(225,184,75,0.45); }
+.rh-pin-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #eaf0f8; }
+.rh-pin-meta { display: flex; justify-content: space-between; font-size: 11px; color: #8d9ab0; }
+.rh-pin-meta code { color: var(--rh-gold); }
+.rh-pin-script { font-size: 11px; color: var(--rh-cyan); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rh-srv-check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #d2dceb; cursor: pointer; }
+.rh-srv-field { display: flex; flex-direction: column; gap: 4px; max-width: 560px; }
 @media (max-width: 960px) {
   .rh-skills-grid,
   .rh-skills-runner-grid { grid-template-columns: minmax(0, 1fr); }

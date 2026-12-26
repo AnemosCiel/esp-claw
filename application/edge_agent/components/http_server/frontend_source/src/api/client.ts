@@ -292,14 +292,20 @@ function qwenEndpoint(
     | '/api/qwen/test-connection'
     | '/api/qwen/skills'
     | '/api/qwen/skill'
-    | '/api/qwen/skill/run' = '/api/qwen-realtime',
+    | '/api/qwen/skill/run'
+    | '/api/qwen/cli'
+    | '/api/qwen/cli/events'
+    | '/api/qwen/pins'
+    | '/api/qwen/pins/reset'
+    | '/api/qwen/bytecode'
+    | '/api/qwen/server' = '/api/qwen-realtime',
 ) {
   if (window.location.protocol !== 'https:') throw new Error('Qwen settings require HTTPS');
   // Resolve against the device origin, independent of the page's base URL.
   return window.location.origin + path;
 }
 
-export type QwenSkillKind = 'script' | 'lib';
+export type QwenSkillKind = 'root' | 'lib';
 
 export type QwenSkillMeta = {
   kind: QwenSkillKind;
@@ -312,6 +318,8 @@ export type QwenSkillMeta = {
   caps: string[];
   params: Record<string, { type?: string; desc?: string; enum?: string[]; min?: number; max?: number }>;
   required: string[];
+  bytecode_bytes?: number;
+  bytecode_ok?: boolean;
   error?: string;
 };
 
@@ -331,7 +339,54 @@ export type QwenSkillRunResult = {
   error: string;
   elapsed_ms: number;
   peak_bytes: number;
+  bytecode_bytes?: number;
+  bytecode_ok?: boolean;
   logs: string[];
+};
+
+export type QwenCliResponse = {
+  ok: boolean;
+  output?: string;
+  queued?: boolean;
+  id?: number;
+  error?: string;
+};
+
+export type QwenCliEvent = {
+  seq: number;
+  from?: string;
+  id?: number;
+  reply?: string;
+  text?: string;
+};
+
+export type QwenPinInfo = {
+  pin: number;
+  owner: string;
+  id: number;
+  mode: string;
+  adc_ch: number;
+  lane: number;
+  script: string;
+  readonly?: boolean;
+};
+
+export type QwenBytecodeStats = {
+  ok: boolean;
+  available: boolean;
+  total_bytes: number;
+  used_bytes: number;
+  slots_total: number;
+  slots_used: number;
+  items: { kind: QwenSkillKind; name: string; bytecode_bytes: number; bytecode_ok: boolean; src_crc32: number; bc_crc32: number }[];
+};
+
+export type QwenServerConfig = {
+  ok?: boolean;
+  enabled: boolean;
+  url: string;
+  token: string;
+  connected?: boolean;
 };
 
 export function fetchQwenSkills() {
@@ -367,7 +422,7 @@ export function saveQwenSkill(kind: QwenSkillKind, name: string, source: string)
 
 export function deleteQwenSkill(kind: QwenSkillKind, name: string) {
   const qs = new URLSearchParams({ kind, name }).toString();
-  return request<{ ok: boolean; deleted: boolean }>(
+  return request<{ ok: boolean; wake_pending?: boolean }>(
     qwenEndpoint('/api/qwen/skill') + '?' + qs,
     { method: 'DELETE', signal: AbortSignal.timeout(10000), redirect: 'error' },
     'Failed to delete Lua file',
@@ -385,6 +440,74 @@ export function runQwenSkill(name: string, args: Record<string, unknown>, source
       redirect: 'error',
     },
     'Failed to run Lua skill',
+  );
+}
+
+export function postQwenCli(cmd: string) {
+  return request<QwenCliResponse>(
+    qwenEndpoint('/api/qwen/cli'),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cmd }),
+      signal: AbortSignal.timeout(15000),
+      redirect: 'error',
+    },
+    'Failed to execute CLI command',
+  );
+}
+
+export function fetchQwenCliEvents(since: number) {
+  return request<{ ok: boolean; seq: number; events: QwenCliEvent[] }>(
+    qwenEndpoint('/api/qwen/cli/events') + '?since=' + encodeURIComponent(String(since)),
+    { signal: AbortSignal.timeout(8000), redirect: 'error', cache: 'no-store' },
+    'Failed to load CLI events',
+  );
+}
+
+export function fetchQwenPins() {
+  return request<{ ok: boolean; pins: QwenPinInfo[] }>(
+    qwenEndpoint('/api/qwen/pins'),
+    { signal: AbortSignal.timeout(8000), redirect: 'error', cache: 'no-store' },
+    'Failed to load pin table',
+  );
+}
+
+export function resetQwenPins() {
+  return request<QwenCliResponse>(
+    qwenEndpoint('/api/qwen/pins/reset'),
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(8000), redirect: 'error' },
+    'Failed to reset pins',
+  );
+}
+
+export function fetchQwenBytecode() {
+  return request<QwenBytecodeStats>(
+    qwenEndpoint('/api/qwen/bytecode'),
+    { signal: AbortSignal.timeout(8000), redirect: 'error', cache: 'no-store' },
+    'Failed to load bytecode stats',
+  );
+}
+
+export function fetchQwenServer() {
+  return request<QwenServerConfig>(
+    qwenEndpoint('/api/qwen/server'),
+    { signal: AbortSignal.timeout(8000), redirect: 'error', cache: 'no-store' },
+    'Failed to load remote server config',
+  );
+}
+
+export function saveQwenServer(body: { enabled: boolean; url: string; token?: string; clear_token?: boolean }) {
+  return request<QwenServerConfig>(
+    qwenEndpoint('/api/qwen/server'),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+      redirect: 'error',
+    },
+    'Failed to save remote server config',
   );
 }
 
