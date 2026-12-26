@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_lua.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include "engine.h"
 #include "engine_arena.h"
@@ -113,8 +114,8 @@ const char *qr_lua_run(const qr_lua_input_t *in, qr_lua_result_t *out)
     r.api = (claw_lua_context_t){
         .mode = CLAW_VOICE, .lane = -1, .script = in->name, .epoch = in->epoch, .grants = in->grants,
         .ctx = &r, .current = current, .library = library, .log = capture,
-        .deadline_us = r.start + ((in->grants & CLAW_NET) ? NET_US :
-                                  (in->grants & (CLAW_KV | CLAW_FS | CLAW_HARDWARE)) ? STORAGE_US : SCRIPT_US),
+        // cli.recv is available even without grants. CPU time is still capped by interrupted().
+        .deadline_us = r.start + ((in->grants & CLAW_NET) ? NET_US : STORAGE_US),
     };
     if (!engine_arena_open(&r.arena, HEAP)) return "memory";
     lua_State *L = lua_newstate(allocate, &r);
@@ -145,4 +146,42 @@ const char *qr_lua_run(const qr_lua_input_t *in, qr_lua_result_t *out)
     lua_close(L);
     engine_arena_close(&r.arena);
     return r.error;
+}
+
+const char *qr_lua_trial(skill_kind_t kind, const char *name, const char *source, const cJSON *args,
+                         qr_lua_result_t *result, size_t *bytes, bool *cached)
+{
+    char *buf = NULL;
+    size_t size;
+    if (source) {
+        size = strlen(source);
+    } else {
+        buf = malloc(ENGINE_SOURCE_MAX + 1);
+        if (!buf) return "memory";
+        skill_entry_t file;
+        const char *err = skill_registry_read(kind, name, 0, buf, ENGINE_SOURCE_MAX, &file);
+        if (err) {
+            free(buf);
+            return err;
+        }
+        buf[file.size] = 0;
+        source = buf;
+        size = file.size;
+    }
+    *cached = luac_load(kind, name, luac_source_crc(source, size), NULL, 0, bytes);
+    skill_header_t header = {0};
+    const char *err = kind == SKILL_SCRIPT ? skill_header_parse(source, size, &header) : NULL;
+    if (!err && !skill_args_valid(header.json, args)) err = "invalid_args";
+    if (!err) {
+        skill_snapshot_t *snapshot = skill_registry_acquire();
+        qr_lua_input_t input = {
+            .kind = kind, .name = name, .source = source, .size = size, .grants = header.grants,
+            .args = args, .snapshot = snapshot, .epoch = engine_epoch(),
+        };
+        err = qr_lua_run(&input, result);
+        skill_registry_release(snapshot);
+    }
+    cJSON_Delete(header.json);
+    free(buf);
+    return err;
 }

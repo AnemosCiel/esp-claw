@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "engine.h"
+#include "claw_cli.h"
 #include "realtime_control_platform.h"
 #include "s31_runtime.h"
 
@@ -14,9 +15,27 @@ static void reset_upload(void *ctx)
     memset(&s->upload, 0, sizeof(s->upload));
 }
 
-static const char *command(void *ctx, uint32_t epoch, char *line, char *out, size_t cap)
+static bool receive_cli(unsigned session, const char *line, size_t len)
+{
+    if (!claw_cli_recognizes(line)) return false;
+    claw_cli_submit(claw_cli_route(CLI_USB, session), line, len);
+    return true;
+}
+
+static void closed(unsigned session)
+{
+    claw_cli_disconnect(claw_cli_route(CLI_USB, session));
+}
+
+static const char *command(void *ctx, unsigned session, uint32_t epoch, char *line, char *out, size_t cap)
 {
     control_session_t *s = ctx;
+    if (claw_cli_recognizes(line)) {
+        cJSON *result = claw_cli_dispatch(claw_cli_route(CLI_USB, session), line, NULL);
+        bool ok = result && cJSON_PrintPreallocated(result, out, cap, false);
+        cJSON_Delete(result);
+        return ok ? NULL : "RESPONSE_TOO_LARGE";
+    }
     if (s31_runtime_command_at(epoch, line, out, cap)) return NULL;
     const char *error = lua_command_at(epoch, &s->upload, line, s->ops.workspace, out, cap);
     if (error) snprintf(out, cap, "{\"error\":\"%s\"}", error);
@@ -29,7 +48,7 @@ bool s31_usb_attach(ctrl_link_t *link, control_session_t *session, ctrl_metrics_
     return ctrl_link_init(link, &(ctrl_link_ops_t){
         .ctx = session, .device_code = session->ops.device_code,
         .epoch = engine_epoch, .kill = engine_kill_all, .quiescent = engine_quiescent,
-        .reset = reset_upload, .command = command, .metrics = metrics,
+        .cli = receive_cli, .closed = closed, .reset = reset_upload, .command = command, .metrics = metrics,
     });
 }
 
@@ -63,12 +82,20 @@ static void metrics(ctrl_metrics_t *out)
     };
 }
 
+static void usb_send(uint32_t source, const char *json)
+{
+    ctrl_usb_post(source >> 4, json);
+}
+
 void realtime_lua_cli_start(void)
 {
     const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     control_session_t *session = heap_caps_calloc(1, sizeof(*session), caps);
     ctrl_link_t *link = heap_caps_calloc(1, ctrl_link_size(), caps);
-    if (s31_usb_attach(link, session, metrics) && ctrl_usb_start(link)) return;
+    if (s31_usb_attach(link, session, metrics) && ctrl_usb_start(link)) {
+        claw_cli_bind(CLI_USB, usb_send);
+        return;
+    }
     heap_caps_free(link);
     heap_caps_free(session);
     ESP_LOGW("ctrl_usb", "Local USB control unavailable");

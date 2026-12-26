@@ -266,6 +266,7 @@ void qr_modules_register(void)
 {
     static const claw_lua_module_t modules[] = {
         {"sys", 0, CLAW_BOTH, open_sys},
+        {"cli", 0, CLAW_BOTH, qr_open_cli},
         {"led", CLAW_LED, CLAW_BOTH, open_led},
         {"audio", CLAW_AUDIO, CLAW_BOTH, open_audio},
         {"timer", CLAW_TIMER, CLAW_BOTH, open_timer},

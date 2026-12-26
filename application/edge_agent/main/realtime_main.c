@@ -3,6 +3,7 @@
 
 #include "app_config.h"
 #include "captive_dns.h"
+#include "claw_cli.h"
 #include "esp_board_manager_includes.h"
 #include "esp_check.h"
 #include "esp_event.h"
@@ -229,6 +230,7 @@ void app_main(void)
         ESP_LOGE(TAG, "Wi-Fi startup failed: %s", esp_err_to_name(err));
         return;
     }
+    if (!readonly) claw_cli_init(restart_device);
     ESP_ERROR_CHECK(http_server_start());
     if (captive_dns_start(&(captive_dns_config_t) {
             .ap_netif = wifi_manager_get_ap_netif(),
@@ -246,6 +248,7 @@ void app_main(void)
     }
     s31_control_init();
     realtime_lua_cli_start();
+    claw_cli_start();
 #if defined(S31_WAVE4) && S31_WAVE4 == 1
     if (xTaskCreatePinnedToCoreWithCaps(maintenance, "qr_maint", 4096, NULL, 2, NULL, 0,
                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {

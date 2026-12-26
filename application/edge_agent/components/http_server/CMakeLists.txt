@@ -20,6 +20,7 @@ idf_component_register(
         "http_server_json.c"
         "http_server_qwen_api.c"
         "http_server_skill_api.c"
+        "http_server_cli_api.c"
         "http_server_qwen_tls.c"
     INCLUDE_DIRS
         "include"

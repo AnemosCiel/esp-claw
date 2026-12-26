@@ -33,3 +33,5 @@ typedef struct {
 
 const char *qr_lua_run(const qr_lua_input_t *input, qr_lua_result_t *result);
 const qr_lua_input_t *qr_lua_input(lua_State *L);
+const char *qr_lua_trial(skill_kind_t kind, const char *name, const char *source, const cJSON *args,
+                         qr_lua_result_t *result, size_t *bytes, bool *cached);

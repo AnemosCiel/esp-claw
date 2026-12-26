@@ -4,6 +4,7 @@
 #include "claw_lua_api.h"
 
 void qr_modules_register(void);
+int qr_open_cli(lua_State *L);
 int qr_open_net(lua_State *L);
 int qr_open_fs(lua_State *L);
 int qr_open_pin(lua_State *L);

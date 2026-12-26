@@ -25,9 +25,11 @@ typedef struct {
     uint32_t (*kill)(void);
     bool (*quiescent)(void);
     void (*reset)(void *ctx);
+    bool (*cli)(unsigned session, const char *line, size_t len);
+    void (*closed)(unsigned session);
     // Command owner only. Write one business result object to out. Return a
     // fixed transport error or NULL. The command may be tokenized in place.
-    const char *(*command)(void *ctx, uint32_t epoch, char *command, char *out, size_t cap);
+    const char *(*command)(void *ctx, unsigned session, uint32_t epoch, char *command, char *out, size_t cap);
     ctrl_metrics_fn metrics; // Optional on Host.
 } ctrl_link_ops_t;
 
@@ -44,3 +46,5 @@ void ctrl_link_disconnect(ctrl_link_t *link);
 // Command and TX owners respectively. Return true when work was consumed.
 bool ctrl_link_command(ctrl_link_t *link);
 bool ctrl_link_transmit(ctrl_link_t *link, ctrl_write_fn write, void *ctx);
+unsigned ctrl_link_session(ctrl_link_t *link);
+void ctrl_link_tx_line(ctrl_link_t *link, unsigned session, const char *line, ctrl_write_fn write, void *ctx);

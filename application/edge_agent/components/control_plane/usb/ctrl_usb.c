@@ -6,6 +6,9 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
+#include <stdlib.h>
+#include <string.h>
 #include "freertos/idf_additions.h"
 
 enum { RX_BYTES = 8192, TX_BYTES = 1024 };
@@ -44,6 +47,23 @@ static int usb_write(void *ctx, const char *data, size_t len)
     return n;
 }
 
+typedef struct { unsigned session; char *line; } usb_line_t;
+static QueueHandle_t pending;
+static ctrl_link_t *usb_link;
+
+void ctrl_usb_post(unsigned session, const char *json)
+{
+    if (!usb_link || !usb_serial_jtag_is_connected()) return;
+    unsigned current = ctrl_link_session(usb_link);
+    if (session && session != current) return;
+    size_t len = strlen(json);
+    usb_line_t msg = {current, malloc(len + 2)};
+    if (!msg.line) return;
+    memcpy(msg.line, json, len);
+    memcpy(msg.line + len, "\n", 2);
+    if (!xQueueSend(pending, &msg, 0)) free(msg.line);
+}
+
 static void ctrl_tx(void *arg)
 {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -51,7 +71,12 @@ static void ctrl_tx(void *arg)
         // Keep NDJSON lines indivisible. At every line boundary pending
         // safety ACKs take precedence, even when normal replies are queued.
         int64_t start = esp_timer_get_time();
-        if (!ctrl_link_transmit(arg, usb_write, &start)) vTaskDelay(1);
+        if (ctrl_link_transmit(arg, usb_write, &start)) continue;
+        usb_line_t msg;
+        if (xQueueReceive(pending, &msg, 1)) {
+            ctrl_link_tx_line(arg, msg.session, msg.line, usb_write, &start);
+            free(msg.line);
+        }
     }
 }
 
@@ -76,15 +101,18 @@ bool ctrl_usb_start(ctrl_link_t *link)
     const uint32_t psram = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     // All workers block before using the link. Roll back on the installing
     // core without racing a live reader, writer or command.
-    if (xTaskCreatePinnedToCoreWithCaps(ctrl_rx, "ctrl_rx", 6144, link, 14, &rx, 0, internal) != pdPASS ||
+    pending = xQueueCreate(8, sizeof(usb_line_t));
+    if (!pending || xTaskCreatePinnedToCoreWithCaps(ctrl_rx, "ctrl_rx", 6144, link, 14, &rx, 0, internal) != pdPASS ||
         xTaskCreatePinnedToCoreWithCaps(ctrl_tx, "ctrl_tx", 4096, link, 5, &tx, 0, internal) != pdPASS ||
         xTaskCreatePinnedToCoreWithCaps(ctrl_cmd, "ctrl_cmd", 32768, link, 3, &cmd, 0, psram) != pdPASS) {
         if (rx) vTaskDeleteWithCaps(rx);
         if (tx) vTaskDeleteWithCaps(tx);
         if (cmd) vTaskDeleteWithCaps(cmd);
+        if (pending) vQueueDelete(pending);
         usb_serial_jtag_driver_uninstall();
         return false;
     }
+    usb_link = link;
     xTaskNotifyGive(cmd);
     xTaskNotifyGive(tx);
     xTaskNotifyGive(rx);

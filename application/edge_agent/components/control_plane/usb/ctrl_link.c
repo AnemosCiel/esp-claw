@@ -47,7 +47,7 @@ struct ctrl_link {
     bool authorized, idle;
     uint32_t last_ms;
     size_t used;
-    char line[CTRL_LINE_MAX];
+    char line[CTRL_LINE_MAX + 1];
     ctrl_request_t request;
     queue_t jobs, urgent, errors;
     job_t job[4];
@@ -171,6 +171,7 @@ static void expire_upload(ctrl_link_t *l)
 
 static void reset_rx(ctrl_link_t *l)
 {
+    if (l->ops.closed) l->ops.closed(l->seen);
     ++l->seen;
     if (l->seen == atomic_load(&l->failed)) ++l->seen;
     atomic_store(&l->session, l->seen);
@@ -264,6 +265,10 @@ static void handshake(ctrl_link_t *l)
 
 static void receive(ctrl_link_t *l)
 {
+    if (l->ops.cli && l->used <= CTRL_LINE_MAX) {
+        l->line[l->used] = 0;
+        if (l->ops.cli(l->seen, l->line, l->used)) return;
+    }
     const char *error = ctrl_wire_decode(l->line, l->used, &l->request);
     const char *cmd = l->request.command;
     if (error) {
@@ -353,7 +358,7 @@ static void execute(ctrl_link_t *l, job_t *job, char *out)
     if (job->epoch != l->ops.epoch()) {
         strcpy(body, "{\"error\":\"stopped\"}");
     } else if (!ctrl_diag_read(&l->diag, req->command, l->ops.metrics, body, cap)) {
-        error = l->ops.command(l->ops.ctx, job->epoch, req->command, body, cap);
+        error = l->ops.command(l->ops.ctx, job->session, job->epoch, req->command, body, cap);
     }
     const char *end = memchr(body, 0, cap);
     if (!error && (!end || end == body || end[-1] != '}')) error = "RESPONSE_TOO_LARGE";
@@ -440,6 +445,15 @@ bool ctrl_link_transmit(ctrl_link_t *l, ctrl_write_fn write, void *ctx)
         return false;
     }
 
+    ctrl_link_tx_line(l, session, data, write, ctx);
+    if (q) consume(q);
+    return true;
+}
+
+unsigned ctrl_link_session(ctrl_link_t *l) { return atomic_load(&l->session); }
+
+void ctrl_link_tx_line(ctrl_link_t *l, unsigned session, const char *data, ctrl_write_fn write, void *ctx)
+{
     if (live(l, session)) {
         bool ok = (!l->need_lf || send_frame(l, session, "\n", write, ctx)) &&
                   send_frame(l, session, data, write, ctx);
@@ -450,6 +464,4 @@ bool ctrl_link_transmit(ctrl_link_t *l, ctrl_write_fn write, void *ctx)
             atomic_store(&l->failed, session);
         }
     }
-    if (q) consume(q);
-    return true;
 }

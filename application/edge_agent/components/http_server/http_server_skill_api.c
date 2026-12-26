@@ -145,7 +145,7 @@ static esp_err_t skill_file(httpd_req_t *req)
     return err ? failed(req, err) : http_server_send_json_response(req, out);
 }
 
-static const char *trial(cJSON *body, qr_lua_result_t *result)
+static const char *trial(cJSON *body, qr_lua_result_t *result, size_t *bytes, bool *cached)
 {
     const char *name = cJSON_GetStringValue(field(body, "name"));
     skill_kind_t kind = SKILL_SCRIPT;
@@ -155,39 +155,7 @@ static const char *trial(cJSON *body, qr_lua_result_t *result)
     if (!skill_name_valid(name) || (draft && !cJSON_IsString(draft))) return "invalid_args";
     if (!args) args = cJSON_AddObjectToObject(body, "args");
     if (!cJSON_IsObject(args)) return "invalid_args";
-    char *buf = NULL;
-    const char *source = cJSON_GetStringValue(draft);
-    size_t size;
-    if (source) {
-        size = strlen(source);
-    } else {
-        buf = source_buffer();
-        if (!buf) return "memory";
-        skill_entry_t file;
-        const char *err = skill_registry_read(kind, name, 0, buf, ENGINE_SOURCE_MAX, &file);
-        if (err) {
-            free(buf);
-            return err;
-        }
-        buf[file.size] = 0;
-        source = buf;
-        size = file.size;
-    }
-    skill_header_t header = {0};
-    const char *err = kind == SKILL_SCRIPT ? skill_header_parse(source, size, &header) : NULL;
-    if (!err && !skill_args_valid(header.json, args)) err = "invalid_args";
-    if (!err) {
-        skill_snapshot_t *snapshot = skill_registry_acquire();
-        qr_lua_input_t input = {
-            .kind = kind, .name = name, .source = source, .size = size, .grants = header.grants,
-            .args = args, .snapshot = snapshot, .epoch = engine_epoch(),
-        };
-        err = qr_lua_run(&input, result);
-        skill_registry_release(snapshot);
-    }
-    cJSON_Delete(header.json);
-    free(buf);
-    return err;
+    return qr_lua_trial(kind, name, cJSON_GetStringValue(draft), args, result, bytes, cached);
 }
 
 static esp_err_t skill_run(httpd_req_t *req)
@@ -195,10 +163,14 @@ static esp_err_t skill_run(httpd_req_t *req)
     cJSON *body = http_server_receive_json(req, BODY_LIMIT, 9, false);
     int64_t start = esp_timer_get_time();
     qr_lua_result_t result = {0};
-    const char *err = trial(body, &result);
+    size_t bytes = 0;
+    bool cached = false;
+    const char *err = trial(body, &result, &bytes, &cached);
     cJSON_Delete(body);
     cJSON *out = cJSON_CreateObject();
     cJSON_AddBoolToObject(out, "ok", !err);
+    cJSON_AddNumberToObject(out, "bytecode_bytes", bytes);
+    cJSON_AddBoolToObject(out, "bytecode_ok", cached);
     cJSON_AddStringToObject(out, "result", result.text);
     http_server_json_add_string(out, "error", err);
     cJSON_AddNumberToObject(out, "elapsed_ms", (esp_timer_get_time() - start) / 1000);

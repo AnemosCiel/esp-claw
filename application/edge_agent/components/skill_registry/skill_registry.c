@@ -367,7 +367,7 @@ static bool commit_allowed(void *ctx)
 }
 
 // Prepare the immutable replacement before PREPARE. Publication cannot fail after the write.
-static const char *mutate(const skill_edit_t *edit, uint32_t epoch, uint64_t *new_rev)
+static const char *mutate(const skill_edit_t *edit, uint32_t epoch, uint64_t *new_rev, bool compile_only)
 {
     if (!engine_epoch_valid(epoch)) return "stopped";
     skill_snapshot_t *next = new_snapshot();
@@ -395,15 +395,17 @@ static const char *mutate(const skill_edit_t *edit, uint32_t epoch, uint64_t *ne
     }
     const char *err = edit->deleting ? NULL :
         insert(next, edit->kind, edit->name, edit->data, edit->size, old);
-    if (!err) {
+    if (!err && compile_only) {
+        err = luac_store(edit->kind, edit->name, &chunk);
+    } else if (!err) {
         char path[DATA_CATALOG_PATH];
         path_for(edit->kind, edit->name, path);
         data_catalog_edit_t change = {path, edit->data, edit->size, edit->expected_rev, edit->deleting};
         err = status_error(data_catalog_apply(&change, commit_allowed, &epoch, new_rev));
     }
     if (err) skill_registry_release(next);
-    else {
-        publish(next, edit->deleting ? old : NULL);
+    else publish(next, edit->deleting ? old : NULL);
+    if (!err && !compile_only) {
         const char *cache_error = edit->deleting ?
             (luac_delete(edit->kind, edit->name) ? NULL : "bytecode_io") :
             luac_store(edit->kind, edit->name, &chunk);
@@ -418,7 +420,23 @@ const char *skill_registry_apply(const skill_edit_t *edit, uint32_t epoch, uint6
     if (!edit || (unsigned)edit->kind > SKILL_LIB || !skill_name_valid(edit->name))
         return "invalid_name";
     if (atomic_flag_test_and_set(&writing)) return "busy";
-    const char *error = current && data_store_ready() ? mutate(edit, epoch, new_rev) : "storage_unavailable";
+    const char *error = current && data_store_ready() ? mutate(edit, epoch, new_rev, false) : "storage_unavailable";
     atomic_flag_clear(&writing);
     return error;
+}
+
+const char *skill_registry_compile(skill_kind_t kind, const char *name, uint64_t rev, uint32_t epoch)
+{
+    if (atomic_flag_test_and_set(&writing)) return "busy";
+    char *src = alloc_zero(ENGINE_SOURCE_MAX);
+    skill_entry_t file;
+    const char *err = !current || !luac_available() ? "bytecode_unavailable" :
+        src ? skill_registry_read(kind, name, rev, src, ENGINE_SOURCE_MAX, &file) : "memory";
+    if (!err) {
+        skill_edit_t edit = {.kind = kind, .name = name, .data = src, .size = file.size};
+        err = mutate(&edit, epoch, NULL, true);
+    }
+    free(src);
+    atomic_flag_clear(&writing);
+    return err;
 }

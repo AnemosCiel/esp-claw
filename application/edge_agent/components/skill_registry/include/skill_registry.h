@@ -51,6 +51,9 @@ const char *skill_registry_read(skill_kind_t kind, const char *name, uint64_t ex
 // expected_rev is zero for creates and the exact file revision for replacements/deletes.
 const char *skill_registry_apply(const skill_edit_t *edit, uint32_t epoch, uint64_t *new_rev);
 
+// Rebuild a stored revision and refresh its view without writing DATA again.
+const char *skill_registry_compile(skill_kind_t kind, const char *name, uint64_t rev, uint32_t epoch);
+
 typedef struct skill_snapshot skill_snapshot_t;
 
 typedef struct {

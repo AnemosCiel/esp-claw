@@ -5,3 +5,4 @@
 
 // Called once at boot. On success the workers own link until reset.
 bool ctrl_usb_start(ctrl_link_t *link);
+void ctrl_usb_post(unsigned session, const char *json);
