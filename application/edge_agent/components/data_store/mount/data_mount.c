@@ -175,6 +175,14 @@ static esp_err_t probe(void)
         return ESP_ERR_INVALID_STATE;
     }
 
+    // IDF 6.1.1 with 4 KiB WL writes through to the partition. Its optional
+    // CTRL_SYNC hook only forces an extra dummy-sector move (128 programs)
+    // per FatFs sync. Keep f_sync/sync_fs and the normal erase-driven moves.
+    static esp_blockdev_ops_t fat_ops;
+    fat_ops = *wl->ops;
+    fat_ops.sync = NULL;
+    wl->ops = &fat_ops;
+
     status = MOUNT_INVALID_FAT;
     // Production uses a superfloppy. Reject a BPB extending beyond the logical
     // partition before FatFs sees it (WL maps logical addresses modulo size).

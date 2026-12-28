@@ -109,6 +109,12 @@ static bool unambiguous(const cJSON *obj)
     return !get(obj, "tool_calls") && !get(obj, "function_call") && !get(obj, "call_id");
 }
 
+static bool greeting_end(const char *s)
+{
+    return !*s || same(s, "喵") || same(s, "喵呜") || same(s, "喵呀") ||
+           same(s, "喵呢") || same(s, "nya");
+}
+
 // A closed greeting vocabulary, with optional interjection and invitation.
 // Never accept arbitrary suffixes (names, personal details or tool results).
 static bool generic(const char *line)
@@ -130,9 +136,10 @@ static bool generic(const char *line)
     for (size_t i = 0; i <= sizeof(openings) / sizeof(*openings); ++i) {
         size_t n = i ? strlen(openings[i - 1]) : 0;
         if (i && strncmp(line, openings[i - 1], n)) continue;
-        if (!line[n]) return true;
+        if (greeting_end(line + n)) return true;
         for (size_t j = 0; j < sizeof(prompts) / sizeof(*prompts); ++j) {
-            if (same(line + n, prompts[j])) return true;
+            size_t m = strlen(prompts[j]);
+            if (!strncmp(line + n, prompts[j], m) && greeting_end(line + n + m)) return true;
         }
     }
     return false;

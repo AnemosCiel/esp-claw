@@ -125,6 +125,8 @@ const char *qr_lua_run(const qr_lua_input_t *in, qr_lua_result_t *out)
     }
     lua_pushcfunction(L, prepare);
     int status = lua_pcall(L, 0, 1, 0), nresults = 0;
+    // VM setup and the initial luac partition read consume wall time only.
+    r.start = esp_timer_get_time();
     if (status == LUA_OK && !(r.error = interrupted(&r))) {
         lua_sethook(L, budget, LUA_MASKCOUNT, STEP);
         status = lua_resume(L, NULL, 0, &nresults);

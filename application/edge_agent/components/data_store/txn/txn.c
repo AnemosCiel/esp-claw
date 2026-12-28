@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "catalog.h"
 
+#include <inttypes.h>
 #include <stddef.h>
 #include <string.h>
 #include <strings.h>
+#include "esp_log.h"
+#ifdef ESP_PLATFORM
+#include "esp_system.h"
+#endif
 
 // J0 is the next durable intent; J1 remains the last durable commit until
 // the switch is checked. Either slot suffices during a torn sector rewrite.
@@ -574,6 +579,8 @@ static data_status_t load_slots(slot_t *pair, page_t *page)
     return DATA_OK;
 }
 
+static data_status_t migrate_scripts(void);
+
 static data_status_t recover_slots(slot_t *pair)
 {
     page_t *page = ds_alloc(sizeof(*page));
@@ -606,7 +613,7 @@ static data_status_t recover_slots(slot_t *pair)
                 return ds_fault("profile_missing_journal");
             }
         }
-        return DATA_OK;
+        return migrate_scripts();
     }
     const journal_t *chosen;
     bool committed = commit->state == VALID_SLOT;
@@ -641,7 +648,15 @@ static data_status_t recover_slots(slot_t *pair)
         }
     }
     if ((flags | creating) != chosen->edit.flags) return ds_fault("marker_conflict");
-    return finish(chosen, committed);
+    // A profile conflict must leave even unrelated legacy files untouched.
+    // Only a Lua journal can need moved siblings before it can be checked.
+    const char *rel = chosen->edit.rel;
+    if (matches(rel, "", ".lua") || matches(rel, "Library/", ".lua")) {
+        DS_TRY(migrate_scripts());
+        return finish(chosen, committed);
+    }
+    DS_TRY(finish(chosen, committed));
+    return migrate_scripts();
 }
 
 // Move transaction siblings too, so a reset halfway through migration can
@@ -663,10 +678,56 @@ static data_status_t migrate_lua(const char *leaf, void *ctx)
     return ds_type(to) == DS_ABSENT ? ds_move(from, to) : DATA_OK;
 }
 
-data_status_t ds_recover(void)
+static data_status_t migrate_scripts(void)
 {
     DS_TRY(ds_visit("scripts", migrate_lua, "scripts"));
-    DS_TRY(ds_visit("lib", migrate_lua, "lib"));
+    return ds_visit("lib", migrate_lua, "lib");
+}
+
+// Examine only paths from a CRC-checked journal. Never mutate media or
+// replace the original fault reason while collecting recovery evidence.
+typedef struct {
+    const char *kind;
+    uint32_t size;
+} evidence_t;
+
+static evidence_t evidence(const char *path, const edit_t *edit)
+{
+    ds_sum_t sum;
+    bool exists;
+    if (ds_file_sum(path, &sum, &exists) != DATA_OK) return (evidence_t){"io", 0};
+    if (!exists) return (evidence_t){"missing", 0};
+    return (evidence_t){same_sum(sum, edit->next.sum) ? "next" :
+                        same_sum(sum, edit->previous.sum) ? "prev" : "other", sum.size};
+}
+
+static void log_recovery(const slot_t *pair, data_status_t rc)
+{
+    const journal_t *j0 = pair[PREPARE].state == VALID_SLOT ? &pair[PREPARE].journal : NULL;
+    const journal_t *j1 = pair[COMMIT].state == VALID_SLOT ? &pair[COMMIT].journal : NULL;
+    const edit_t *edit = j0 ? &j0->edit : j1 ? &j1->edit : NULL;
+    bool committed = j1 && (!j0 || !memcmp(j0, j1, sizeof(*j0)));
+    evidence_t live = {"?", 0}, del = live, backed = live, staged = live;
+    paths_t paths;
+    if (edit && paths_for(edit->rel, &paths, false) == DATA_OK) {
+        live = evidence(paths.live, edit);
+        del = evidence(paths.tomb, edit);
+        backed = evidence(paths.backup, edit);
+        staged = evidence(paths.pending, edit);
+    }
+    int reset = 0;
+#ifdef ESP_PLATFORM
+    reset = esp_reset_reason();
+#endif
+    ESP_LOGE("data_store", "recover=%s reset=%d rel=%s committed=%d j0=%" PRIu64 " j1=%" PRIu64
+             " current=%s:%" PRIu32 " del=%s:%" PRIu32 " backed=%s:%" PRIu32 " staged=%s:%" PRIu32,
+             rc == DATA_READ_ONLY ? data_store_reason() : data_status_name(rc), reset,
+             edit ? edit->rel : "-", committed, j0 ? j0->edit.seq : 0, j1 ? j1->edit.seq : 0,
+             live.kind, live.size, del.kind, del.size, backed.kind, backed.size, staged.kind, staged.size);
+}
+
+data_status_t ds_recover(void)
+{
     last_seq = 0;
     have_baseline = false;
     known_flags = 0;
@@ -679,6 +740,8 @@ data_status_t ds_recover(void)
     if (rc == DATA_OK) {
         if (!current_index->rev) current_index->rev = 1;
         ds_catalog_compact(current_index);
+    } else {
+        log_recovery(pair, rc);
     }
     ds_free(pair, 2 * sizeof(*pair));
     return rc;

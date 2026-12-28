@@ -260,7 +260,10 @@ static int deinit(lua_State *L)
         d = pads[hw_pin(L, 1)].device;
         if (d && owner != HW_NONE && d->owner != owner) return luaL_error(L, "pin_busy");
     }
-    return hw_result(L, release(d));
+    int64_t start = esp_timer_get_time();
+    esp_err_t err = release(d);
+    hw_account(L, start);
+    return hw_result(L, err);
 }
 
 static int reset(lua_State *L)

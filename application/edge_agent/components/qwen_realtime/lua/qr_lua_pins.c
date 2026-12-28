@@ -52,6 +52,7 @@ static int setup_gpio(lua_State *L)
     int pull = luaL_checkoption(L, 3, mode == 3 ? "up" : mode == 4 ? "down" : "none", pulls);
     if (pin == BOARD_GPIO_BOOT && (mode != 0 || pull != 0)) return luaL_error(L, "pin_denied");
     hw_pad_t pad = {pin, modes[mode]};
+    int64_t start = esp_timer_get_time();
     digital_t *gpio = (digital_t *)hw_claim(L, HW_GPIO, pin, &pad, 1, sizeof(*gpio), detach);
     gpio->output = mode == 1 || mode == 2;
     gpio_config_t config = {
@@ -61,7 +62,9 @@ static int setup_gpio(lua_State *L)
         .pull_down_en = pull == 2,
     };
     if (gpio->output) gpio_set_level(pin, 0);
-    return hw_ready(L, &gpio->dev, gpio_config(&config));
+    esp_err_t err = gpio_config(&config);
+    hw_account(L, start);
+    return hw_ready(L, &gpio->dev, err);
 }
 
 static int read_gpio(lua_State *L)
@@ -236,6 +239,7 @@ static int start_pwm(lua_State *L, int pin, int hz, lua_Number duty, int bits)
 {
     int channel = hw_free_id(L, HW_PWM, SOC_LEDC_CHANNEL_NUM);
     hw_pad_t pad = {pin, "ledc"};
+    int64_t start = esp_timer_get_time();
     pwm_t *pwm = (pwm_t *)hw_claim(L, HW_PWM, channel, &pad, 1, sizeof(*pwm), close_pwm);
     pwm->bits = bits;
     pwm->timer = -1;
@@ -248,6 +252,7 @@ static int start_pwm(lua_State *L, int pin, int hz, lua_Number duty, int bits)
         err = ledc_channel_config(&cfg);
         pwm->running = err == ESP_OK;
     }
+    hw_account(L, start);
     return hw_ready(L, &pwm->dev, err);
 }
 
@@ -324,6 +329,7 @@ static int setup_adc(lua_State *L)
     int db = hw_option(L, 2, 12, 0, 12);
     luaL_argcheck(L, db == 0 || db == 2 || db == 6 || db == 12, 2, "invalid attenuation");
     hw_pad_t pad = {pin, "adc1"};
+    int64_t start = esp_timer_get_time();
     analog_t *a = (analog_t *)hw_claim(L, HW_ADC, pin - 42, &pad, 1, sizeof(*a), close_adc);
     // S31 has one physical range. The Lua attenuation selector scales only the
     // 12-bit view, relative to full scale at 12 dB. Millivolts remain physical.
@@ -340,6 +346,7 @@ static int setup_adc(lua_State *L)
     }
     adc_oneshot_chan_cfg_t channel = {.atten = ADC_ATTEN_DB_0, .bitwidth = ADC_BITWIDTH_DEFAULT};
     if (err == ESP_OK) err = adc_oneshot_config_channel(adc, a->dev.id, &channel);
+    hw_account(L, start);
     return hw_ready(L, &a->dev, err);
 }
 
@@ -347,7 +354,9 @@ static int sample(lua_State *L, bool millivolts)
 {
     analog_t *a = (analog_t *)hw_get(L, HW_ADC, hw_pin(L, 1));
     int channel = a->dev.id, raw, mv;
+    int64_t start = esp_timer_get_time();
     esp_err_t err = adc_oneshot_read(adc, channel, &raw);
+    hw_account(L, start);
     if (err != ESP_OK) return hw_result(L, err);
     if (millivolts && cal && adc_cali_chan_raw_to_voltage(cal, channel, raw, &mv) == ESP_OK) {
         lua_pushinteger(L, mv);
