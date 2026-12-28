@@ -14,10 +14,10 @@ const PERSONA_VOICES: { id: PersonaVoice; zh: string; en: string; hint: string }
   { id: 'Momo', zh: 'Momo · 茉兔', en: 'Momo', hint: '内置音色 01 · 默认自然灵动、偶尔嘴硬' },
   { id: 'Cici', zh: 'Cici · 绵绵', en: 'Cici', hint: '内置音色 02 · 默认温柔从容、善意轻腹黑' },
   { id: 'Tina', zh: 'Tina · 甜甜', en: 'Tina', hint: '内置音色 03 · 默认元气活泼、体贴放轻声' },
-  { id: 'Custom', zh: 'Custom · 自定义（猫娘）', en: 'Custom (Catgirl)', hint: '自定义复刻音色独立人设 · 默认傲娇黏人猫娘，说话带“喵/喵呜/nya”口癖' },
+  { id: 'Custom', zh: 'Custom · 自定义（猫娘）', en: 'Custom (Catgirl)', hint: '自定义复刻音色独立人设 · 默认傲娇护短猫娘（喊主人/自称本喵、连读尾音啦喵/呢喵）' },
 ];
 
-const LIMITS = { character: 240, growth: 192, persona: 192, relation: 120, care: 96, memory: 128 };
+const LIMITS = { character: 240, growth: 192, persona: 384, relation: 120, care: 96, memory: 128 };
 const utf8Bytes = (s: string) => new TextEncoder().encode(s).length;
 const cleanLine = (s: string, max: number) =>
   typeof s === 'string' &&
