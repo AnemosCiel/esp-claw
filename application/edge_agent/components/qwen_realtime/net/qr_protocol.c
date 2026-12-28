@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qr_protocol.h"
 
-#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
-#include <strings.h>
 #include "esp_log.h"
 #include "s31_json.h"
 
@@ -74,9 +72,9 @@ void qr_dialog_settle(qr_dialog_t *d, qr_session_t *s, bool listening, int64_t n
     d->followup_deadline_us = now_us + (f->question ? 30 : f->light_ok ? 8 : ordinary) * 1000000LL;
 }
 
-static qr_piece_result_t discard(qr_fragment_t *s)
+static qr_piece_result_t discard(qr_fragment_t *s, const char *reason)
 {
-    *s = (qr_fragment_t){0};
+    *s = (qr_fragment_t){.drop_reason = reason};
     return QR_DROP;
 }
 
@@ -88,16 +86,22 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
     }
     if (offset < 0 || total < 0 || count < 0 || offset > total || count > total - offset ||
         (count && !data) || (!count && total)) {
-        return discard(s);
+        return discard(s, "fragment_bounds");
     }
     if (!offset) {
         if (opcode == WS_TEXT) {
+            // A second message must not inherit the first one's wire snapshot.
+            if (s->continuation || s->frame_received < s->frame_length) {
+                return discard(s, "fragment_restart");
+            }
             *s = (qr_fragment_t){0};
-        } else if (opcode != WS_CONT || !s->continuation) {
-            return discard(s);
+        } else if (opcode != WS_CONT) {
+            return discard(s, "fragment_opcode");
+        } else if (!s->continuation) {
+            return discard(s, "fragment_continuation");
         }
         if ((size_t)total > QR_MESSAGE_MAX - s->used) {
-            return discard(s);
+            return discard(s, "fragment_oversize");
         }
         s->continuation = false;
         s->opcode = opcode;
@@ -106,7 +110,7 @@ qr_piece_result_t qr_fragment_push(qr_fragment_t *s, char *dst, int opcode, bool
         s->frame_length = total;
     } else if (s->frame_received != offset || s->frame_length != total ||
                s->opcode != opcode || s->fin != fin || s->continuation) {
-        return discard(s);
+        return discard(s, "fragment_sequence");
     }
     if (count) {
         memcpy(dst + s->used, data, (size_t)count);
@@ -264,39 +268,39 @@ static bool optional_string(const cJSON *obj, const char *key, const char *expec
     return !item || equals(cJSON_GetStringValue(item), expected);
 }
 
+static qr_action_t invalid(qr_event_t *event, const char *reason)
+{
+    event->invalid_reason = reason;
+    return QR_INVALID;
+}
+
 // Legacy acknowledgements omit part or all of the format. Only an explicit,
 // valid PCM echo can override our request, and never after playback starts.
-static bool accept_output(qr_session_t *s, const cJSON *root)
+static const char *output_error(qr_session_t *s, const cJSON *root)
 {
     const cJSON *obj = root;
-    const char *path[] = {"session", "audio", "output", "format"};
+    static const char *const path[] = {"session", "audio", "output", "format"};
     for (size_t i = 0; i < sizeof(path) / sizeof(path[0]); ++i) {
         obj = cJSON_GetObjectItemCaseSensitive(obj, path[i]);
-        if (!obj) {
-            return true;
-        }
-        if (!unique_fields(obj)) {
-            return false;
-        }
+        if (!obj) return NULL;
+        if (!unique_fields(obj)) return path[i];
         if (i == 0 && !optional_string(obj, "output_audio_format", "pcm")) {
-            return false;
+            return "output_audio_format";
         }
     }
+    if (!optional_string(obj, "type", "pcm")) return "format_type";
+    if (!optional_string(obj, "sample_format", "s16le")) return "sample_format";
+    if (!optional_string(obj, "channel_layout", "mono")) return "channel_layout";
     const cJSON *channels = cJSON_GetObjectItemCaseSensitive(obj, "channels");
-    if (!optional_string(obj, "type", "pcm") || !optional_string(obj, "sample_format", "s16le") ||
-        !optional_string(obj, "channel_layout", "mono") ||
-        (channels && (!cJSON_IsNumber(channels) || channels->valuedouble != 1))) {
-        return false;
-    }
+    if (channels && (!cJSON_IsNumber(channels) || channels->valuedouble != 1)) return "channels";
     const cJSON *rate = cJSON_GetObjectItemCaseSensitive(obj, "sample_rate");
     if (rate) {
         double hz = rate->valuedouble;
-        if (!cJSON_IsNumber(rate) || (hz != 16000 && hz != 24000) || (s->updated && hz != s->output_hz)) {
-            return false;
-        }
+        if (!cJSON_IsNumber(rate) || (hz != 16000 && hz != 24000)) return "sample_rate";
+        if (s->updated && hz != s->output_hz) return "rate_change";
         s->output_hz = (unsigned)hz;
     }
-    return true;
+    return NULL;
 }
 
 // A ring eviction may never restore permission to execute a call.
@@ -375,16 +379,16 @@ static bool stage_call(qr_session_t *s, const cJSON *item, bool final)
     return true;
 }
 
-static qr_action_t completed_tools(qr_session_t *s, const cJSON *response)
+static qr_action_t completed_tools(qr_session_t *s, const cJSON *response, qr_event_t *event)
 {
     const cJSON *output = cJSON_GetObjectItemCaseSensitive(response, "output");
     if (output && !cJSON_IsArray(output)) {
-        return QR_INVALID;
+        return invalid(event, "done_output");
     }
     const cJSON *item;
     cJSON_ArrayForEach(item, output) {
         if (equals(field(item, "type"), "function_call") && !stage_call(s, item, true)) {
-            return QR_INVALID;
+            return invalid(event, "done_call");
         }
     }
     unsigned memories = 0, volumes = 0;
@@ -529,48 +533,28 @@ bool qr_dispatch_tools(qr_session_t *s, bool (*light)(uint8_t, uint8_t, uint8_t)
 }
 #endif
 
-// Only log identifiers and a short, single-line diagnostic. Never echo
-// reflected credentials, header values or an entire error object.
-static const char *error_text(const char *s, bool message, char out[65])
+// Cloud errors can reflect the request even in fields that look like tokens.
+// Log only constants. The raw message is used solely to classify cancel races.
+static const char *error_token(const char *value)
 {
-    if (!s || !*s) return "-";
-    size_t n = 0;
-    for (; *s && n < 64; ++s) {
-        unsigned char c = *s;
-        if (message && (c == '\r' || c == '\n' || c == ':' || c == '=')) break;
-        if (message && (c < ' ' || c > '~')) continue;
-        if (!strncasecmp(s, "sk-", 3) || !strncasecmp(s, "sk_", 3) ||
-            !strncasecmp(s, "eyJ", 3)) return "[redacted]";
-        if (!message) {
-            if (!isalnum(c) && c != '_' && c != '-' && c != '.') return "[redacted]";
-        } else {
-            static const char *const sensitive[] = {
-                "authorization", "bearer", "basic ", "cookie", "password", "secret",
-                "token", "api_key", "api-key", "api key", "apikey", "header",
-            };
-            for (size_t i = 0; i < sizeof(sensitive) / sizeof(sensitive[0]); ++i) {
-                if (!strncasecmp(s, sensitive[i], strlen(sensitive[i]))) return "[redacted]";
-            }
-        }
-        out[n++] = c;
+    static const char *const known[] = {
+        "InvalidApiKey", "InvalidApiKeyError", "invalid_api_key", "AccessDenied",
+        "Throttling", "RateLimitExceeded", "QuotaExceeded", "insufficient_quota",
+        "response_cancel_not_active", "invalid_request_error", "invalid_value",
+        "InvalidParameter", "InvalidRequest", "server_error", "authentication_error",
+        "rate_limit_error", "internal_error", "InternalError",
+    };
+    if (!value) return "-";
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
+        if (equals(value, known[i])) return known[i];
     }
-    out[n] = 0;
-    return n ? out : "-";
+    return "other";
 }
 
 static void log_server_error(const cJSON *err, const char *source)
 {
-    char code[65], type[65], message[65];
-    const cJSON *id = cJSON_GetObjectItemCaseSensitive(err, "code");
-    const char *label = error_text(cJSON_GetStringValue(id), false, code);
-    if (cJSON_IsNumber(id)) {
-        snprintf(code, sizeof(code), "%d", id->valueint);
-        label = code;
-    }
-    ESP_LOGW("qwen_ws", "DashScope %s code=%s type=%s message=%s", source,
-             label,
-             error_text(field(err, "type"), false, type),
-             error_text(field(err, "message"), true, message));
+    ESP_LOGW("qwen_ws", "DashScope %s code=%s type=%s", source,
+             error_token(field(err, "code")), error_token(field(err, "type")));
 }
 
 static qr_action_t server_error(const cJSON *root)
@@ -637,9 +621,8 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
     const cJSON *response = cJSON_GetObjectItemCaseSensitive(root, "response");
     const char *id = response ? field(response, "id") : field(root, "response_id");
     if (equals(type, "response.created")) {
-        if (!unique_fields(response) || !id || !*id || strlen(id) >= sizeof(s->response_id)) {
-            return QR_INVALID;
-        }
+        if (!unique_fields(response)) return invalid(event, "created_fields");
+        if (!id || !*id || strlen(id) >= sizeof(s->response_id)) return invalid(event, "created_id");
         if (s->retired_create && !s->user_turn) {
             strcpy(s->silent_id, id);
             s->retired_create = false;
@@ -705,7 +688,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
     bool accept_calls = s->tools_allowed;
     accept_calls |= s->followup.guard_end;
     if (equals(type, "response.function_call_arguments.done")) {
-        return !accept_calls || stage_call(s, root, false) ? QR_IGNORE : QR_INVALID;
+        return !accept_calls || stage_call(s, root, false) ? QR_IGNORE : invalid(event, "stream_call");
     }
     if (equals(type, "response.done")) {
         s->active = false;
@@ -713,7 +696,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
         s->followup.guard_end = false;
         s->tools_allowed = false;
         if (!unique_fields(response)) {
-            return QR_INVALID;
+            return invalid(event, "done_fields");
         }
         const char *status = field(response, "status");
         s->turn_completed = (allowed || s->speech_only) && equals(status, "completed");
@@ -742,7 +725,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
             return QR_MUTE;
         }
         if (accept_calls && equals(status, "completed")) {
-            qr_action_t action = completed_tools(s, response);
+            qr_action_t action = completed_tools(s, response, event);
             if (!allowed) {
                 // A strict acknowledgement may request A2's natural farewell.
                 // Never dispatch the remaining commands or start a second tool job.
@@ -780,7 +763,7 @@ static qr_action_t response_event(qr_session_t *s, const cJSON *root, const char
     if (equals(type, "response.audio.delta")) {
         event->value = field(root, "delta");
         if (!event->value || !*event->value || strlen(event->value) % 4) {
-            return QR_INVALID;
+            return invalid(event, "audio_delta");
         }
         s->has_audio = true;
         return QR_AUDIO;
@@ -820,9 +803,8 @@ static qr_action_t session_event(qr_session_t *s, const cJSON *root, const char 
         return QR_UPDATE;
     }
     if ((s->phase == QR_WAIT_UPDATED || s->phase == QR_READY) && equals(type, "session.updated")) {
-        if (!accept_output(s, root)) {
-            return QR_INVALID;
-        }
+        const char *reason = output_error(s, root);
+        if (reason) return invalid(event, reason);
         if (s->updated) {
             return QR_IGNORE;
         }
@@ -1069,9 +1051,10 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     *event = (qr_event_t){0};
     const cJSON *root = event->root = s31_json_parse(json, length, QR_MESSAGE_MAX,
                                                       JSON_DEPTH_LIMIT, JSON_NODE_LIMIT);
-    if (!unique_fields(root)) return QR_INVALID;
+    if (!root) return invalid(event, length ? "json_parse" : "json_empty");
+    if (!unique_fields(root)) return invalid(event, "root_fields");
     const char *type = field(root, "type");
-    if (!type) return QR_INVALID;
+    if (!type) return invalid(event, "event_type");
     return guarded_event(s, root, type, event);
 }
 

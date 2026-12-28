@@ -35,6 +35,7 @@ typedef struct {
     int opcode;
     bool fin;
     bool continuation;
+    const char *drop_reason; // Local diagnostic token, set only on QR_DROP.
 } qr_fragment_t;
 
 typedef enum { QR_MORE, QR_COMPLETE, QR_DROP } qr_piece_result_t;
@@ -125,6 +126,7 @@ typedef enum {
 typedef struct {
     enum { QR_STOP_NONE, QR_STOP_CANCELLED, QR_STOP_INCOMPLETE } server_stop;
     const char *stop_reason; // Fixed local label, never a server string.
+    const char *invalid_reason; // Local diagnostic token, set only on QR_INVALID.
     bool revoke_tools; // The server withdrew this input or completed response.
     bool greeting; // QR_BEGIN sourced by the one manual wake request.
     bool silent; // This response event belongs to the refresh, including its terminal event.

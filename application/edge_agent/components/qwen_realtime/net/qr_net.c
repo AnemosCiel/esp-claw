@@ -208,6 +208,14 @@ static void fail_reply(net_t *n, const char *branch)
     ESP_LOGW(TAG, "NET_REPLY branch=%s", branch);
 }
 
+// TX and the WebSocket callback must not read RX-owned session state.
+static void fail_frame(net_t *n, const char *branch, size_t length)
+{
+    fail(n, NET_FRAME);
+    ESP_LOGW(TAG, "NET_FRAME branch=%s prefetch=%d wire=%d len=%zu",
+             branch, n->prefetch_deadline_us != 0, atomic_load(&n->wire), length);
+}
+
 static void collect_fragment(net_t *n, const esp_websocket_event_data_t *d)
 {
     if (d->op_code & 0x08) {
@@ -224,14 +232,19 @@ static void collect_fragment(net_t *n, const esp_websocket_event_data_t *d)
         n->incoming_epoch = qr_voice_epoch();
         n->incoming_us = esp_timer_get_time();
     }
+    size_t used = n->fragment.used;
     qr_piece_result_t result = qr_fragment_push(&n->fragment, n->incoming, d->op_code, d->fin,
                                                d->payload_offset, d->payload_len, d->data_ptr, d->data_len);
     if (result == QR_DROP) {
         // The discarded message may have been a turn boundary. Resynchronize
         // with a fresh session instead of playing audio from the wrong turn.
+        fail(n, NET_FRAME);
+        ESP_LOGW(TAG, "NET_FRAME branch=%s prefetch=%d wire=%d opcode=%d fin=%d offset=%d total=%d len=%d used=%zu",
+                 n->fragment.drop_reason, n->prefetch_deadline_us != 0, n->incoming_wire,
+                 d->op_code, d->fin, d->payload_offset, d->payload_len, d->data_len, used);
         xQueueSend(n->free_slots, &n->incoming, 0);
         n->incoming = NULL;
-        fail(n, NET_FRAME);
+        atomic_fetch_sub(&n->pending_packets, 1);
     } else if (result == QR_COMPLETE) {
         packet_t packet = {
             .data = n->incoming,
@@ -243,6 +256,7 @@ static void collect_fragment(net_t *n, const esp_websocket_event_data_t *d)
         if (xQueueSend(n->packets, &packet, 0) != pdTRUE) {
             xQueueSend(n->free_slots, &n->incoming, 0);
             fail(n, NET_BACKLOG);
+            atomic_fetch_sub(&n->pending_packets, 1);
         }
         n->incoming = NULL;
         n->fragment = (qr_fragment_t){0};
@@ -415,7 +429,7 @@ static void upload_wake(net_t *n, const control_t *cmd)
     size_t samples = 0;
     const int16_t *pcm = qr_wake_input(&samples);
     if (!pcm || !samples) {
-        fail(n, NET_FRAME);
+        fail_frame(n, "wake_input", samples * sizeof(*pcm));
         return;
     }
     char *scratch = n->buf->append;
@@ -465,7 +479,7 @@ static bool send_alarm(net_t *n, const qr_timer_info_t *alarm)
     if (len <= 0 || len >= (int)sizeof(message) ||
         !cJSON_PrintPreallocated(&text, frame + sizeof(prefix) - 1,
                                  sizeof(n->buf->append) - sizeof(prefix) - sizeof(suffix), false)) {
-        fail(n, NET_FRAME);
+        fail_frame(n, "alarm_encode", len > 0 ? (size_t)len : 0);
         return false;
     }
     size_t used = strlen(frame);
@@ -481,10 +495,14 @@ static void transmit_control(net_t *n, const control_t *cmd)
         if (!qr_farewell_transmit(&n->buf->session.calls[0], n->buf->update, sizeof(n->buf->update),
                                   send_farewell, n)) fail(n, NET_TX);
         break;
-    case CTRL_UPDATE:
+    case CTRL_UPDATE: {
+        size_t len = strlen(n->buf->update);
         atomic_store(&n->wire, WIRE_UPDATE);
-        send_text(n, n->buf->update, strlen(n->buf->update));
+        if (send_text(n, n->buf->update, len)) {
+            ESP_LOGI(TAG, "session.update sent prefetch=%d len=%zu", n->prefetch_deadline_us != 0, len);
+        }
         break;
+    }
     case CTRL_WAKE:
         upload_wake(n, cmd);
         break;
@@ -500,7 +518,7 @@ static void transmit_control(net_t *n, const control_t *cmd)
     }
     case CTRL_VAD:
         if (!qr_restore_vad(scratch, sizeof(n->buf->append), cmd->vad_mode)) {
-            fail(n, NET_FRAME);
+            fail_frame(n, "vad_encode", 0);
         } else {
             send_text(n, scratch, strlen(scratch));
         }
@@ -511,7 +529,7 @@ static void transmit_control(net_t *n, const control_t *cmd)
                            "{\"type\":\"response.cancel\",\"event_id\":\"qr_cancel_%" PRIu32 "\"}",
                            cmd->cancel_id);
         if (len > 0 && (size_t)len < sizeof(n->buf->append)) send_text(n, scratch, (size_t)len);
-        else fail(n, NET_FRAME);
+        else fail_frame(n, "cancel_encode", len > 0 ? (size_t)len : 0);
         break;
     }
     }
@@ -604,7 +622,8 @@ static void audio_delta(net_t *n, const char *delta, int64_t arrival_us, bool si
                               (const unsigned char *)delta, strlen(delta)) != 0 ||
         bytes == 0 || bytes % sizeof(int16_t)) {
         qr_greeting_abort();
-        if (!silent) fail(n, NET_FRAME);
+        if (!silent) fail_frame(n, "audio_decode", strlen(delta));
+        else ESP_LOGW(TAG, "prefetch_audio_decode len=%zu", strlen(delta));
         return;
     }
     if (silent || n->greeting_turn) qr_greeting_pcm(n->rx_pool->decoded, bytes / sizeof(int16_t));
@@ -700,22 +719,16 @@ static void prefetch_packet(net_t *n, qr_action_t action, qr_event_t *event, int
         send_update(n);
         return;
     case QR_ENABLE:
-        if (arrival_us < n->update_us) fail(n, NET_FRAME);
-        else commit_wake(n);
+        commit_wake(n);
         return;
     case QR_WAKE_COMMITTED: {
-        if (arrival_us < n->wake_us.upload) fail(n, NET_FRAME);
-        else if (enqueue(n, (control_t){.kind = CTRL_CREATE})) {
+        if (enqueue(n, (control_t){.kind = CTRL_CREATE})) {
             s->wake_response = true;
             s->silent_wake = true;
         }
         return;
     }
     case QR_BEGIN:
-        if (!event->greeting || !event->silent) {
-            fail(n, NET_FRAME);
-            return;
-        }
         qr_greeting_begin(s);
         break;
     case QR_AUDIO:
@@ -810,14 +823,46 @@ static bool small_talk(const char *text)
     return !*text;
 }
 
+// Only acknowledgements are ordered against their matching request. A queued
+// notification or an error is not an early session.updated acknowledgement.
+static const char *packet_error(const net_t *n, const packet_t *packet, qr_action_t action,
+                                const qr_event_t *event)
+{
+    if (action == QR_INVALID) return event->invalid_reason;
+    if (action == QR_ENABLE) {
+        if (packet->arrival_us < n->update_us) return "update_order";
+        if (packet->wire < WIRE_UPDATE) return "update_wire";
+    }
+    if (action == QR_WAKE_COMMITTED) {
+        if (packet->arrival_us < n->wake_us.upload) return "commit_order";
+        if (packet->wire < WIRE_COMMIT) return "commit_wire";
+    }
+    if (action == QR_BEGIN) {
+        if (event->greeting && packet->wire < WIRE_CREATE) return "create_wire";
+        if (n->prefetch_deadline_us && (!event->greeting || !event->silent)) return "prefetch_begin";
+    }
+    return NULL;
+}
+
+static const char *frame_type(const qr_event_t *event)
+{
+    static const char *const known[] = {
+        "session.created", "session.updated", "error", "rate_limits.updated", "input_audio_buffer.committed",
+        "response.created", "response.done", "response.audio.delta", "response.function_call_arguments.done",
+    };
+    const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event->root, "type"));
+    if (!type) return "-";
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
+        if (!strcmp(type, known[i])) return known[i];
+    }
+    return "other";
+}
+
 static void handle_packet(net_t *n, const packet_t *packet)
 {
     qr_event_t event;
     qr_session_t *session = &n->buf->session;
-    if (session->phase == QR_WAIT_UPDATED && packet->arrival_us < n->update_us) {
-        fail(n, NET_FRAME);
-        return;
-    }
+    int phase = session->phase;
     bool had_audio = session->has_audio; // QR_MUTE clears this in the parser.
     if (session->farewell_deadline_us && session->awaiting_reply) {
         session->wait_for_speech = packet->wire != WIRE_FAREWELL;
@@ -826,10 +871,20 @@ static void handle_packet(net_t *n, const packet_t *packet)
     qr_voice_observe(&n->voice, session);
     // Snapshot the outgoing handshake stage at the first fragment, not
     // after dequeue. A queued command cannot authorize an earlier packet.
-    if ((action == QR_ENABLE && packet->wire < WIRE_UPDATE) ||
-        (action == QR_WAKE_COMMITTED && packet->wire < WIRE_COMMIT) ||
-        (action == QR_BEGIN && event.greeting && packet->wire < WIRE_CREATE)) {
+    const char *reason = packet_error(n, packet, action, &event);
+    if (reason) {
         fail(n, NET_FRAME);
+        ESP_LOGW(TAG, "NET_FRAME branch=%s prefetch=%d len=%zu type=%s phase=%d wire=%d update_delta_us=%" PRId64,
+                 reason, n->prefetch_deadline_us != 0, packet->length, frame_type(&event), phase,
+                 packet->wire, n->update_us ? packet->arrival_us - n->update_us : 0);
+        qr_event_free(&event);
+        return;
+    }
+    if (phase == QR_WAIT_UPDATED && packet->arrival_us < n->update_us) {
+        ESP_LOGI(TAG, "pre_update_event type=%s len=%zu wire=%d update_delta_us=%" PRId64,
+                 frame_type(&event), packet->length, packet->wire, packet->arrival_us - n->update_us);
+    }
+    if (action == QR_ENABLE && atomic_load(&n->fault) != NET_OK) {
         qr_event_free(&event);
         return;
     }
@@ -864,10 +919,6 @@ static void handle_packet(net_t *n, const packet_t *packet)
         send_update(n);
         break;
     case QR_ENABLE:
-        if (packet->arrival_us < n->update_us || atomic_load(&n->fault) != NET_OK) {
-            fail(n, NET_FRAME);
-            break;
-        }
         qr_diag_connected(session->output_hz);
         qr_audio_set_ready(n->audio, true, session->output_hz);
         n->wake_us.enabled = esp_timer_get_time();
@@ -1033,9 +1084,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
     case QR_LIMIT_ERROR:
         fail(n, NET_LIMIT);
         break;
-    case QR_INVALID:
-        fail(n, NET_FRAME);
-        break;
+    case QR_INVALID: // Rejected by packet_error before either dispatch path.
     case QR_IGNORE:
         break;
     }
@@ -1170,6 +1219,7 @@ static void reset_session(net_t *n)
     n->greeting_turn = false;
     n->fragment = (qr_fragment_t){0};
     n->incoming = NULL;
+    n->update_us = 0;
     n->ready_us = 0;
     n->speech_end_us = 0;
     atomic_store(&n->hold_uplink, false);
