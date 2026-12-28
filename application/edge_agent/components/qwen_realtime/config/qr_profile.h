@@ -42,7 +42,7 @@ typedef struct {
     uint8_t active; /* 0 = guest, 1..QR_PROFILE_COUNT = manually selected person */
     char character[241];
     char growth[193];
-    char personas[QR_STYLE_COUNT][193];
+    char personas[QR_STYLE_COUNT][385];
     qr_person_t people[QR_PROFILE_COUNT];
 } qr_profile_t;
 

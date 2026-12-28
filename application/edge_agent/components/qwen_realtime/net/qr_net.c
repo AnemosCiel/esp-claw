@@ -188,6 +188,7 @@ typedef struct {
     unsigned barges;
     unsigned overflows;
     bool ended_by_tool;
+    bool local_sleep;
     qr_action_t pending_tool;
     int64_t clear_wait_us;
     uint32_t turn_epoch;
@@ -584,6 +585,7 @@ static void report_turn(net_t *n, const char *reason)
 
 static void cancel_turn(net_t *n)
 {
+    n->local_sleep = false;
     qr_voice_cancel(&n->voice);
     qr_greeting_abort();
     n->pending_tool = QR_IGNORE;
@@ -743,6 +745,30 @@ static bool take_word(const char **text, const char *const words[])
     return false;
 }
 
+// Match the entire ASR item. A question mark, quote or unknown word vetoes it.
+static bool sleep_request(const char *text)
+{
+    static const char *const prefixes[] = {
+        "Sophia", "索菲亚", "索菲娅", "请", "你", "好的", "好吧", "行了", "行吧", "没事了", NULL
+    };
+    static const char *const commands[] = {
+        "关机", "休眠", "退下", "休息", "去休息", "去睡觉", "闭嘴", "安静", "别说了", "不用你了",
+        "没事了", "晚安", "拜拜", "再见", "回见", "先去忙了", "先聊到这里", "先聊到这", NULL
+    };
+    static const char *const particles[] = {"吧", "了", "啊", "呀", "嘛", "哦", "呢", "哈", NULL};
+    static const char *const punctuation[] = {" ", "　", "，", ",", "。", ".", "！", "!", "…", "~", "～", NULL};
+    do {
+        while (take_word(&text, punctuation)) {}
+        // “没事了” can stand alone or introduce a second, explicit dismissal.
+        const char *tail = text;
+        if (take_word(&tail, commands)) {
+            while (take_word(&tail, particles) || take_word(&tail, punctuation)) {}
+            if (!*tail) return true;
+        }
+    } while (take_word(&text, prefixes));
+    return false;
+}
+
 // A destructive model call needs an explicit, complete command from the
 // matching user transcription. Quotes, negations and other speech fail closed.
 static bool clear_request(const char *text)
@@ -811,6 +837,9 @@ static void handle_packet(net_t *n, const packet_t *packet)
         prefetch_packet(n, action, &event, packet->arrival_us);
         qr_event_free(&event);
         return;
+    }
+    if (session->asr != QR_ASR_ACCEPTED || event.revoke_tools || action == QR_TOOLS || action == QR_SLEEP) {
+        n->local_sleep = false;
     }
     if (action == QR_MUTE || action == QR_BARGE || action == QR_BEGIN) {
         atomic_fetch_add(&n->generation, 1);
@@ -978,12 +1007,13 @@ static void handle_packet(net_t *n, const packet_t *packet)
         break;
     case QR_USER_TEXT: {
         buffers_t *b = n->buf;
+        n->local_sleep = session->grant.authorized && !session->call_count && sleep_request(event.value);
         session->grant.clear_requested = clear_request(event.value);
         qr_persona_stage(&b->persona, event.value);
         // Keep the last substantive utterance, never the final "goodbye".
         char excerpt[QR_MEMORY_BYTES + 1];
         if (b->persona.loaded && b->persona.profile.active && !session->speech_only && !b->memory_called &&
-            !session->grant.clear_requested && !small_talk(event.value) &&
+            !n->local_sleep && !session->grant.clear_requested && !small_talk(event.value) &&
             qr_profile_auto_text(event.value, excerpt)) strcpy(b->auto_memory, excerpt);
         break;
     }
@@ -1068,6 +1098,13 @@ static void poll_playback(net_t *n, int64_t arrival_us)
     if (listening && !arrival_us && !n->wake_pending && !s->speaking && !s->active &&
         !s->voice_pending && !s->awaiting_reply && !s->user_turn && !s->tools_allowed &&
         n->pending_tool == QR_IGNORE && !atomic_load(&n->pending_packets)) {
+        // audio.done may precede response.done and its final tool list.
+        if (n->local_sleep && s->turn_completed && s->grant.authorized && !s->call_count) {
+            n->ended_by_tool = true;
+            n->dialog.awake = false;
+            fail(n, NET_SLEEP);
+            return;
+        }
         qr_timer_info_t fired;
         if (qr_timer_poll(n->audio, &fired)) request_alarm(n, &fired);
     }
@@ -1137,6 +1174,7 @@ static void reset_session(net_t *n)
     n->speech_end_us = 0;
     atomic_store(&n->hold_uplink, false);
     n->ended_by_tool = false;
+    n->local_sleep = false;
     n->vad_interrupted = false;
     n->turn_end = NULL;
     n->barges = n->overflows = 0;
@@ -1285,7 +1323,7 @@ static bool run_session(net_t *n)
     close_client(n, &lease);
     const char *reason = reasons[fault];
     if (n->ended_by_tool) {
-        reason = "end_tool";
+        reason = n->local_sleep ? "local_sleep_fallback" : "end_tool";
     } else if (fault == NET_SLEEP) {
         reason = n->ready_us ? "idle_timeout" : "handshake_expired";
     }
