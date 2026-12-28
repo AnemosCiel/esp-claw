@@ -49,7 +49,10 @@ typedef struct {
     char live[DS_PATH_CAP], tomb[DS_PATH_CAP], pending[DS_PATH_CAP], backup[DS_PATH_CAP];
 } paths_t;
 
-static const char *const slots[] = {"state/j0.bin", "state/j1.bin"};
+// f_sync rewrites the containing directory even for a fixed-size overwrite.
+// Keep both that directory and the journal payload independent per phase.
+static const char *const slots[] = {"state/s0/j0.bin", "state/s1/j1.bin"};
+static const char *const legacy[] = {"state/j0.bin", "state/j1.bin"};
 static const char *const markers[] = {"state/seed.ok", "state/qrp1.ok"};
 static const char *const tokens[] = {"SEED1\n", "QRP11\n"};
 static const char tomb[] = DS_TOMBSTONE;
@@ -484,12 +487,12 @@ typedef struct {
     journal_t journal;
 } slot_t;
 
-static data_status_t read_slot(unsigned index, slot_t *out, page_t *page)
+static data_status_t read_slot(const char *rel, unsigned index, slot_t *out, page_t *page)
 {
     char path[DS_PATH_CAP];
-    DS_TRY(ds_path(slots[index], path, false));
+    data_status_t rc = ds_path(rel, path, false);
     size_t n;
-    data_status_t rc = ds_file_read(path, page, sizeof(*page), &n);
+    if (rc == DATA_OK) rc = ds_file_read(path, page, sizeof(*page), &n);
     if (rc == DATA_NOT_FOUND) {
         out->state = ABSENT_SLOT;
         return DATA_OK;
@@ -500,7 +503,7 @@ static data_status_t read_slot(unsigned index, slot_t *out, page_t *page)
     if (i == n) {
         out->state = n == sizeof(*page) ? ZERO_SLOT : SHORT_ZERO_SLOT;
     } else if (n != sizeof(*page)) {
-        return ds_fault("journal_size");
+        out->state = TORN_SLOT;
     } else if (page->crc != ds_crc32(page, offsetof(page_t, crc))) {
         out->state = TORN_SLOT;
     } else if (!memcmp(page->magic, "DSB2", 4)) {
@@ -530,14 +533,14 @@ static bool incomplete(slot_state_t state)
 // Recognize an existing legacy volume (no state directory) and resume an
 // interrupted *initial* all-zero allocation only. Never reconstruct missing
 // journals around existing migrated data, marker files or a live record.
-static data_status_t allocate_slots(slot_t *pair, page_t *page)
+static data_status_t allocate_slots(slot_t *pair, page_t *page, bool legacy_layout)
 {
     for (unsigned i = 0; i < 2; ++i) {
         if (pair[i].state != ZERO_SLOT && !incomplete(pair[i].state)) {
             return ds_fault("journal_missing");
         }
     }
-    const char *const evidence[] = {"profile", "kv"};
+    const char *const evidence[] = {"profile", "kv", "state/slots.bin"};
     for (size_t i = 0; i < sizeof(evidence) / sizeof(*evidence); ++i) {
         char path[DS_PATH_CAP];
         data_status_t rc = ds_path(evidence[i], path, false);
@@ -552,47 +555,91 @@ static data_status_t allocate_slots(slot_t *pair, page_t *page)
             ds_type(paths.pending) != DS_ABSENT || ds_type(paths.tomb) != DS_ABSENT ||
             ds_type(paths.backup) != DS_ABSENT) return ds_fault("journal_missing");
     }
+    char path[DS_PATH_CAP];
+    DS_TRY(ds_path("state/slots.bin", path, true));
+    unsigned missing = 0;
     for (unsigned i = 0; i < 2; ++i) {
-        if (pair[i].state == ZERO_SLOT) continue;
-        char path[DS_PATH_CAP];
-        DS_TRY(ds_path(slots[i], path, true));
+        if (pair[i].state == ABSENT_SLOT) missing |= 1u << i;
+        if (pair[i].state != SHORT_ZERO_SLOT) continue;
+        DS_TRY(ds_path(legacy_layout ? legacy[i] : slots[i], path, false));
         memset(page, 0, sizeof(*page));
-        DS_TRY(ds_file_write(path, page, sizeof(*page), pair[i].state == ABSENT_SLOT));
+        DS_TRY(ds_file_write(path, page, sizeof(*page), false));
+    }
+    DS_TRY(ds_slot_provision(legacy_layout ? legacy : NULL, slots, missing));
+    for (unsigned i = 0; i < 2; ++i) {
         DS_TRY(DS_CUT(i == PREPARE ? "allocate_j0" : "allocate_j1"));
-        DS_TRY(read_slot(i, &pair[i], page));
+        DS_TRY(read_slot(slots[i], i, &pair[i], page));
         if (pair[i].state != ZERO_SLOT) return ds_fault("journal_allocate");
     }
     return DATA_OK;
 }
 
-static data_status_t load_slots(slot_t *pair, page_t *page)
+typedef struct {
+    bool upgrade, mirror;
+} slot_layout_t;
+
+static data_status_t load_slots(slot_t *pair, page_t *page, slot_layout_t *layout)
 {
     char dir[DS_PATH_CAP];
     DS_TRY(ds_path("state", dir, false));
     if (ds_type(dir) != DS_ABSENT) {
         if (ds_type(dir) != DS_DIRECTORY) return ds_fault("journal_directory");
-        for (unsigned i = 0; i < 2; ++i) DS_TRY(read_slot(i, &pair[i], page));
+        unsigned torn;
+        DS_TRY(ds_slot_resume(&layout->mirror, &torn));
+        for (unsigned i = 0; i < 2; ++i) {
+            char path[DS_PATH_CAP];
+            DS_TRY(ds_path(legacy[i], path, false));
+            if (ds_type(path) != DS_ABSENT) layout->upgrade = true;
+        }
+        for (unsigned i = 0; i < 2; ++i) {
+            if (layout->upgrade) {
+                char path[DS_PATH_CAP];
+                DS_TRY(ds_path(i ? "state/s1" : "state/s0", path, false));
+                if (ds_type(path) != DS_ABSENT) return ds_fault("journal_ambiguous");
+            } else if (torn & (1u << i)) {
+                pair[i].state = ABSENT_SLOT;
+                continue;
+            }
+            DS_TRY(read_slot(layout->upgrade ? legacy[i] : slots[i], i, &pair[i], page));
+        }
     }
+    // A survivor is evidence, not an unfinished factory allocation. Validate
+    // its markers and file roles before creating or overwriting its peer.
+    if (pair[PREPARE].state == VALID_SLOT || pair[COMMIT].state == VALID_SLOT ||
+        pair[COMMIT].state == BASE_SLOT) return DATA_OK;
     if (incomplete(pair[0].state) || incomplete(pair[1].state)) {
-        return allocate_slots(pair, page);
+        DS_TRY(allocate_slots(pair, page, layout->upgrade));
+        *layout = (slot_layout_t){0};
     }
     return DATA_OK;
 }
 
 static data_status_t migrate_scripts(void);
 
+static data_status_t provision_slots(const slot_t *pair, slot_layout_t layout)
+{
+    unsigned missing = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (pair[i].state == ABSENT_SLOT) missing |= 1u << i;
+    }
+    if (layout.upgrade || layout.mirror || missing)
+        return ds_slot_provision(layout.upgrade ? legacy : NULL, slots, missing);
+    return DATA_OK;
+}
+
 static data_status_t recover_slots(slot_t *pair)
 {
     page_t *page = ds_alloc(sizeof(*page));
     if (!page) return DATA_BUSY;
-    data_status_t rc = load_slots(pair, page);
+    slot_layout_t layout = {0};
+    data_status_t rc = load_slots(pair, page, &layout);
     ds_free(page, sizeof(*page));
     if (rc != DATA_OK) return rc;
     const slot_t *intent = &pair[PREPARE], *commit = &pair[COMMIT];
     have_baseline = commit->state == BASE_SLOT;
     uint32_t baseline_flags = commit->journal.edit.flags;
     if ((intent->state == ZERO_SLOT && commit->state == ZERO_SLOT) ||
-        (have_baseline && (intent->state == ZERO_SLOT || intent->state == TORN_SLOT))) {
+        (have_baseline && intent->state != VALID_SLOT)) {
         // Only an uninitialized legacy journal or the explicitly marked
         // factory image is legal here. A migrated profile is not fresh DATA.
         DS_TRY(marker_bits(&known_flags));
@@ -613,6 +660,7 @@ static data_status_t recover_slots(slot_t *pair)
                 return ds_fault("profile_missing_journal");
             }
         }
+        DS_TRY(provision_slots(pair, layout));
         return migrate_scripts();
     }
     const journal_t *chosen;
@@ -651,12 +699,18 @@ static data_status_t recover_slots(slot_t *pair)
     // A profile conflict must leave even unrelated legacy files untouched.
     // Only a Lua journal can need moved siblings before it can be checked.
     const char *rel = chosen->edit.rel;
-    if (matches(rel, "", ".lua") || matches(rel, "Library/", ".lua")) {
-        DS_TRY(migrate_scripts());
-        return finish(chosen, committed);
+    bool lua = matches(rel, "", ".lua") || matches(rel, "Library/", ".lua");
+    if (lua) DS_TRY(migrate_scripts());
+    if (layout.upgrade || layout.mirror || intent->state != VALID_SLOT || commit->state != VALID_SLOT) {
+        switch_t state;
+        DS_TRY(check_switch(&chosen->edit, &state, committed));
+        DS_TRY(provision_slots(pair, layout));
+        // finish() writes a missing COMMIT after rolling forward. Mirror an
+        // intact COMMIT only after checking the published file against it.
+        if (intent->state != VALID_SLOT) DS_TRY(record(chosen, PREPARE));
     }
     DS_TRY(finish(chosen, committed));
-    return migrate_scripts();
+    return lua ? DATA_OK : migrate_scripts();
 }
 
 // Move transaction siblings too, so a reset halfway through migration can

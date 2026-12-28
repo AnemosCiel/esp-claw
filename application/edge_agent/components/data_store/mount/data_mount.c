@@ -44,6 +44,69 @@ bool data_mount_ready(void)
     return status == MOUNT_READY;
 }
 
+int data_mount_drive(void)
+{
+    return data_mount_ready() ? ff_diskio_get_pdrv_bdl(wl) : -1;
+}
+
+// The sole DATA owner runs the one-time layout change before accepting
+// requests. FatFs builds its own directory entries and FAT12 chains, but
+// nothing makes them reachable until the migration record is durable.
+static const esp_blockdev_ops_t *direct;
+static uint32_t staged_sector[3];
+static uint8_t *staged_pages;
+
+static uint8_t *staged(uint64_t off)
+{
+    for (unsigned i = 0; i < 3; ++i)
+        if (off == staged_sector[i] * SECTOR) return staged_pages + i * SECTOR;
+    return NULL;
+}
+
+static esp_err_t stage_read(esp_blockdev_handle_t dev, uint8_t *dst, size_t cap, uint64_t off, size_t len)
+{
+    if (len != SECTOR || cap < len) return ESP_ERR_INVALID_SIZE;
+    uint8_t *page = staged(off);
+    if (!page) return direct->read(dev, dst, cap, off, len);
+    memcpy(dst, page, len);
+    return ESP_OK;
+}
+
+static esp_err_t stage_erase(esp_blockdev_handle_t dev, uint64_t off, size_t len)
+{
+    if (len != SECTOR) return ESP_ERR_INVALID_SIZE;
+    return staged(off) ? ESP_OK : direct->erase(dev, off, len);
+}
+
+static esp_err_t stage_write(esp_blockdev_handle_t dev, const uint8_t *src, uint64_t off, size_t len)
+{
+    if (len != SECTOR) return ESP_ERR_INVALID_SIZE;
+    uint8_t *page = staged(off);
+    if (!page) return direct->write(dev, src, off, len);
+    memcpy(page, src, len);
+    return ESP_OK;
+}
+
+void data_mount_stage(uint32_t fat, uint32_t parent, uint8_t *pages)
+{
+    static esp_blockdev_ops_t ops;
+    if (!pages) {
+        wl->ops = direct;
+        staged_pages = NULL;
+        return;
+    }
+    staged_pages = pages;
+    staged_sector[0] = fat;
+    staged_sector[1] = fat + 1;
+    staged_sector[2] = parent;
+    direct = wl->ops;
+    ops = *direct;
+    ops.read = stage_read;
+    ops.erase = stage_erase;
+    ops.write = stage_write;
+    wl->ops = &ops;
+}
+
 const char *data_mount_reason(void)
 {
     static const char *const reasons[] = {

@@ -16,7 +16,7 @@
 
 typedef struct {
     char id[QR_ID_CAP];
-    char transcript[128], text[128], normalized[40];
+    char transcript[128], text[128], normalized[52];
     unsigned hz;
     size_t count;
     bool started, pcm_pending, audio_done, verified, complete;
@@ -112,7 +112,8 @@ static bool unambiguous(const cJSON *obj)
 static bool greeting_end(const char *s)
 {
     return !*s || same(s, "喵") || same(s, "喵呜") || same(s, "喵呀") ||
-           same(s, "喵呢") || same(s, "nya");
+           same(s, "喵呢") || same(s, "喵啊") || same(s, "喵啦") ||
+           same(s, "喵哦") || same(s, "nya");
 }
 
 // A closed greeting vocabulary, with optional interjection and invitation.
@@ -131,12 +132,15 @@ static bool generic(const char *line)
     };
     if (!*line) return false;
     if (!strncmp(line, "嗯", 3) || !strncmp(line, "诶", 3) || !strncmp(line, "哎", 3)) line += 3;
-    if (!*line || same(line, "嗯")) return true;
+    if (greeting_end(line) || same(line, "嗯")) return true;
+    // Consume at most one prefix. It must introduce a complete greeting.
+    if (!strncmp(line, "喵呜", 6) || !strncmp(line, "本喵", 6)) line += 6;
+    else if (!strncmp(line, "喵", 3)) line += 3;
     // Try longer openings too when one is a prefix of another.
     for (size_t i = 0; i <= sizeof(openings) / sizeof(*openings); ++i) {
         size_t n = i ? strlen(openings[i - 1]) : 0;
         if (i && strncmp(line, openings[i - 1], n)) continue;
-        if (greeting_end(line + n)) return true;
+        if (i && greeting_end(line + n)) return true;
         for (size_t j = 0; j < sizeof(prompts) / sizeof(*prompts); ++j) {
             size_t m = strlen(prompts[j]);
             if (!strncmp(line + n, prompts[j], m) && greeting_end(line + n + m)) return true;
