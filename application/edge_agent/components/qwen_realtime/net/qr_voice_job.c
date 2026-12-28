@@ -136,16 +136,16 @@ void qr_voice_reload(qr_voice_lane_t *lane, const qr_config_t *cfg)
     }
     // A management save may have changed the tone since this wake. Reload
     // durable memories and revision after cancellation, never a new tone.
-    char soul[sizeof(p->profile.soul)], styles[sizeof(p->profile.styles)];
-    memcpy(soul, p->profile.soul, sizeof(soul));
-    memcpy(styles, p->profile.styles, sizeof(styles));
-    qr_persona_open(p, cfg);
-    if (!p->loaded || p->profile.active != slot) {
+    qr_profile_t *fresh = heap_caps_calloc(1, sizeof(*fresh), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (fresh && qr_profile_load(fresh) == QR_PROFILE_OK && fresh->active == slot) {
+        qr_persona_refresh(p, fresh);
+    } else {
         qr_persona_close(p);
-        return;
     }
-    memcpy(p->profile.soul, soul, sizeof(soul));
-    memcpy(p->profile.styles, styles, sizeof(styles));
+    if (fresh) {
+        mbedtls_platform_zeroize(fresh, sizeof(*fresh));
+        free(fresh);
+    }
 }
 
 // Also runs on the DATA owner immediately before durable intent. Do not

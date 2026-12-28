@@ -23,7 +23,7 @@ typedef struct {
 // any validated profile snapshot. No storage or session state is accessed.
 
 // Manual synthetic wake only. No user context, tools or input transcription.
-// Only the base voice's optional tone supplement is included.
+// Only shared character/growth and the effective voice's mask are included.
 bool qr_prefetch_update(char *dst, size_t cap, const qr_config_t *cfg, const qr_profile_t *profile);
 
 // Live conversation, optionally holding VAD until the synthetic wake is committed.

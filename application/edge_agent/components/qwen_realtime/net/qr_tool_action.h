@@ -13,6 +13,7 @@ typedef struct {
     uint8_t slot;
     qr_profile_revision_t revision;
     bool authorized;
+    bool clear_requested;
 } qr_action_grant_t;
 
 typedef struct {

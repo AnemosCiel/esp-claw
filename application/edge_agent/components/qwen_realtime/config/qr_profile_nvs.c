@@ -14,12 +14,18 @@
 #define scratch(n) heap_caps_calloc(1, (n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 
 #define PROFILE_PATH "profile/people.json"
-#define PROFILE_VERSION "QRP2"
+#define PROFILE_VERSION "QRP3"
 
 /* This module is the only writer of PROFILE_PATH. Reserve one operation
  * without waiting or taking a second lock across calls to the store owner. */
 static atomic_flag busy = ATOMIC_FLAG_INIT;
-static atomic_bool session_active;
+static atomic_bool session_active, reset_history;
+
+bool qr_profile_take_history_reset(void)
+{
+    return atomic_exchange(&reset_history, false);
+}
+
 static _Atomic(const char *) diagnostic = "not_started";
 
 void qr_profile_session_active(bool active)
@@ -96,21 +102,45 @@ static bool array_size(const cJSON *array, int size)
     return cJSON_IsArray(array) && cJSON_GetArraySize(array) == size;
 }
 
+static bool number(const cJSON *item, double max)
+{
+    return cJSON_IsNumber(item) && item->valuedouble >= 0 && item->valuedouble <= max &&
+           item->valuedouble == (uint64_t)item->valuedouble;
+}
+
+static bool decode_memory(qr_memory_t *m, const cJSON *item)
+{
+    if (cJSON_IsNull(item)) return true;
+    const cJSON *created = field(item, "created_at"), *seen = field(item, "last_seen_at");
+    const cJSON *stability = field(item, "stability_h"), *count = field(item, "recall_count");
+    const cJSON *permanent = field(item, "permanent");
+    if (!cJSON_IsObject(item) || cJSON_GetArraySize(item) != 6 ||
+        !string_field(field(item, "text"), m->text, sizeof(m->text)) || !m->text[0] ||
+        !number(created, 253402300799LL) || !number(seen, 253402300799LL) ||
+        !number(stability, UINT32_MAX) || !number(count, UINT16_MAX) || !cJSON_IsBool(permanent)) return false;
+    m->created_at = (int64_t)created->valuedouble;
+    m->last_seen_at = (int64_t)seen->valuedouble;
+    m->stability_h = (uint32_t)stability->valuedouble;
+    m->recall_count = (uint16_t)count->valuedouble;
+    m->permanent = cJSON_IsTrue(permanent);
+    return true;
+}
+
 static bool decode_json(qr_profile_t *p, const cJSON *root)
 {
-    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 6) return false;
+    if (!cJSON_IsObject(root) || cJSON_GetArraySize(root) != 7) return false;
     const char *version = cJSON_GetStringValue(field(root, "version"));
     const cJSON *active = field(root, "active");
-    const cJSON *people = field(root, "people"), *styles = field(root, "styles");
+    const cJSON *people = field(root, "people"), *personas = field(root, "personas");
     if (!version || strcmp(version, PROFILE_VERSION) ||
         !revision_value(cJSON_GetStringValue(field(root, "revision")), &p->revision) ||
-        !cJSON_IsNumber(active) || active->valuedouble != active->valueint ||
-        active->valueint < 0 || active->valueint > QR_PROFILE_COUNT ||
-        !string_field(field(root, "soul"), p->soul, sizeof(p->soul)) ||
-        !array_size(people, QR_PROFILE_COUNT) || !array_size(styles, QR_STYLE_COUNT)) return false;
+        !number(active, QR_PROFILE_COUNT) ||
+        !string_field(field(root, "character"), p->character, sizeof(p->character)) ||
+        !string_field(field(root, "growth"), p->growth, sizeof(p->growth)) ||
+        !array_size(people, QR_PROFILE_COUNT) || !array_size(personas, QR_STYLE_COUNT)) return false;
     p->active = (uint8_t)active->valueint;
     for (int i = 0; i < QR_STYLE_COUNT; ++i) {
-        if (!string_field(cJSON_GetArrayItem(styles, i), p->styles[i], sizeof(p->styles[i]))) return false;
+        if (!string_field(cJSON_GetArrayItem(personas, i), p->personas[i], sizeof(p->personas[i]))) return false;
     }
     for (int i = 0; i < QR_PROFILE_COUNT; ++i) {
         qr_person_t *dst = &p->people[i];
@@ -121,7 +151,7 @@ static bool decode_json(qr_profile_t *p, const cJSON *root)
             !string_field(field(obj, "care"), dst->care, sizeof(dst->care)) ||
             !array_size(facts, QR_MEMORY_COUNT)) return false;
         for (int j = 0; j < QR_MEMORY_COUNT; ++j) {
-            if (!string_field(cJSON_GetArrayItem(facts, j), dst->memories[j], sizeof(dst->memories[j]))) return false;
+            if (!decode_memory(&dst->memories[j], cJSON_GetArrayItem(facts, j))) return false;
         }
     }
     return qr_profile_valid(p);
@@ -135,6 +165,19 @@ static bool append_string(cJSON *array, const char *value)
     return false;
 }
 
+cJSON *qr_memory_json(const qr_memory_t *m)
+{
+    cJSON *item = cJSON_CreateObject();
+    if (item && cJSON_AddStringToObject(item, "text", m->text) &&
+        cJSON_AddNumberToObject(item, "created_at", m->created_at) &&
+        cJSON_AddNumberToObject(item, "last_seen_at", m->last_seen_at) &&
+        cJSON_AddNumberToObject(item, "stability_h", m->stability_h) &&
+        cJSON_AddNumberToObject(item, "recall_count", m->recall_count) &&
+        cJSON_AddBoolToObject(item, "permanent", m->permanent)) return item;
+    cJSON_Delete(item);
+    return NULL;
+}
+
 static char *encode_json(const qr_profile_t *p, uint64_t revision)
 {
     char rev[21];
@@ -144,12 +187,13 @@ static char *encode_json(const qr_profile_t *p, uint64_t revision)
     if (!root || !cJSON_AddStringToObject(root, "version", PROFILE_VERSION) ||
         !cJSON_AddStringToObject(root, "revision", rev) ||
         !cJSON_AddNumberToObject(root, "active", p->active) ||
-        !cJSON_AddStringToObject(root, "soul", p->soul)) goto done;
-    cJSON *styles = cJSON_AddArrayToObject(root, "styles");
+        !cJSON_AddStringToObject(root, "character", p->character) ||
+        !cJSON_AddStringToObject(root, "growth", p->growth)) goto done;
+    cJSON *personas = cJSON_AddArrayToObject(root, "personas");
     cJSON *people = cJSON_AddArrayToObject(root, "people");
-    if (!styles || !people) goto done;
+    if (!personas || !people) goto done;
     for (int i = 0; i < QR_STYLE_COUNT; ++i) {
-        if (!append_string(styles, p->styles[i])) goto done;
+        if (!append_string(personas, p->personas[i])) goto done;
     }
     for (int i = 0; i < QR_PROFILE_COUNT; ++i) {
         const qr_person_t *person = &p->people[i];
@@ -163,7 +207,12 @@ static char *encode_json(const qr_profile_t *p, uint64_t revision)
         cJSON *facts = cJSON_AddArrayToObject(obj, "memories");
         if (!facts) goto done;
         for (int j = 0; j < QR_MEMORY_COUNT; ++j) {
-            if (!append_string(facts, person->memories[j])) goto done;
+            const qr_memory_t *m = &person->memories[j];
+            cJSON *item = m->text[0] ? qr_memory_json(m) : cJSON_CreateNull();
+            if (!item || !cJSON_AddItemToArray(facts, item)) {
+                cJSON_Delete(item);
+                goto done;
+            }
         }
     }
     text = cJSON_PrintUnformatted(root);
@@ -177,6 +226,7 @@ struct mutation {
     uint8_t slot;
     qr_profile_revision_t revision;
     const qr_memory_request_t *req;
+    unsigned *changed;
     bool (*current)(void *);
     void *ctx;
 };
@@ -215,56 +265,35 @@ static qr_profile_result_t current(qr_profile_t *p, char *buf)
     size_t len = 0;
     data_status_t status = data_read(PROFILE_PATH, buf, DATA_FILE_MAX, &len);
     if (status == DATA_OK) {
-        cJSON *root = s31_json_parse_uint(buf, len, DATA_FILE_MAX, 6, 64, NULL);
-        bool valid = decode_json(p, root);
+        cJSON *root = s31_json_parse(buf, len, DATA_FILE_MAX, 6, 544);
+        const char *version = cJSON_GetStringValue(field(root, "version"));
+        bool reset = version && !strcmp(version, "QRP2");
+        bool valid = !reset && decode_json(p, root);
+        if (reset) revision_value(cJSON_GetStringValue(field(root, "revision")), &p->revision);
         cJSON_Delete(root);
-        if (!valid) return fail(QR_PROFILE_INVALID, "profile_invalid");
-    } else if (status != DATA_NOT_FOUND) {
+        if (!valid && !reset) return fail(QR_PROFILE_INVALID, "profile_invalid");
+        if (valid && !qr_memory_prune(p)) return QR_PROFILE_OK;
+        if (p->revision == UINT64_MAX) return fail(QR_PROFILE_ERROR, "revision_limit");
+        if (reset) {
+            uint64_t revision = p->revision;
+            qr_profile_defaults(p);
+            p->revision = revision;
+        }
+    } else if (status == DATA_NOT_FOUND) {
+        qr_profile_defaults(p);
+    } else {
         return store_failure(status);
     }
-    return QR_PROFILE_OK;
+    ++p->revision;
+    return persist(p, p->revision, buf, NULL);
 }
 
 static bool same_people(const qr_profile_t *a, const qr_profile_t *b)
 {
-    if (a->active != b->active) return false;
-    for (int i = 0; i < QR_PROFILE_COUNT; i++) {
-        const qr_person_t *x = &a->people[i], *y = &b->people[i];
-        if (strcmp(x->relation, y->relation) || strcmp(x->care, y->care)) return false;
-        for (int j = 0; j < QR_MEMORY_COUNT; j++) {
-            if (strcmp(x->memories[j], y->memories[j])) return false;
-        }
-    }
-    return true;
+    return a->active == b->active && !memcmp(a->people, b->people, sizeof(a->people));
 }
 
-static bool same_values(const qr_profile_t *a, const qr_profile_t *b)
-{
-    if (strcmp(a->soul, b->soul)) return false;
-    for (int i = 0; i < QR_STYLE_COUNT; ++i) {
-        if (strcmp(a->styles[i], b->styles[i])) return false;
-    }
-    return same_people(a, b);
-}
-
-typedef enum {
-    LOAD, MEMORY_EDIT,
-    WEB_SAVE, PERSONA_SAVE,
-} operation_t;
-
-// Legacy records remain readable and deletable. Editing another field must
-// neither rewrite nor revalidate unchanged text under the new input policy.
-static bool memory_changes_allowed(const qr_profile_t *stored, const qr_profile_t *edited)
-{
-    for (unsigned i = 0; i < QR_PROFILE_COUNT; ++i) {
-        for (unsigned j = 0; j < QR_MEMORY_COUNT; ++j) {
-            const char *text = edited->people[i].memories[j];
-            if (*text && strcmp(text, stored->people[i].memories[j]) &&
-                !qr_profile_memory_text(text, NULL)) return false;
-        }
-    }
-    return true;
-}
+typedef enum { LOAD, MEMORY_EDIT, WEB_SAVE, PERSONA_SAVE, WEB_CLEAR } operation_t;
 
 static qr_profile_result_t mutate_record(qr_profile_t *stored, char *buf, const mutation_t *m,
                                          qr_profile_t *verified)
@@ -275,19 +304,22 @@ static qr_profile_result_t mutate_record(qr_profile_t *stored, char *buf, const 
         return fail(QR_PROFILE_CONFLICT, "revision_conflict");
     }
     if (stored->revision == UINT64_MAX) return fail(QR_PROFILE_ERROR, "revision_limit");
-    if (!qr_memory_edit(stored, m->req)) return fail(QR_PROFILE_INVALID, "memory_invalid");
+    if (!qr_memory_edit(stored, m->slot, m->req, m->changed)) return fail(QR_PROFILE_INVALID, "memory_invalid");
     ++stored->revision;
     qr_profile_result_t result = persist(stored, stored->revision, buf, m);
     // After PREPARE only persistence and exact readback decide the outcome.
     // A stale session must suppress its ACK separately.
-    if (result == QR_PROFILE_OK) *verified = *stored;
+    if (result == QR_PROFILE_OK) {
+        if (verified) *verified = *stored;
+        if (m->req->op == QR_MEMORY_CLEAR_ALL) atomic_store(&reset_history, true);
+    }
     return result;
 }
 
 static qr_profile_result_t access_record(qr_profile_t *p, operation_t op, const mutation_t *mutation)
 {
-    bool writing = op == WEB_SAVE || op == PERSONA_SAVE;
-    if (!p || (writing && !qr_profile_valid(p))) return QR_PROFILE_INVALID;
+    bool writing = op == WEB_SAVE || op == PERSONA_SAVE || op == WEB_CLEAR;
+    if ((!p && op != MEMORY_EDIT) || (writing && !qr_profile_valid(p))) return QR_PROFILE_INVALID;
     if (op == LOAD) memset(p, 0, sizeof(*p));
     if (atomic_flag_test_and_set(&busy)) return QR_PROFILE_BUSY;
     qr_profile_result_t result;
@@ -310,18 +342,19 @@ static qr_profile_result_t access_record(qr_profile_t *p, operation_t op, const 
             if (result == QR_PROFILE_OK && writing) {
                 if (p->revision != stored->revision) {
                     result = fail(QR_PROFILE_CONFLICT, "revision_conflict");
-                } else if ((op == PERSONA_SAVE || (op == WEB_SAVE && atomic_load(&session_active))) &&
-                           !same_people(stored, p)) {
+                } else if ((op == PERSONA_SAVE || atomic_load(&session_active)) &&
+                           (op == WEB_CLEAR || !same_people(stored, p))) {
                     result = QR_PROFILE_BUSY;
-                } else if (!memory_changes_allowed(stored, p)) {
-                    result = fail(QR_PROFILE_INVALID, "memory_invalid");
-                } else if (!same_values(stored, p)) {
+                } else if (op == WEB_CLEAR || memcmp(stored, p, sizeof(*p))) {
                     if (p->revision == UINT64_MAX) {
                         result = fail(QR_PROFILE_ERROR, "revision_limit");
                     } else {
                         uint64_t next = p->revision + 1;
                         result = persist(p, next, buf, NULL);
-                        if (result == QR_PROFILE_OK) p->revision = next;
+                        if (result == QR_PROFILE_OK) {
+                            p->revision = next;
+                            if (op == WEB_CLEAR) atomic_store(&reset_history, true);
+                        }
                     }
                 }
             }
@@ -349,11 +382,26 @@ qr_profile_result_t qr_profile_save_web(qr_profile_t *p, bool service_idle)
 qr_profile_result_t qr_memory_mutate(uint8_t slot, qr_profile_revision_t revision,
                                      const qr_memory_request_t *req,
                                      bool (*current)(void *), void *ctx,
-                                     qr_profile_t *verified)
+                                     qr_profile_t *verified, unsigned *changed)
 {
-    if (!slot || slot > QR_PROFILE_COUNT || !revision || !req || !current || !verified) {
+    if (!slot || slot > QR_PROFILE_COUNT || !revision || !req || !current ||
+        (!verified && req->op != QR_MEMORY_AUTO)) {
         return QR_PROFILE_INVALID;
     }
-    const mutation_t mutation = {slot, revision, req, current, ctx};
+    const mutation_t mutation = {slot, revision, req, changed, current, ctx};
     return access_record(verified, MEMORY_EDIT, &mutation);
+}
+
+qr_profile_result_t qr_profile_clear_memories(qr_profile_t *p, const char *scope,
+                                              unsigned slot, bool service_idle)
+{
+    if (!p || !scope || slot > QR_PROFILE_COUNT) return QR_PROFILE_INVALID;
+    bool all = !strcmp(scope, "all");
+    if (!all && (!slot || strcmp(scope, "slot"))) return QR_PROFILE_INVALID;
+    if (!service_idle) return QR_PROFILE_BUSY;
+    for (unsigned i = 0; i < QR_PROFILE_COUNT; ++i) {
+        if (all || slot == i + 1) memset(p->people[i].memories, 0, sizeof(p->people[i].memories));
+    }
+    // Advance the revision even for an empty slot to invalidate pending auto saves.
+    return access_record(p, WEB_CLEAR, NULL);
 }

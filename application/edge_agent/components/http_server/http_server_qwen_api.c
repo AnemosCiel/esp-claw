@@ -3,6 +3,8 @@
 #include "qr_config.h"
 #include "qr_diag.h"
 #include "qr_profile.h"
+#include "qr_memory.h"
+#include "esp_heap_caps.h"
 #include "qwen_realtime.h"
 #include "s31_json.h"
 #include "wifi_manager.h"
@@ -509,14 +511,7 @@ static bool scan_allowed(void)
            (status.ap_active || status.wifi_connected) && service_idle();
 }
 
-/* 2024 payload bytes (240 + 120 + 96 + 3*96 + 10*128) at six wire
- * bytes each for JSON Unicode escapes, plus escaped keys and envelope. */
-enum { PAGE_MEMORIES = 10, PROFILE_BODY_LIMIT = 16 * 1024 };
-_Static_assert(PAGE_MEMORIES == QR_MEMORY_COUNT, "Expose every DATA position");
-static const char *const memory_keys[PAGE_MEMORIES] = {
-    "memory1", "memory2", "memory3", "memory4", "memory5",
-    "memory6", "memory7", "memory8", "memory9", "memory10"
-};
+enum { PROFILE_BODY_LIMIT = 16 * 1024 };
 
 static bool unsigned_field(const cJSON *item, uint32_t max)
 {
@@ -536,11 +531,9 @@ static bool person_field(cJSON *body, const char *key, char *field, size_t size)
     return value && !*value;
 }
 
-static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned slot)
+static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned slot, const char *op)
 {
     const cJSON *revision = cJSON_GetObjectItemCaseSensitive(body, "revision");
-    const cJSON *activate = cJSON_GetObjectItemCaseSensitive(body, "activate");
-    if (!cJSON_IsBool(activate)) return QR_PROFILE_INVALID;
     if (unsigned_field(revision, UINT32_MAX)) {
         if ((uint32_t)revision->valuedouble != p->revision) return QR_PROFILE_CONFLICT;
     } else {
@@ -555,35 +548,49 @@ static qr_profile_result_t update_profile(cJSON *body, qr_profile_t *p, unsigned
         snprintf(current, sizeof(current), "%" PRIu64, p->revision);
         if (strcmp(rev, current)) return QR_PROFILE_CONFLICT;
     }
-    /* The optional styles object
-     * replaces all three supplements together, including explicit clears. */
-    cJSON *styles = cJSON_GetObjectItemCaseSensitive(body, "styles");
-    if (styles) {
-        if (!cJSON_IsObject(styles) || cJSON_GetArraySize(styles) != QR_STYLE_COUNT) return QR_PROFILE_INVALID;
-        memset(p->styles, 0, sizeof(p->styles));
+    const char *scope = NULL;
+    if (!strcmp(op, "save")) {
+        const cJSON *activate = cJSON_GetObjectItemCaseSensitive(body, "activate");
+        const cJSON *source = cJSON_GetObjectItemCaseSensitive(body, "sourceSlot");
+        cJSON *personas = cJSON_GetObjectItemCaseSensitive(body, "personas");
+        if (cJSON_GetArraySize(body) != 10 || !cJSON_IsBool(activate) ||
+            !unsigned_field(source, QR_PROFILE_COUNT) || !cJSON_IsObject(personas) ||
+            cJSON_GetArraySize(personas) != QR_STYLE_COUNT) return QR_PROFILE_INVALID;
+        if (source->valuedouble != slot) return QR_PROFILE_CONFLICT;
         for (unsigned i = 0; i < QR_STYLE_COUNT; ++i) {
-            if (!read_field(styles, qr_style_voices[i], p->styles[i], sizeof(p->styles[i]))) {
+            if (!person_field(personas, qr_style_voices[i], p->personas[i], sizeof(p->personas[i]))) {
                 return QR_PROFILE_INVALID;
             }
         }
-    }
-    qr_person_t *person = slot ? &p->people[slot - 1] : NULL;
-    memset(p->soul, 0, sizeof(p->soul));
-    if (!read_field(body, "soul", p->soul, sizeof(p->soul)) ||
-        !person_field(body, "relation", person ? person->relation : NULL, sizeof(person->relation)) ||
-        !person_field(body, "care", person ? person->care : NULL, sizeof(person->care))) {
-        return QR_PROFILE_INVALID;
-    }
-    for (unsigned i = 0; i < PAGE_MEMORIES; ++i) {
-        if (!person_field(body, memory_keys[i], person ? person->memories[i] : NULL, sizeof(person->memories[i]))) {
+        qr_person_t *person = slot ? &p->people[slot - 1] : NULL;
+        if (!person_field(body, "character", p->character, sizeof(p->character)) ||
+            !person_field(body, "growth", p->growth, sizeof(p->growth)) ||
+            !person_field(body, "relation", person ? person->relation : NULL, sizeof(person->relation)) ||
+            !person_field(body, "care", person ? person->care : NULL, sizeof(person->care))) return QR_PROFILE_INVALID;
+        if (cJSON_IsTrue(activate)) p->active = slot;
+    } else if (!strcmp(op, "memory_op")) {
+        const char *action = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "action"));
+        const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "text"));
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "id"));
+        if (!slot || !action || cJSON_GetArraySize(body) != 4 + !!text + !!id) return QR_PROFILE_INVALID;
+        if (!strcmp(action, "add")) action = "record";
+        else if (strcmp(action, "pin") && strcmp(action, "reinforce") && strcmp(action, "delete")) {
             return QR_PROFILE_INVALID;
         }
+        qr_memory_request_t req = {0};
+        if (!qr_memory_parse(&req, action, id, text) || !qr_memory_edit(p, slot, &req, NULL)) {
+            return QR_PROFILE_INVALID;
+        }
+    } else if (!strcmp(op, "clear_memories")) {
+        scope = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "scope"));
+        if (!scope || cJSON_GetArraySize(body) != 4) return QR_PROFILE_INVALID;
+    } else {
+        return QR_PROFILE_INVALID;
     }
-    if (cJSON_IsTrue(activate)) p->active = slot;
-    if (!qr_profile_valid(p)) return QR_PROFILE_INVALID;
     if (!http_server_config_try_lock()) return QR_PROFILE_BUSY;
     uint64_t previous = p->revision;
-    qr_profile_result_t result = qr_profile_save_web(p, service_idle());
+    qr_profile_result_t result = scope ? qr_profile_clear_memories(p, scope, slot, service_idle()) :
+                                         qr_profile_save_web(p, service_idle());
     if (result == QR_PROFILE_OK && previous != p->revision) qr_service_profile_saved(p->revision);
     http_server_config_unlock();
     return result;
@@ -599,16 +606,24 @@ static cJSON *profile_reply(const qr_profile_t *p, unsigned slot)
     bool ok = reply && cJSON_AddNumberToObject(reply, "slot", slot) &&
               cJSON_AddNumberToObject(reply, "active", p->active) &&
               cJSON_AddStringToObject(reply, "revision", revision) &&
-              cJSON_AddStringToObject(reply, "soul", p->soul) &&
+              cJSON_AddStringToObject(reply, "character", p->character) &&
+              cJSON_AddStringToObject(reply, "growth", p->growth) &&
               cJSON_AddStringToObject(reply, "relation", person ? person->relation : "") &&
               cJSON_AddStringToObject(reply, "care", person ? person->care : "");
-    cJSON *styles = ok ? cJSON_AddObjectToObject(reply, "styles") : NULL;
-    ok = styles != NULL;
+    cJSON *personas = ok ? cJSON_AddObjectToObject(reply, "personas") : NULL;
+    cJSON *items = personas ? cJSON_AddArrayToObject(reply, "memories") : NULL;
+    ok = items != NULL;
     for (unsigned i = 0; ok && i < QR_STYLE_COUNT; ++i) {
-        ok = cJSON_AddStringToObject(styles, qr_style_voices[i], p->styles[i]) != NULL;
+        ok = cJSON_AddStringToObject(personas, qr_style_voices[i], p->personas[i]) != NULL;
     }
-    for (unsigned i = 0; ok && i < PAGE_MEMORIES; ++i) {
-        ok = cJSON_AddStringToObject(reply, memory_keys[i], person ? person->memories[i] : "") != NULL;
+    for (unsigned i = 0; ok && person && i < QR_MEMORY_COUNT; ++i) {
+        const qr_memory_t *m = &person->memories[i];
+        if (!m->text[0]) continue;
+        char id[QR_MEMORY_ID_CAP];
+        cJSON *item = qr_memory_json(m);
+        ok = item && qr_memory_id(p, slot, i, id) && cJSON_AddStringToObject(item, "id", id) &&
+             cJSON_AddNumberToObject(item, "retention", qr_memory_percent(m)) && cJSON_AddItemToArray(items, item);
+        if (!ok) cJSON_Delete(item);
     }
     if (ok) return reply;
     free_settings(reply);
@@ -624,28 +639,18 @@ static esp_err_t profile_handler(httpd_req_t *req)
     }
     const char *op = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "op"));
     const cJSON *index = cJSON_GetObjectItemCaseSensitive(body, "slot");
-    const cJSON *styles = cJSON_GetObjectItemCaseSensitive(body, "styles");
-    bool save = op && !strcmp(op, "save");
-    const cJSON *source = cJSON_GetObjectItemCaseSensitive(body, "sourceSlot");
-    if (save && !unsigned_field(source, QR_PROFILE_COUNT)) {
-        free_settings(body);
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid source slot");
-    }
-    /* Requiring every field and the exact count also rejects duplicate keys. */
-    if (!op || (!save && strcmp(op, "read")) ||
-        ((save || index) && !unsigned_field(index, QR_PROFILE_COUNT)) ||
-        cJSON_GetArraySize(body) != (save ? 8 + !!styles + PAGE_MEMORIES : (index ? 2 : 1))) {
+    bool read = op && !strcmp(op, "read");
+    if (!op || ((!read || index) && !unsigned_field(index, QR_PROFILE_COUNT)) ||
+        (read && cJSON_GetArraySize(body) != 1 + !!index)) {
         free_settings(body);
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid profile request");
     }
-    qr_profile_t *p = calloc(1, sizeof(*p));
+    qr_profile_t *p = heap_caps_calloc(1, sizeof(*p), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     qr_profile_result_t result = p ? qr_profile_load(p) : QR_PROFILE_ERROR;
     cJSON *reply = NULL;
     if (result == QR_PROFILE_OK) {
         unsigned slot = index ? (unsigned)index->valuedouble : p->active;
-        if (!qr_profile_valid(p)) result = QR_PROFILE_ERROR;
-        else if (save && source->valuedouble != slot) result = QR_PROFILE_CONFLICT;
-        else if (save) result = update_profile(body, p, slot);
+        if (!read) result = update_profile(body, p, slot, op);
         if (result == QR_PROFILE_OK) reply = profile_reply(p, slot);
     }
     free_settings(body);

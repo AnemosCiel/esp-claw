@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "cJSON.h"
@@ -35,6 +36,8 @@
 #include "qr_protocol.h"
 #include "qr_update.h"
 #include "qr_persona.h"
+#include "qr_profile_memory.h"
+#include "engine.h"
 #include "qr_diag.h"
 #include "qr_voice_job.h"
 #include "qr_latency.h"
@@ -123,6 +126,8 @@ typedef struct {
     qr_exchange_t recent[QR_HISTORY_TURNS];
     int64_t history_until;
     uint8_t history_slot;
+    char auto_memory[QR_MEMORY_BYTES + 1];
+    bool memory_called;
     char auth[sizeof(((qr_config_t *)0)->api_key) + 32];
     esp_websocket_client_config_t ws_cfg;
 } buffers_t;
@@ -184,6 +189,7 @@ typedef struct {
     unsigned overflows;
     bool ended_by_tool;
     qr_action_t pending_tool;
+    int64_t clear_wait_us;
     uint32_t turn_epoch;
     qr_voice_lane_t voice;
     bool vad_interrupted;
@@ -725,6 +731,59 @@ static void prefetch_packet(net_t *n, qr_action_t action, qr_event_t *event, int
     if (event->silent && !s->silent_wake) fail(n, NET_SLEEP);
 }
 
+static bool take_word(const char **text, const char *const words[])
+{
+    for (unsigned i = 0; words[i]; ++i) {
+        size_t len = strlen(words[i]);
+        if (!strncasecmp(*text, words[i], len)) {
+            *text += len;
+            return true;
+        }
+    }
+    return false;
+}
+
+// A destructive model call needs an explicit, complete command from the
+// matching user transcription. Quotes, negations and other speech fail closed.
+static bool clear_request(const char *text)
+{
+    static const char *const filler[] = {
+        "Sophia", "索菲亚", "索菲娅", "请你", "请", "帮我", "麻烦你", "给我", "我要", "我想", "现在",
+        "把", "将", "我的", "我", "当前成员", "当前", "个人", "的", "一下", "吧", "掉",
+        " ", "，", ",", "。", ".", "！", "!", NULL
+    };
+    static const char *const verbs[] = {"清除", "删除", "删掉", "忘记", "忘掉", NULL};
+    static const char *const all[] = {"所有", "全部", "一切", "都", "全", NULL};
+    static const char *const target[] = {"记忆库", "记忆", NULL};
+    static const char *const empty[] = {"清空", NULL};
+    bool verb = false, whole = false, memory = false;
+    while (*text) {
+        if (take_word(&text, filler)) continue;
+        if (take_word(&text, empty)) verb = whole = true;
+        else if (take_word(&text, verbs)) verb = true;
+        else if (take_word(&text, all)) whole = true;
+        else if (take_word(&text, target)) memory = true;
+        else return false;
+    }
+    return verb && whole && memory;
+}
+
+static bool small_talk(const char *text)
+{
+    static const char *const words[] = {
+        "Sophia", "索菲亚", "索菲娅", "你好吗", "你好", "您好", "在吗", "在不在", "你在吗", "哈喽",
+        "早上好", "下午好", "晚上好", "早安", "嗨", "hello", "hi", "喂", "谢谢你", "谢谢",
+        "好的", "好吧", "可以了", "不用了", "不用你了", "我没叫你", "没叫你", "叫错了", "误唤醒",
+        "我先去忙了", "先去忙了", "先聊到这里", "先聊到这", "先这样", "再见", "晚安", "拜拜", "回见", "下次见",
+        "我去睡觉了", "我要睡了", "我先睡了", "你先", "再聊", "你可以", "就这样", "请",
+        "关机", "休眠", "去睡觉", "退下", "闭嘴", "安静", "别说了", "你休息", "休息", "去休息",
+        "嗯", "哦", "好", "吧", "啊", "呀", "啦", "了", "呢", "嘛", "吗", "喵", " ", "，", "。", "！",
+        "？", "、", "…", ",", ".", "!", "?", NULL
+    };
+    while (*text && take_word(&text, words)) {}
+    return !*text;
+}
+
 static void handle_packet(net_t *n, const packet_t *packet)
 {
     qr_event_t event;
@@ -759,6 +818,7 @@ static void handle_packet(net_t *n, const packet_t *packet)
         n->pending_tool = QR_IGNORE;
         if (session->speaking) n->turn_epoch = packet->epoch;
     }
+    n->buf->memory_called |= session->memory_called;
     if (event.revoke_tools && (session->voice_pending || n->pending_tool != QR_IGNORE ||
                                session->speaking || session->user_turn || session->tools_allowed ||
                                session->awaiting_reply)) {
@@ -876,6 +936,18 @@ static void handle_packet(net_t *n, const packet_t *packet)
         if (!session->audio_finished) {
             n->turn_end = "tool";
         }
+        // A final transcription can trail response.done. Only a destructive
+        // clear needs its actual words before the batch takes the grant.
+        n->clear_wait_us = 0;
+        if (action == QR_TOOLS && session->asr == QR_ASR_COMMITTED) {
+            for (unsigned i = 0; i < session->call_count; ++i) {
+                const qr_tool_action_t *a = &session->calls[i].action;
+                if (a->type == QR_ACTION_MEMORY && a->memory.op == QR_MEMORY_CLEAR_ALL) {
+                    n->clear_wait_us = packet->arrival_us + 1500000LL;
+                    break;
+                }
+            }
+        }
         n->pending_tool = action;
         break;
     case QR_FINISH:
@@ -904,9 +976,17 @@ static void handle_packet(net_t *n, const packet_t *packet)
         n->vad_interrupted = true;
         n->turn_end = "vad_interrupt";
         break;
-    case QR_USER_TEXT:
-        qr_persona_stage(&n->buf->persona, event.value);
+    case QR_USER_TEXT: {
+        buffers_t *b = n->buf;
+        session->grant.clear_requested = clear_request(event.value);
+        qr_persona_stage(&b->persona, event.value);
+        // Keep the last substantive utterance, never the final "goodbye".
+        char excerpt[QR_MEMORY_BYTES + 1];
+        if (b->persona.loaded && b->persona.profile.active && !session->speech_only && !b->memory_called &&
+            !session->grant.clear_requested && !small_talk(event.value) &&
+            qr_profile_auto_text(event.value, excerpt)) strcpy(b->auto_memory, excerpt);
         break;
+    }
     case QR_ASSISTANT_TEXT:
         // Transcripts may contain private data. Never echo them to UART.
         qr_persona_reply(&n->buf->persona, event.value);
@@ -992,6 +1072,7 @@ static void poll_playback(net_t *n, int64_t arrival_us)
         if (qr_timer_poll(n->audio, &fired)) request_alarm(n, &fired);
     }
     if (tool_ready && n->pending_tool != QR_IGNORE && !atomic_load(&n->pending_packets)) {
+        if (s->asr == QR_ASR_COMMITTED && esp_timer_get_time() < n->clear_wait_us) return;
         qr_action_t action = n->pending_tool;
         n->pending_tool = QR_IGNORE;
         if (action == QR_SLEEP) {
@@ -1277,7 +1358,7 @@ static void prefetch(net_t *n)
     int64_t start = esp_timer_get_time();
     n->prefetch_deadline_us = start + PREFETCH_TOTAL_MS * 1000;
     if (prefetch_stop(n)) goto done;
-    // Only the selected style supplement can accompany the base tone.
+    // Prefetch uses shared character/growth and the selected voice mask.
     // Keep people, memories, history, skills and microphone input local.
     qr_persona_t *p = &n->buf->persona;
     qr_persona_open(p, n->cfg);
@@ -1318,6 +1399,50 @@ done:
              elapsed_ms(start, esp_timer_get_time()));
 }
 
+typedef struct {
+    uint8_t slot;
+    qr_profile_revision_t revision;
+    qr_memory_request_t req;
+} auto_save_t;
+
+static bool save_current(void *ctx)
+{
+    return engine_epoch_valid(*(const uint32_t *)ctx);
+}
+
+static void save_memory(void *ctx, uint32_t epoch)
+{
+    auto_save_t *job = ctx;
+    if (save_current(&epoch) &&
+        qr_memory_mutate(job->slot, job->revision, &job->req, save_current, &epoch,
+                         NULL, NULL) != QR_PROFILE_OK) {
+        ESP_LOGW(TAG, "Session memory not saved");
+    }
+    mbedtls_platform_zeroize(job, sizeof(*job));
+    free(job);
+}
+
+static void remember_session(buffers_t *b)
+{
+    if (!b->memory_called && b->auto_memory[0] && b->persona.loaded && b->persona.profile.active) {
+        // Independent copy: RX can re-arm immediately. A changed slot or
+        // revision (especially a later clear) invalidates this write.
+        auto_save_t *job = heap_caps_calloc(1, sizeof(*job), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (job) {
+            job->slot = b->persona.profile.active;
+            job->revision = b->persona.profile.revision;
+            job->req.op = QR_MEMORY_AUTO;
+            strcpy(job->req.text, b->auto_memory);
+            if (!engine_voice_submit(save_memory, job)) {
+                mbedtls_platform_zeroize(job, sizeof(*job));
+                free(job);
+                ESP_LOGW(TAG, "Session memory worker busy");
+            }
+        }
+    }
+    mbedtls_platform_zeroize(b->auto_memory, sizeof(b->auto_memory));
+}
+
 static void clear_history(buffers_t *b)
 {
     memset(&b->history, 0, sizeof(b->history));
@@ -1330,7 +1455,7 @@ static void rx_worker(void *arg)
     net_t *n = arg;
     qr_wifi_ps_init();
     buffers_t *b = n->buf;
-    qr_cache_bind(n->cfg->voice, qr_effective_voice(n->cfg));
+    qr_cache_bind(n->cfg);
     bool boot = true;
     for (;;) {
         qr_audio_set_ready(n->audio, false, 0);
@@ -1344,7 +1469,8 @@ static void rx_worker(void *arg)
                 if (sta_up() && time(NULL) >= 1704067200) break;
                 n->alarm_wake.id = 0;
             }
-            if (b->history_until && esp_timer_get_time() >= b->history_until) clear_history(b);
+            if (qr_profile_take_history_reset() ||
+                (b->history_until && esp_timer_get_time() >= b->history_until)) clear_history(b);
             if (boot && sta_up() && time(NULL) >= 1704067200) {
                 boot = false;
                 qr_probe_voice_active(true);
@@ -1368,16 +1494,18 @@ static void rx_worker(void *arg)
         n->keep_error = false;
         qr_dialog_wake(&n->dialog, esp_timer_get_time());
         n->buf->skills = (qr_skill_set_t){.snapshot = skill_registry_acquire()};
+        b->memory_called = false;
         qr_profile_session_active(true);
         // The previous TX and audio borrowers have retired. Only a real wake
         // may change this snapshot, never a WSS retry.
         qr_service_apply_wake();
         const char *effective = qr_effective_voice(n->cfg);
         // Custom IDs have no QRA2 slot, so the handoff uses its 80 ms cue.
-        bool changed = qr_cache_bind(n->cfg->voice, effective);
+        bool changed = qr_cache_bind(n->cfg);
         if (changed) qr_audio_set_voice(n->audio, effective);
         qr_persona_open(&b->persona, n->cfg);
-        if (!changed && b->history_until > n->wake_us.taken && b->persona.loaded &&
+        if (!qr_profile_take_history_reset() && !changed && b->history_until > n->wake_us.taken &&
+            b->persona.loaded &&
             b->history_slot == b->persona.profile.active) {
             memcpy(b->persona.prior, b->recent, sizeof(b->recent));
             b->history_until = 0;
@@ -1445,7 +1573,7 @@ static void rx_worker(void *arg)
         else if (!n->ended_by_tool) qr_audio_wake_failed(n->audio);
         // history guards tool replays. Only confirmed persona excerpts carry
         // conversation context, and qr_persona_close wipes that snapshot.
-        if (idle_timeout && b->persona.loaded && !n->voice.reload_profile) {
+        if (!qr_profile_take_history_reset() && idle_timeout && b->persona.loaded && !n->voice.reload_profile) {
             memcpy(b->recent, b->persona.prior, sizeof(b->recent));
             b->history_slot = b->persona.profile.active;
             b->history_until = esp_timer_get_time() + 300000000LL;
@@ -1463,7 +1591,7 @@ static void rx_worker(void *arg)
         qr_session_reset(&n->buf->session);
         skill_registry_release(n->buf->skills.snapshot);
         n->buf->skills = (qr_skill_set_t){0};
-        // W4 commits on the voice worker. Close only clears its RX snapshot.
+        remember_session(b);
         if (qr_persona_close(&n->buf->persona) != QR_PROFILE_OK) {
             ESP_LOGW(TAG, "Local profile edit not saved");
         }

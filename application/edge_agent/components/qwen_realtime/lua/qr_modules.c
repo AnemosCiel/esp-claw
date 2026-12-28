@@ -39,13 +39,18 @@ void qr_time_mark_synced(void)
     atomic_store(&clock_synced, true);
 }
 
+int64_t qr_time_now(void)
+{
+    // A retained RTC value alone cannot confirm synchronization this boot.
+    time_t t = atomic_load(&clock_synced) ? time(NULL) : 0;
+    return t >= 1704067200 ? t : 0;
+}
+
 static int local_time(lua_State *L)
 {
     lua_pushnil(L);
-    // A retained RTC value alone cannot confirm synchronization this boot.
-    if (!atomic_load(&clock_synced)) return 1;
-    time_t t = time(NULL);
-    if (t < 1704067200) return 1; // Same clock-validity threshold as qr_net.
+    time_t t = qr_time_now();
+    if (!t) return 1;
     struct tm tm;
 #ifdef _WIN32
     if (localtime_s(&tm, &t)) return 1;

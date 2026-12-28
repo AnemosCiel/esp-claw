@@ -18,42 +18,34 @@ enum { MAX_PCM = 48000 };
 _Static_assert(MAX_PCM == 3 * QR_NATIVE_RATE, "three seconds of mono PCM16");
 
 typedef struct {
-    char soul[sizeof(((qr_profile_t *)0)->soul)];
-    char style[sizeof(((qr_profile_t *)0)->styles[0])];
+    char character[sizeof(((qr_profile_t *)0)->character)];
+    char growth[sizeof(((qr_profile_t *)0)->growth)];
+    char persona[sizeof(((qr_profile_t *)0)->personas[0])];
+    char relation[sizeof(((qr_person_t *)0)->relation)];
+    char care[sizeof(((qr_person_t *)0)->care)];
     uint8_t active;
-    qr_person_t person;
     size_t samples;
     int16_t data[MAX_PCM];
     char effective_voice[sizeof(((qr_config_t *)0)->custom_voice)];
 } qr_cache_bank_t;
 
 static qr_cache_bank_t *bank;
-static qr_voice_id_t voice_id = QR_VOICE_COUNT;
+static unsigned style_id = QR_STYLE_COUNT;
 static bool prepared;
 
-void qr_cache_init(const char *voice)
+bool qr_cache_bind(const qr_config_t *cfg)
 {
+    // Keep the complete ID across in-place replacement of the wake config.
+    const char *effective = qr_effective_voice(cfg);
+    unsigned style = qr_profile_style(cfg);
+    if (bank && style_id == style && !strcmp(bank->effective_voice, effective)) return false;
     prepared = false;
-    if (bank) memset(bank, 0, sizeof(*bank));
-    voice_id = qr_voice_id(voice);
-#if !defined(ESP_PLATFORM) || defined(CONFIG_QWEN_REALTIME_ONLY)
-    if (voice_id < QR_STYLE_COUNT && !bank) bank = allocate(sizeof(*bank));
-#endif
-    if (bank) bank->effective_voice[0] = 0;
-}
-
-bool qr_cache_bind(const char *base, const char *effective)
-{
-    // The config is overwritten in place at wake. Keep the previous full
-    // ID in PSRAM, not a pointer into the mutable config or a truncated key.
-    size_t n = effective ? strlen(effective) : 0;
-    if (!n || n >= sizeof(bank->effective_voice) || qr_voice_id(base) >= QR_STYLE_COUNT) {
-        qr_cache_init(NULL);
-        return true;
+    style_id = style;
+    if (!bank) bank = allocate(sizeof(*bank));
+    if (bank) {
+        memset(bank, 0, sizeof(*bank));
+        strcpy(bank->effective_voice, effective);
     }
-    if (bank && voice_id == qr_voice_id(base) && !strcmp(bank->effective_voice, effective)) return false;
-    qr_cache_init(base);
-    if (bank) memcpy(bank->effective_voice, effective, n + 1);
     return true;
 }
 
@@ -62,21 +54,28 @@ bool qr_cache_bind(const char *base, const char *effective)
 bool qr_cache_prepare(const qr_profile_t *p)
 {
     if (!bank) return false;
-    if (voice_id >= QR_STYLE_COUNT || !qr_profile_valid(p)) {
+    if (style_id >= QR_STYLE_COUNT || !qr_profile_valid(p)) {
         prepared = false;
         memset(bank, 0, sizeof(*bank));
         return false;
     }
     const qr_person_t *person = p->active ? &p->people[p->active - 1] : NULL;
-    if (prepared && bank->active == p->active && !strcmp(bank->soul, p->soul) &&
-        !strcmp(bank->style, p->styles[voice_id]) &&
-        (!person || !memcmp(&bank->person, person, sizeof(*person)))) return true;
-    // A profile change discards the clip but preserves the bound voice.
+    if (prepared && bank->active == p->active && !strcmp(bank->character, p->character) &&
+        !strcmp(bank->growth, p->growth) && !strcmp(bank->persona, p->personas[style_id]) &&
+        (!person || (!strcmp(bank->relation, person->relation) && !strcmp(bank->care, person->care)))) {
+        return true;
+    }
+    // Memories are not part of the prefetch prompt. Recording a new one
+    // must not force a cold wake every time the user finishes a chat.
     memset(bank, 0, offsetof(qr_cache_bank_t, effective_voice));
     bank->active = p->active;
-    strcpy(bank->soul, p->soul);
-    strcpy(bank->style, p->styles[voice_id]);
-    if (person) bank->person = *person;
+    strcpy(bank->character, p->character);
+    strcpy(bank->growth, p->growth);
+    strcpy(bank->persona, p->personas[style_id]);
+    if (person) {
+        strcpy(bank->relation, person->relation);
+        strcpy(bank->care, person->care);
+    }
     prepared = true;
     return true;
 }

@@ -99,6 +99,7 @@ typedef struct {
     bool speaking;
     bool user_turn;
     bool tools_allowed;
+    bool memory_called;
     bool skill_authorized; // Fresh, identified VAD pair, independent of ASR timing.
     qr_skill_set_t skills; // Borrows the real wake's immutable snapshot.
 #ifndef ESP_PLATFORM

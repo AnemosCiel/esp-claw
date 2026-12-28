@@ -3,9 +3,29 @@
 #include "qr_profile_memory.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
-const char *const qr_style_voices[QR_STYLE_COUNT] = QR_VOICE_NAMES;
+const char *const qr_style_voices[QR_STYLE_COUNT] = {"Momo", "Cici", "Tina", "Custom"};
+
+void qr_profile_defaults(qr_profile_t *p)
+{
+    memset(p, 0, sizeof(*p));
+    strcpy(p->character, "本质善良真诚、重感情、有分寸感；无论戴上哪种表面人设，都只开无伤大雅的玩笑，绝不真正恶意嘲笑或刺痛对方。");
+    strcpy(p->growth, "在与你一次次交流和共同记忆中慢慢熟悉彼此，学会照顾你的习惯与情绪。");
+}
+
+const char *qr_profile_persona(const qr_profile_t *p, unsigned style)
+{
+    static const char *const masks[QR_STYLE_COUNT] = {
+        "自然灵动，和熟人偶尔轻轻嘴硬，关心藏在俏皮话里。",
+        "温柔从容，熟了会带一点善意的腹黑和无伤大雅的玩笑，绝不刺痛对方。",
+        "可爱活泼、元气明快，对方疲惫或需要安静时自动放轻声音。",
+        "傲娇黏人的猫娘人设，好奇爱撒娇但本质善良护短；说话自然带猫娘口癖（句尾常带“喵”“喵呜”“nya”，开心时偶尔自称本喵），不机械堆砌、不念动作旁白。",
+    };
+    if (style >= QR_STYLE_COUNT) return NULL;
+    return p && p->personas[style][0] ? p->personas[style] : masks[style];
+}
 
 /* Reject overlong encodings, lone continuations, surrogates and non-scalars.
  * All fields are one line. Invisible separators and bidi overrides must not
@@ -55,19 +75,22 @@ static bool valid_line(const char *s, size_t cap)
 
 bool qr_profile_valid(const qr_profile_t *p)
 {
-    if (!p || p->active > QR_PROFILE_COUNT || !valid_line(p->soul, sizeof(p->soul))) return false;
+    if (!p || p->active > QR_PROFILE_COUNT || !valid_line(p->character, sizeof(p->character)) ||
+        !valid_line(p->growth, sizeof(p->growth))) return false;
     for (int i = 0; i < QR_STYLE_COUNT; ++i) {
-        if (!valid_line(p->styles[i], sizeof(p->styles[i]))) return false;
+        if (!valid_line(p->personas[i], sizeof(p->personas[i]))) return false;
     }
     for (int i = 0; i < QR_PROFILE_COUNT; i++) {
         const qr_person_t *person = &p->people[i];
         if (!valid_line(person->relation, sizeof(person->relation)) ||
             !valid_line(person->care, sizeof(person->care))) return false;
         for (int j = 0; j < QR_MEMORY_COUNT; j++) {
-            const char *fact = person->memories[j];
-            if (!valid_line(fact, sizeof(person->memories[j]))) return false;
-            for (int k = 0; *fact && k < j; k++) {
-                if (!strcmp(fact, person->memories[k])) return false;
+            const qr_memory_t *m = &person->memories[j];
+            if (!m->text[0]) continue;
+            if (!m->stability_h || !m->recall_count || m->created_at < 0 || m->last_seen_at < 0 ||
+                (m->recall_count >= 5 && !m->permanent) || !qr_profile_memory_text(m->text, NULL)) return false;
+            for (int k = 0; k < j; k++) {
+                if (!strcmp(m->text, person->memories[k].text)) return false;
             }
         }
     }
@@ -107,7 +130,7 @@ static bool whitespace(unsigned c)
 
 // Keep the original wording. Fold spacing, case and full-width ASCII only
 // for credential detection, never to decide whether this is a user intent.
-bool qr_profile_memory_text(const char *text, char out[QR_MEMORY_BYTES + 1])
+static bool filter_text(const char *text, char *out, char *folded)
 {
     static const char *const credentials[] = {
         "密码", "密碼", "口令", "密钥", "密鑰", "秘钥", "密匙", "私钥", "验证码", "驗證碼",
@@ -116,10 +139,8 @@ bool qr_profile_memory_text(const char *text, char out[QR_MEMORY_BYTES + 1])
         "apikey", "accesskey", "privatekey", "sessionid", "cookie=", "pwd=", "pwd:",
         "key=", "key:", "pin=", "pin:", "pin码", "pin是", "pin为", "sk-", "ghp_", "xoxb-", "ssh-rsa",
     };
-    if (!valid_line(text, QR_MEMORY_BYTES + 1)) return false;
     const unsigned char *p = (const unsigned char *)text, *end = p + strlen(text);
     const unsigned char *first = NULL, *last = NULL;
-    char folded[QR_MEMORY_BYTES + 1];
     size_t used = 0;
     while (p < end) {
         const unsigned char *start = p;
@@ -152,8 +173,31 @@ bool qr_profile_memory_text(const char *text, char out[QR_MEMORY_BYTES + 1])
         }
     }
     if (out) {
-        memcpy(out, first, last - first);
-        out[last - first] = 0;
+        size_t len = last - first;
+        if (len > QR_MEMORY_BYTES) {
+            len = QR_MEMORY_BYTES;
+            while (len && (first[len] & 0xc0) == 0x80) --len;
+        }
+        memcpy(out, first, len);
+        out[len] = 0;
     }
     return true;
+}
+
+bool qr_profile_memory_text(const char *text, char out[QR_MEMORY_BYTES + 1])
+{
+    char folded[QR_MEMORY_BYTES + 1];
+    return valid_line(text, sizeof(folded)) && filter_text(text, out, folded);
+}
+
+bool qr_profile_auto_text(const char *text, char out[QR_MEMORY_BYTES + 1])
+{
+    // Check the complete utterance for credentials before shortening it.
+    size_t len = strlen(text);
+    if (len < 12 || !valid_line(text, len + 1)) return false;
+    char *folded = malloc(len + 1);
+    if (!folded) return false;
+    bool ok = filter_text(text, out, folded) && strlen(out) >= 12;
+    free(folded);
+    return ok;
 }

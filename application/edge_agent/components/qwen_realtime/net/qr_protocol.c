@@ -331,6 +331,7 @@ static bool stage_call(qr_session_t *s, const cJSON *item, bool final)
     else {
         qr_action_parse(&call.action, field(item, "name"), NULL);
     }
+    if (call.action.type == QR_ACTION_MEMORY) s->memory_called = true;
     call.in_output = final;
     for (unsigned i = 0; i < s->call_count; ++i) {
         qr_call_t *old = &s->calls[i];
@@ -1017,6 +1018,7 @@ static qr_action_t guarded_event(qr_session_t *s, const cJSON *root, const char 
     if (s->speaking && (action == QR_MUTE || action == QR_BARGE)) {
         s->sealed_count = 0;
         s->action_deadline_us = 0;
+        s->grant.clear_requested = false;
         s->grant.authorized = fresh_input && !s->speech_only && s->asr == QR_ASR_STARTED &&
                               !cJSON_GetObjectItemCaseSensitive(root, "error") &&
                               !cJSON_GetObjectItemCaseSensitive(root, "reason");
