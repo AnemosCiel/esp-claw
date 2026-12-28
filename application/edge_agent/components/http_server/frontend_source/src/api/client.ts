@@ -548,6 +548,68 @@ export function postQwenProfile(body: ProfileRequest, signal: AbortSignal) {
   });
 }
 
+export type PersonaVoice = 'Momo' | 'Cici' | 'Tina' | 'Custom';
+export type MemoryCurveItem = {
+  id: string;
+  text: string;
+  created_at: number;
+  last_seen_at: number;
+  stability_h: number;
+  recall_count: number;
+  retention: number; // 0..100
+  permanent: boolean;
+};
+export type QwenCharacterProfile = {
+  revision: string;
+  active: number;
+  slot: number;
+  character: string;
+  growth: string;
+  personas: Record<PersonaVoice, string>;
+  relation: string;
+  care: string;
+  memories: MemoryCurveItem[];
+};
+export type ProfileV3Request =
+  | { op: 'read'; slot?: number }
+  | {
+      op: 'save';
+      slot: number;
+      sourceSlot: number;
+      revision: string;
+      activate: boolean;
+      character: string;
+      growth: string;
+      personas: Record<PersonaVoice, string>;
+      relation: string;
+      care: string;
+    }
+  | {
+      op: 'memory_op';
+      slot: number;
+      revision: string;
+      action: 'add' | 'pin' | 'reinforce' | 'delete';
+      text?: string;
+      id?: string;
+    }
+  | {
+      op: 'clear_memories';
+      slot: number;
+      revision: string;
+      scope: 'slot' | 'all';
+    };
+
+export function postQwenProfileV3(body: ProfileV3Request, signal: AbortSignal) {
+  return fetch(qwenEndpoint('/api/qwen/profile'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    cache: 'no-store',
+    redirect: 'error',
+    signal,
+  });
+}
+
 export type VolumeState = { level: number; muted: boolean; saved: boolean };
 export type VolumeUpdate = Partial<Pick<VolumeState, 'level' | 'muted'>>;
 

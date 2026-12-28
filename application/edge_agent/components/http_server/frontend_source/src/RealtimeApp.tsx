@@ -167,7 +167,7 @@ export default function RealtimeApp() {
               </svg>
               <div class="rh-sb-copy">
                 <strong>{zh() ? '语音交互控制台' : 'Voice Console'}</strong>
-                <span>{zh() ? '音量 · 音色 · 人设记忆' : 'Volume · Voice · Memory'}</span>
+                <span>{zh() ? '音量 · 音色 · 性格人设' : 'Volume · Voice · Character'}</span>
               </div>
               <span
                 class="rh-sb-badge"

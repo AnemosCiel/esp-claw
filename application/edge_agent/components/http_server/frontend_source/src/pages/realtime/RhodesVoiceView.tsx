@@ -456,7 +456,7 @@ export const RhodesVoiceView: Component<{
                 classList={{ 'rh-subtab-active': props.persona }}
                 aria-current={props.persona ? 'page' : undefined}
               >
-                {zh() ? '人设与记忆档案' : 'Persona & Memory'}
+                {zh() ? '人设与性格档案' : 'Persona & Character'}
               </a>
             </div>
           </Show>
@@ -520,6 +520,7 @@ export const RhodesVoiceView: Component<{
               >
                 <RhodesProfileCard
                   voice={form.voice}
+                  customVoice={form.custom_voice}
                   disabled={busy() || profileSaving()}
                   onDirty={setProfileDirty}
                   onSaving={setProfileSaving}
@@ -993,7 +994,7 @@ export const RhodesVoiceView: Component<{
                     <div class="rh-hazard-bar" aria-hidden="true" />
                     <div class="rh-persona-banner-inner">
                       <div>
-                        <strong>{zh() ? '想定制共同性格底色、人物关系或 10 条长期记忆？' : 'Customize shared soul, relations & 10 memories?'}</strong>
+                        <strong>{zh() ? '想定制核心性格底色、四音色独立人设（含猫娘）或管理艾宾浩斯记忆库？' : 'Customize core character, 4-voice personas & Ebbinghaus memories?'}</strong>
                         <p class="qc-note">
                           {zh()
                             ? '本地 DATA 事务存储 · 4 位成员档案独立隔离，通话中仍可热保存底色与语气'
@@ -1001,7 +1002,7 @@ export const RhodesVoiceView: Component<{
                         </p>
                       </div>
                       <a class="qc-tool rh-btn-outline-gold rh-open-archive-link" href="#persona">
-                        {zh() ? '打开人设与记忆档案 ›' : 'Open Persona Archive ›'}
+                        {zh() ? '打开人设与性格档案 ›' : 'Open Character & Persona ›'}
                       </a>
                     </div>
                   </div>
