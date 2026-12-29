@@ -213,6 +213,7 @@ static bool output_ok(qr_greeting_capture_t *r, const cJSON *response)
 static bool accept(qr_greeting_capture_t *r, const qr_session_t *s, qr_action_t action, const cJSON *root)
 {
     const char *type = field(root, "type");
+    if (s && !type && action == QR_IGNORE && !get(root, "error") && !r->pcm_pending) return true;
     if (!s || !type || !optional(root, "response_id", r->id) ||
         !same(s->response_id, r->id) || s->tools_allowed || s->followup.tool_reply ||
         s->call_count || s->output_hz != r->hz || r->pcm_pending != (action == QR_AUDIO)) return false;

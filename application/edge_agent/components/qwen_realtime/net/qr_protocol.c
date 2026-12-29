@@ -1054,7 +1054,38 @@ qr_action_t qr_session_receive(qr_session_t *s, const char *json, size_t length,
     if (!root) return invalid(event, length ? "json_parse" : "json_empty");
     if (!unique_fields(root)) return invalid(event, "root_fields");
     const char *type = field(root, "type");
-    if (!type) return invalid(event, "event_type");
+    if (!type) {
+        if (cJSON_GetObjectItemCaseSensitive(root, "error")) {
+            return server_error(root);
+        }
+        const char *code = field(root, "code");
+        if (code && *code && !equals(code, "0") && !equals(code, "200") && !equals(code, "OK")) {
+            log_server_error(root, "untyped_error");
+            if (equals(code, "InvalidApiKey") || equals(code, "InvalidApiKeyError") ||
+                equals(code, "invalid_api_key") || equals(code, "AccessDenied")) {
+                return QR_AUTH_ERROR;
+            }
+            if (equals(code, "Throttling") || equals(code, "RateLimitExceeded") ||
+                equals(code, "QuotaExceeded") || equals(code, "insufficient_quota")) {
+                return QR_LIMIT_ERROR;
+            }
+            return QR_SERVER_ERROR;
+        }
+        char keys[96] = {0};
+        size_t used = 0;
+        const cJSON *item;
+        cJSON_ArrayForEach(item, root) {
+            if (!item->string) continue;
+            if (used && used + 1 < sizeof(keys)) keys[used++] = ',';
+            for (const char *p = item->string; *p && used + 1 < sizeof(keys); ++p) {
+                unsigned char ch = (unsigned char)*p;
+                keys[used++] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '?';
+            }
+        }
+        ESP_LOGI("qwen_ws", "ignored untyped json len=%zu phase=%d keys=%s",
+                 length, (int)s->phase, keys[0] ? keys : "-");
+        return QR_IGNORE;
+    }
     return guarded_event(s, root, type, event);
 }
 
